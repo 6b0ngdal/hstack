@@ -20,7 +20,6 @@ export const READ_TOOL_NAMES = new Set(["read_file", "view_file", "view_file_out
 export const RUN_CHECKS_TOOL_NAMES = new Set(["mcp_agy-fast_fast_run_checks", "mcp_agy-fast_run_checks"]);
 export const SHELL_TOOL_NAMES = new Set(["run_command", ...RUN_CHECKS_TOOL_NAMES, "Bash", "PowerShell"]);
 export const SUBAGENT_TOOL_NAMES = new Set(["invoke_subagent", "Agent", "Task"]);
-export const WORKFLOW_TOOL_NAMES = new Set(["run_workflow"]);
 export const UI_LABEL_TOOL_NAMES = new Set(["update_steps", "ask_question", "todo_write", "task_create", "task_update", "update_plan", "TodoWrite", "TaskCreate", "TaskUpdate", "AskUserQuestion"]);
 export const ALL_HSTACK_MCP_TOOLS = new Set([...VERIFICATION_TOOL_NAMES, ...HANDOFF_TOOL_NAMES, ...ULW_TOOL_NAMES]);
 export const DEFAULT_SENSITIVE_PATTERNS = [

@@ -1,6 +1,5 @@
 // 계층 3 훅: UI 도구(update_steps, ask_question 등) 한국어 라벨 강제 (2회 거부 후 교착 방지 캡)
-import { fileURLToPath } from "node:url";
-import { defaultDataDir, runHookCli } from "./core/io.mjs";
+import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
 import { analyzeUiLabel, extractUiLabels } from "./core/guard.mjs";
 import { formatPreToolResponse, HOSTS, normalizeHookInput } from "./host/host.mjs";
 import { UI_LABEL_TOOL_NAMES } from "./governance/constants.mjs";
@@ -39,6 +38,6 @@ export function handlePreToolUse(rawInput, opts = {}) {
     reason: `[한국어 UI 라벨 위반] 사용자 화면 라벨은 자연스러운 한국어로 작성해야 합니다. 수정 대상: ${bad.slice(0, 3).map((s) => `"${s.slice(0, 50)}"`).join(", ")}`,
   }, input.host);
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePreToolUse(raw), { failClosedDeny: true, host: HOSTS.ANTIGRAVITY });
 }

@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runDoctor, runSetup, runUninstall } from "../scripts/setup.mjs";
@@ -56,7 +56,7 @@ test("Setup / Doctor(12건 · --live 17건 · nativeDoctor · ulwDoctor) / Unins
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 });
 
-test("장애 주입(fault): 심링크 설치 차단, 손상 JSON 복원, 죽은 PID 잠금 회수, GC 핀 보호", () => {
+test("장애 주입(fault): 심링크 설치 차단, 손상 JSON 복원, 죽은 PID 잠금 회수, GC 심링크 보호", () => {
   const tmp = mkdtempSync(join(tmpdir(), "hstack-fault-"));
   try {
     // 1. 설치 대상이 심링크이면 거부
@@ -77,15 +77,30 @@ test("장애 주입(fault): 심링크 설치 차단, 손상 JSON 복원, 죽은 
     writeFileSync(join(lockDir, "owner.json"), JSON.stringify({ pid: 99999999, lockToken: "dead", acquiredAtMs: 1 }));
     assert.equal(withFileLock(lockDir, () => "recovered", { staleMs: 100 }), "recovered");
 
-    // 3. GC가 핀 고정 핸드오프와 심링크 외부 대상을 절대 지우지 않음
+    // 3. GC는 오래된 임시 파일을 회수하되 핸드오프 저장소와 회수 폴더 안 심링크·그 외부 대상은 지우지 않음
     const dataDir = join(tmp, "gc-data");
     const pinDir = join(dataDir, "handoffs", "ws1");
     mkdirSync(pinDir, { recursive: true });
     const pinFile = join(pinDir, "hs-pin.json");
     writeFileSync(pinFile, JSON.stringify({ snapshotId: "hs-pin", pinned: true }));
+    const outside = join(tmp, "outside"), outsideFile = join(tmp, "outside", "keep.json");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(outsideFile, "{}");
+    mkdirSync(join(dataDir, "tmp-index"), { recursive: true });
+    mkdirSync(join(dataDir, "git-objects"), { recursive: true });
+    const staleTmp = join(dataDir, "tmp-index", "stale.idx"), linkFile = join(dataDir, "tmp-index", "link.idx"), linkDir = join(dataDir, "git-objects", "link-dir");
+    writeFileSync(staleTmp, "x");
+    symlinkSync(outsideFile, linkFile);
+    symlinkSync(outside, linkDir);
+    const yearAgoSec = Math.floor(Date.now() / 1000) - 365 * 24 * 3600;
+    for (const p of [pinFile, outsideFile, outside, staleTmp]) utimesSync(p, yearAgoSec, yearAgoSec);
+    for (const p of [linkFile, linkDir]) lutimesSync(p, yearAgoSec, yearAgoSec);
     const gcRes = runStorageGc({ dataDir });
     assert.equal(gcRes.ok, true);
+    assert.equal(existsSync(staleTmp), false, "오래된 임시 색인 회수 필수");
     assert.equal(existsSync(pinFile), true);
+    assert.equal(lstatSync(linkFile).isSymbolicLink() && lstatSync(linkDir).isSymbolicLink(), true, "회수 폴더 안 심링크 보존 필수");
+    assert.equal(existsSync(outsideFile), true, "심링크 외부 대상 보존 필수");
 
     // 3b. GC는 오래된 orphan git-objects/verify-trees/worker-receipts를 회수하되 activeBaselineKey는 보존
     const activeCid = "active-session", staleCid = "stale-session";

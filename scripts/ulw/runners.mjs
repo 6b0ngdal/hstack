@@ -176,6 +176,9 @@ export function buildRunnerCommandSpec({
     return { bin: binPath, args, stdinInput: "" };
   }
   if (runner === "agy") {
+    if (readOnly) {
+      throw Object.assign(new Error("agy 실행 통로는 읽기 전용 모드를 지원하지 않습니다."), { code: "ERR_RUNNER_READONLY_UNSUPPORTED", runner });
+    }
     const args = [
       "-p",
       "--dangerously-skip-permissions",
@@ -193,12 +196,25 @@ export function buildRunnerCommandSpec({
   throw Object.assign(new Error(`지원하지 않는 실행 통로입니다: ${runner}`), { code: "ERR_UNSUPPORTED_RUNNER", runner });
 }
 
+const providerStatusRe = (codes) => new RegExp(`(?:\\bHTTP(?:\\/[\\d.]+)?|\\bstatus(?:[_\\s-]?code)?|\\bAPI\\s+Error|"code")["':=\\s]*(?:${codes})\\b`, "i");
+const SAFETY_FAILURE_RE = /\b(?:content_filter|content[_\s-]policy[_\s-]violation|invalid_prompt|blocked\s+by\s+(?:the\s+)?safety\s+(?:filter|system)|finish_?reason["':=\s]*safety)\b/i;
+const RATE_LIMIT_FAILURE_RE = /\b(?:too\s+many\s+requests|rate_limit_error|rate_limit_exceeded|RateLimitError|rate\s+limit\s+(?:exceeded|reached)|RESOURCE_EXHAUSTED|insufficient_quota|quota\s+exceeded|exceeded\s+your\s+current\s+quota)\b/i;
+const TRANSIENT_FAILURE_RE = /\b(?:502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Time-?out|overloaded_error|service\s+unavailable|ETIMEDOUT)\b|"status"\s*:\s*"(?:UNAVAILABLE|DEADLINE_EXCEEDED)"/i;
+const AUTH_FAILURE_RE = /\b(?:401\s+Unauthorized|403\s+Forbidden|authentication_error|permission_error|invalid[_\s-]?api[_\s-]?key|invalid\s+x-api-key)\b/i;
+
+function stdoutErrorRows(stdout) {
+  return String(stdout ?? "").split(/\r?\n/).filter((line) => {
+    const row = safeParseJson(line.trim(), null);
+    return Boolean(row && typeof row === "object" && (row.is_error === true || row.type === "error" || row.error));
+  }).join("\n");
+}
+
 function classifyProviderFailure(status, stdout, stderr) {
-  const blob = `${stderr || ""}\n${stdout || ""}`;
-  if (/\b(?:400|safety|content[_\s-]?filter|policy\s+violation)\b/i.test(blob)) return "safety_filter_false_positive";
-  if (/\b(?:429|rate[_\s-]?limit|quota|too\s+many\s+requests)\b/i.test(blob)) return "provider_rate_limit";
-  if (/\b(?:502|503|504|overloaded|service\s+unavailable|ETIMEDOUT)\b/i.test(blob)) return "provider_transient";
-  if (/\b(?:401|403|unauthorized|invalid[_\s-]?api[_\s-]?key)\b/i.test(blob)) return "provider_auth";
+  const blob = `${stderr || ""}\n${stdoutErrorRows(stdout)}`;
+  if (providerStatusRe("400").test(blob) || SAFETY_FAILURE_RE.test(blob)) return "safety_filter_false_positive";
+  if (providerStatusRe("429").test(blob) || RATE_LIMIT_FAILURE_RE.test(blob)) return "provider_rate_limit";
+  if (providerStatusRe("50[234]|529").test(blob) || TRANSIENT_FAILURE_RE.test(blob)) return "provider_transient";
+  if (providerStatusRe("40[13]").test(blob) || AUTH_FAILURE_RE.test(blob)) return "provider_auth";
   return status === 0 ? null : "execution_error";
 }
 
@@ -270,7 +286,7 @@ export async function runExternalWorker({
       effort,
       exitCode: 127,
       timedOut: false,
-      failureKind: err?.code === "ERR_RUNNER_UNAVAILABLE" ? "runner_unavailable" : "runner_config_error",
+      failureKind: ["ERR_RUNNER_UNAVAILABLE", "ERR_RUNNER_READONLY_UNSUPPORTED"].includes(err?.code) ? "runner_unavailable" : "runner_config_error",
       output: "",
       rawStdout: "",
       rawStderr: String(err?.message ?? err),

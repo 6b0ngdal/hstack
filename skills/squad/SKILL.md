@@ -18,11 +18,11 @@ description: 5대 모델(GPT-6.3 Astra, Claude Mythos 5.2, Claude Opus 5.5, Gemi
 | **Gemini 4 Neon** (`gemini-4-neon`) | `Pi` 또는 `Antigravity` | `low`, `medium`, `high` | 일상 심층 코딩 80%(`deep`, `high`), 1M 광역 코드 리뷰(`review-wide`, `high`), 실무 문서·조사(`unspecified-low`, `medium`), 최저 비용 초고속 탐색·대량 병렬(`quick`/`swarm`, `low`). 4단 단조 승격 사다리 1~2단계 담당 |
 
 - **4단 단조 승격 사다리**: `gemini-4-neon:low` -> `gemini-4-neon:medium` -> `claude-opus-5-5:medium` -> `gpt-6.3-astra:max`.
-- **기밀 모드**: 민감 사내 자료 처리 시 Google 무료·구독 경로를 제외하고 비Google 3모델(`claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.3-astra`)로 자동 축소한다.
+- **기밀 모드(명시 설정)**: 민감 자료를 감지해 자동으로 켜지지 않는다. 민감 사내 자료를 다루면 spec에 `"confidentialMode": true`(그래프 전체) 또는 `nodes[].confidentialMode: true`(노드별)를 직접 지정해야 Google 무료·구독 경로가 빠지고 비Google 3모델(`claude-opus-5-5`, `claude-mythos-5-2`, `gpt-6.3-astra`)로만 배정된다.
 
 ## 2. pstack 설정표·스킬 지침 자동 주입 및 작업원 격리
 
-- 모든 `ham-agent` 작업원 지시서 첫 줄에 `poteto-mode/worker.md` 열람 지시, 역할별 `pstack` 스킬 포인터(`architect`, `interrogate`, `blast-radius`, `deslop`, `unslop` 등), 모델별 약점 보정 가드레일을 자동 주입한다.
+- `ham-agent` 작업원 지시서에는 pstack 설치 시 첫 줄 `poteto-mode/worker.md` 열람 지시를 넣고(미설치면 생략), 역할별 `pstack` 스킬 포인터(`architect`, `interrogate`, `blast-radius`, `deslop`, `unslop` 등), 모델별 약점 보정 가드레일을 자동 주입한다.
 - 외부 실행기 구동 환경에서는 부모 훅 변수를 정화하고 `HSTACK_ULW_WORKER=1`, `HSTACK_HAM_MODE=off`, `PSTACK_SESSION_HOOK=off`를 자동 설정해 작업원 내부의 재귀 분업을 원천 차단한다.
 
 ## 3. 외부 옆자리 작업방 · 실시간 출발선 · 단일 직렬 합류
@@ -35,7 +35,7 @@ description: 5대 모델(GPT-6.3 Astra, Claude Mythos 5.2, Claude Opus 5.5, Gemi
 ## 4. 실물 검문 · 타사 교차 검수 · 새 출발 복구
 
 - **기준선 대조 & `genius-harness` 눈속임 차단**: 착수 전 기존 실패 기준선을 기록해 기존 오류와 신규 회귀를 분리한다. 작업자의 완료 주장은 불신하고 `genius-harness verify`(트리 불변 확인 Exit 86, `.skip`/`.only` 눈속임 차단, RevertProof 대조, 오염 시 즉시 원복)로 실물 검증한다.
-- **타사 모델 교차 검수**: 구현 모델과 다른 회사 계열(`GPT-6.3 Astra @xhigh` 정밀 검수 + `Gemini 4 Neon @high` 광역 검수)이 교차 심사하며 의견 충돌 시 최대 2라운드 근거 대조로 자율 판정한다.
+- **타사 모델 교차 검수**: 구현 모델과 다른 회사 계열(`GPT-6.3 Astra @xhigh` 정밀 검수 + `Gemini 4 Neon @high` 광역 검수)이 교차 심사하며 의견 충돌 시 최대 2라운드 근거 대조로 자율 판정한다. 검수 실행기가 없거나 `PASS`·`ISSUES` 판정을 내지 못하면 합류하지 않고 반려한다.
 - **새 출발 복구 (Clean-Slate Discard)**: 동일 오류 2회 반복, 앞뒤 진동(A->B->A), 눈속임, 범위 이탈 시 오염된 작업방을 폐기하고 초기 깨끗한 상태에서 원래 목표, 500자 핵심 원인, 금지 경로만 전달해 4단 승격과 결합해 재시도한다.
 
 ## 5. 부분 재실행 · 2단계 무손실 요약 · 작업 흐름 보관함

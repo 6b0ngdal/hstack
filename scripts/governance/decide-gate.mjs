@@ -2,6 +2,7 @@
 import { posix } from "node:path";
 import { DEFAULT_CONFIG, DEFAULT_SENSITIVE_PATTERNS, isExemptDocOrAssetPath, isSafeCustomRegex, MARKERS, RISK_REASON_LABELS } from "./constants.mjs";
 import { normalizeRelPath } from "../core/io.mjs";
+import { classifyCommand, splitShellSegments, tokenizeShellSegment } from "./fact-ledger.mjs";
 
 const DESTRUCTIVE = [
   { id: "try_catch_removed", test: (t, r) => /\btry\s*\{/.test(t) && !/\btry\s*\{/.test(r) },
@@ -12,6 +13,14 @@ const DESTRUCTIVE = [
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)test_[^/]+\.py$/i;
 const RED_REASON_RE = /(?:expected|red|tdd|의도|회귀|실패\s*테스트|failing\s*test)/i;
 const ENV_PREFIX_RE = /^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
+const SYNTAX_ONLY_RE = /^\s*(?:(?:ba)?sh\s+-n\b|node\s+--check\b|python3?\s+-m\s+(?:py_compile|compileall)\b)/i;
+const LEAD_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
+
+function isSyntaxOnlyVerifyChain(cmd) {
+  const segs = splitShellSegments(String(cmd ?? "")).filter((r) => { const t = r.trim(); return t && !/^cd\s+/i.test(t) && classifyCommand(t) === "verification"; })
+    .map((r) => { const w = r.replace(LEAD_ENV_RE, "").trim(); return (tokenizeShellSegment(w).join(" ") || w).replace(LEAD_ENV_RE, "").trim(); });
+  return segs.length > 0 && segs.every((s) => SYNTAX_ONLY_RE.test(s));
+}
 
 export function isSensitivePath(filePath, customPatterns = []) {
   if (typeof filePath !== "string" || !filePath.trim()) return false;
@@ -94,6 +103,8 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
     }
   }
   if (runs.some((r) => r?.outcome === "fail" && !isRedRun(r))) add("R7", "실패(fail) 상태인 검증 항목이 남아 있습니다.");
+  const passCmds = runs.filter((r) => r?.outcome === "pass" && String(r.command ?? "").trim()).map((r) => String(r.command).trim());
+  if (testInfra?.detected && passCmds.length && passCmds.every(isSyntaxOnlyVerifyChain)) add("R8", `테스트 인프라 감지됨: 단순 구문 검사(${passCmds.join(", ")}) 대신 실제 테스트를 실행하세요.`);
   if (nonExMod.length && !hasPass && !hasRed && hasNa && testInfra?.detected) add("R8", `테스트 인프라(${testInfra.runners.join(", ")})가 감지되었습니다. 실제 검증을 실행하세요.`);
   const risk = classifyRisk({ modifiedFiles: nonExMod, diffStatLines: gitLedger?.diffStatLines ?? 0, customSensitivePatterns: cfg.sensitivePaths, destructiveSignals: ledger?.destructiveSignals ?? [] });
   const needAudit = cfg.auditMode === "always" || (cfg.auditMode !== "off" && (risk.tier === "TIER_0" || risk.tier === "TIER_1"));

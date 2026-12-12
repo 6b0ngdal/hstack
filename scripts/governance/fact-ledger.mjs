@@ -7,12 +7,14 @@ import { extractFilePathsFromToolArgs, extractWriteOperations, findSubagentPromp
 import { detectDestructiveEdit } from "./decide-gate.mjs";
 
 const VERIFY_CMD_RE = /^\s*(?:(?:\.\/)?node_modules\/\.bin\/)?(?:node\s+(?:--test\b|--check\b|(?:\.\/)?test\/tiers\.mjs\b|(?:\.\/)?(?:tests?|scripts)\/[A-Za-z0-9_./-]*(?:test|check|verify|validate|lint)[A-Za-z0-9_./-]*\.m?js\b)|(?:npm|pnpm|yarn|bun|deno)\s+(?:(?:--prefix|--filter|--cwd|-[Cc])\s+\S+\s+)*(?:exec\s+|run\s+)?(?:test|lint|check|typecheck|build|vitest|tsc|eslint|playwright)\b|npx\s+(?:tsc|eslint|vitest|jest|playwright|biome)\b|playwright\s+test\b|python3?\s+-m\s+(?:unittest|pytest|py_compile|compileall|doctest|mypy|ruff|flake8)\b|(?:uv\s+run|uvx|poetry\s+run|pipenv\s+run)\s+(?:pytest|ruff|mypy|flake8|python3?\s+-m\s+unittest)\b|(?:pytest|vitest|jest|mocha|phpunit|rspec|ctest|shellcheck|tsc|eslint|ruff|mypy|flake8)\b|(?:cargo|go|dotnet|swift|flutter|mix|gradle|mvn|make)\s+(?:test|check|clippy|vet|build|analyze)\b|(?:ba)?sh\s+-n\b)/i;
-const STRICT_READONLY_RE = /^\s*(?:git(?:\s+-C\s+[^\s;&|<>`$()]+)*\s+(?:status|diff|log|show|rev-parse|ls-files|describe|blame|grep|shortlog|branch(?:\s+(?:-[alrv]+|--list|--show-current|--all|--remotes|--verbose))*\s*$|tag(?:\s+(?:-l|--list)(?:\s+\S+)*)?\s*$|remote(?:\s+(?:-v|--verbose|show\s+\S+|get-url\s+\S+))?\s*$)|(?:hermes|omh)\s+(?:auth\s+status|status|config\s+(?:check|show|get|list)|version)\b|gh\s+(?:run|workflow|pr|issue|repo|release)\s+(?:list|view|status)\b|true\s*$|ls\b|cat\b|head\b|tail\b|wc\b|stat\b|file\b|pwd\b|which\b|env\s*$|printenv\b|id\b|whoami\b|uname\b|rg\b|grep\b|find\b|du\b|df\b|ps\b|jq\b|node\s+(?:-v|--version)\b)/i;
+const STRICT_READONLY_RE = /^\s*(?:git(?:\s+-C\s+[^\s;&|<>`$()]+)*\s+(?:status|diff|log|show|rev-parse|ls-files|describe|blame|grep|shortlog|branch(?:\s+(?:-[alrv]+|--list|--show-current|--all|--remotes|--verbose))*\s*$|tag(?:\s+(?:-l|--list)(?:\s+\S+)*)?\s*$|remote(?:\s+(?:-v|--verbose|show\s+\S+|get-url\s+\S+))?\s*$)|(?:hermes|omh)\s+(?:auth\s+status|status|config\s+(?:check|show|get|list)|version)\b|gh\s+(?:run|workflow|pr|issue|repo|release)\s+(?:list|view|status)\b|true\s*$|ls\b|cat\b|diff\b|echo\b|printf\b|sort\b(?![^|;&]*\s-[a-zA-Z]*o)|head\b|tail\b|wc\b|stat\b|file\b|pwd\b|which\b|env\s*$|printenv\b|id\b|whoami\b|uname\b|rg\b|grep\b|find\b|du\b|df\b|ps\b|jq\b|node\s+(?:-v|--version)\b|sed\s+-n\s+(?:\d+|\$)(?:,(?:\d+|\$))?p(?:\s+[^\s-]\S*)+\s*$)/i;
+const VERIFY_WRITE_RE = /(?:^|\s)(?:--fix|--write|--apply(?:-unsafe)?|-u|--update|--update-?snapshots?|--snapshot-update|--test-update-snapshots)(?==|\s|$)|\bruff\s+format\b(?!.*\s--(?:check|diff)(?=\s|$))/i;
 const SAFE_CD_RE = /^\s*cd\s+[^;&|<>`$()]+$/i;
 const LEADING_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
 const DANGEROUS_LEADING_ENV_RE = /(?:^|\s)(?:PYTHONSTARTUP|PYTHONPATH|RUBYOPT|PERL5OPT|JAVA_TOOL_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|BASH_ENV|ENV|GIT_SSH_COMMAND|NPM_CONFIG_SCRIPT_SHELL|NODE_OPTIONS)=/i;
 const WRITE_HAZARD_RE = /(?:[\r\n]|\$\(|`|[()]|>>?|(?:^|\s)--(?:output|pre|ext-diff)(?==|\s|$)|\b(?:tee|rm|mv|cp|chmod|chown|mkdir|touch|ln|dd|install|truncate|curl|wget|eval)\b|\bsed\s+(?:-[a-z]*i|--in-place)\b|\bperl\b[^|;&]*\s-[a-z]*i(?:\S|\s|$)|\bfind\b[^|;&]*\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)(?=\s|$)|\bgit\s+(?:add|commit|push|checkout|switch|reset|restore|clean|rm|mv|apply|merge|rebase|cherry-pick|stash)\b|\bpython3?\s+[^\s|;&]*-c(?=\s|$)|\bnode\b[^|;&]*\s-(?:[a-z]*[ep](?=\s|$)|-eval|-print)|<<['"]?\w)/i;
 const GIT_CONFIG_EXEC_RE = /\bgit\b[^|;&]*(?:\s-c(?:\S|\s|$)|\s--config-env(?==|\s|$))/;
+const GIT_PAGER_EXEC_RE = /\bgit\b[^|;&]*\sgrep\b[^|;&]*\s(?:-[A-Za-z]*O|--op)/;
 const VERIFY_EXEC_INJECTION_RE = /(?:^|\s)(?:--import|--require|-r|--loader|--experimental-loader|--eval|--version|--help|-h|-V|--dry-run|--collect-only|--co|--no-run|--list|--list-tests|--listTests|--show-only)(?==|\s|$)|\bnode\b[^|;&]*\s-[a-z]*r(?=\s|$)|\bmake\b[^|;&]*\s-(?:[a-z]*[nfq](?=\s|$)|-just-print|--file(?==|\s|$))|\bgo\s+test\b[^|;&]*\s-list(?==|\s|$)|\bctest\b[^|;&]*\s-N(?=\s|$)|\bvitest\s+list\b/i;
 const SAFE_REDIR_RE = /(?:^|\s)(?:2>&1|1>&2|(?:[12]|&)?>\s*\/dev\/null)(?=$|\s|&&|\|\||;|\||&)/g;
 const LOOPBACK_URL_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:[/?#][^\s]*)?$/i;
@@ -145,7 +147,7 @@ function analyzeShell(cmd) {
 export const splitShellSegments = (cmd) => analyzeShell(String(cmd ?? "")).segs;
 function segHazard(part) {
   const u = tokenizeShellSegment(part).join(" ");
-  return WRITE_HAZARD_RE.test(part) || WRITE_HAZARD_RE.test(u) || GIT_CONFIG_EXEC_RE.test(part) || GIT_CONFIG_EXEC_RE.test(u) || DANGEROUS_LEADING_ENV_RE.test(part) || DANGEROUS_LEADING_ENV_RE.test(u);
+  return WRITE_HAZARD_RE.test(part) || WRITE_HAZARD_RE.test(u) || GIT_CONFIG_EXEC_RE.test(part) || GIT_CONFIG_EXEC_RE.test(u) || GIT_PAGER_EXEC_RE.test(part) || GIT_PAGER_EXEC_RE.test(u) || DANGEROUS_LEADING_ENV_RE.test(part) || DANGEROUS_LEADING_ENV_RE.test(u);
 }
 function isVerifyPart(part) {
   if (DANGEROUS_LEADING_ENV_RE.test(part)) return false;
@@ -375,7 +377,8 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
     const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim(), parts = stripped ? splitShellSegments(stripped) : [];
     const gitCommitOnly = parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p));
     const loopbackRo = isLoopbackReadOnlyCurl(stripped);
-    if (stripped && !gitCommitOnly && !loopbackRo && (kind === "mutation" || parts.some(segHazard))) {
+    const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(tokenizeShellSegment(p).join(" ") || p));
+    if (stripped && !gitCommitOnly && !loopbackRo && (kind === "mutation" || verifyWrites || parts.some(segHazard))) {
       lastShellWrite = Math.max(lastShellWrite, stepIndex);
       if (!shellTouchesOutsideOnly(stripped, cwd, gitRoot)) lastInRepoShellWrite = Math.max(lastInRepoShellWrite, stepIndex);
     }
@@ -466,7 +469,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
         }
       } else if (VERIFICATION_TOOL_NAMES.has(tn)) {
         base.lastGateStepIndex = ev.stepIndex;
-        base.lastGatePassed = !failed && /"passed"\s*:\s*true|검증 통과/i.test(out);
+        base.lastGatePassed = !failed && safeParseJson(out.trimEnd().split(/\r?\n/).pop(), null)?.passed === true;
         base.consecutiveGateDenials = base.lastGatePassed ? 0 : base.consecutiveGateDenials + 1;
       } else if (SUBAGENT_TOOL_NAMES.has(tn) && ev.status !== "RUNNING") {
         const cm = !failed && out.includes("Created the following subagent") ? /"conversationId"\s*:\s*"([^"]+)"/.exec(out) : null;

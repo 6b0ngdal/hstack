@@ -20,7 +20,7 @@ export function stripNonProse(raw, { field = "content" } = {}) {
     if (!inFence && t && !t.startsWith(">")) kept.push(line);
   }
   let out = kept.join("\n")
-    .replace(/`[^`\n]{1,300}`|\[[^\]]+\]\([^)]+\)|\bhttps?:\/\/\S+|(?:^|\s)(?:\/[\w.-]+){2,}|\b[A-Za-z_]\w*\.[A-Za-z0-9_./-]+\b|\b[a-z]+(?:_[a-z0-9]+)+\b|(?:^|\s)--?[a-z0-9-]+/gi, " ")
+    .replace(/`[^`\n]{1,300}`|\[[^\[\]\n]{1,300}\]\([^()\s]{1,500}\)|\bhttps?:\/\/\S+|(?:^|\s)(?:\/[\w.-]+){2,}|\b[A-Za-z_]\w*\.[A-Za-z0-9_./-]+\b|\b[a-z]+(?:_[a-z0-9]+)+\b|(?:^|\s)--?[a-z0-9-]+/gi, " ")
     .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
     .replace(/\bv?\d+(?:\.\d+)+(?:-[A-Za-z0-9.-]+)?\b|\b0[xob][0-9a-f]+\b|\b\d+(?:\.\d+)?(?:ms|ns|us|s|m|h|d|kb|mb|gb|tb|k|b|px|rem|em|vh|vw|fps|hz)\b/gi, " ")
     .replace(/\b[A-Z][A-Z0-9_]{1,24}\b/g, " ")
@@ -80,8 +80,8 @@ export function extractUiLabels(toolName, args = {}) {
   const push = (v) => { if (typeof v === "string" && v.trim()) out.push(v.trim()); };
   if (norm === "update_steps" || norm === "update_plan" || norm === "todo_write") {
     for (const s of Array.isArray(a.steps ?? a.plan) ? (a.steps ?? a.plan) : []) push(s?.title ?? s?.step);
-    for (const t of Array.isArray(a.todos) ? a.todos : []) push(t?.content ?? t?.title ?? t?.subject);
-  } else if (norm === "task_create" || norm === "task_update") push(a.subject ?? a.title);
+    for (const t of Array.isArray(a.todos) ? a.todos : []) { push(t?.content ?? t?.title ?? t?.subject); push(t?.activeForm); }
+  } else if (norm === "task_create" || norm === "task_update") { push(a.subject ?? a.title); push(a.activeForm); }
   else if (norm === "ask_question") {
     for (const q of Array.isArray(a.questions) ? a.questions : []) {
       push(q?.header); push(q?.question);
@@ -154,7 +154,7 @@ export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false
   const cleanedRaw = sanitizeInvisibleChars(clipped);
   const techAllowed = Boolean(allowTechnical || isExplicitTechnicalRequest(prompt));
   const { proseText, proseLines, codeBlockCount } = extractProseRegions(cleanedRaw);
-  const proseNoLinks = proseText.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "");
+  const proseNoLinks = proseText.replace(/\[([^\[\]\n]{1,300})\]\([^()\s]{1,500}\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "");
   const proseNoCode = proseNoLinks.replace(/`[^`\n]{1,200}`/g, " ");
   const findings = [];
   const add = (id, severity, weight, label, sample = "") => findings.push({ id, severity, weight, label, sample: String(sample).trim().slice(0, 40) });
@@ -315,7 +315,7 @@ export function analyzeDiscourseStructure(rawText, { prompt = "" } = {}) {
   }
   flush();
 
-  const proseParas = blocks.map((ls) => ls.join(" ").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "").trim()).filter(Boolean);
+  const proseParas = blocks.map((ls) => ls.join(" ").replace(/\[([^\[\]\n]{1,300})\]\([^()\s]{1,500}\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "").trim()).filter(Boolean);
   const totalChars = proseParas.reduce((a, p) => a + p.length, 0);
   const findings = [];
   const add = (id, weight, label, sample = "") => findings.push({ id, weight, label, sample: String(sample).trim().slice(0, 40) });

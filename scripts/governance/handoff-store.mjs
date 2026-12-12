@@ -8,6 +8,8 @@ import { readGitLedger } from "./fact-ledger.mjs";
 export { computeWorkspaceKey };
 
 const MAX_SNAPS = 20;
+const asList = (x) => (Array.isArray(x) ? x : (x ? [x] : [])).map(String);
+const dirtyDigest = (files) => sha256(JSON.stringify([...files].sort()));
 const sessionLoc = (cid, d) => { const dir = ensureDir(join(resolve(d || defaultDataDir()), "sessions")), k = sha256(String(cid || "default")).slice(0, 24); return { file: join(dir, `${k}.json`), lock: join(dir, `.${k}.lock`) }; };
 function wsHandoffDir(cwd, gitRoot, dataDir = null, create = true) {
   const wk = computeWorkspaceKey(cwd, gitRoot), root = resolveSharedHandoffBaseDir(dataDir), dir = join(root, wk), lock = join(dir, "latest.json.lock");
@@ -47,9 +49,9 @@ export function saveHandoffSnapshot({ cwd, gitRoot = null, gitLedger = null, led
     schemaVersion: 2, snapshotId, workspaceKey: wk, producerHost: host || process.env.HSTACK_HOST || (process.env.CLAUDE_PLUGIN_ROOT ? "claude" : "antigravity"),
     savedAt: new Date().toISOString(), pinned: Boolean(pinOwner), pinOwner: pinOwner || null, auto: Boolean(auto),
     relayDepth: Math.max(0, Math.floor(Number(relayDepth) || 0)), objective: objText,
-    verifiedFacts: (verifiedFacts ?? []).slice(0, 40), remainingTasks: (remainingTasks ?? []).slice(0, 40),
-    failedApproaches: (failedApproaches ?? []).slice(0, 20), openRisks: (openRisks ?? []).slice(0, 20),
-    machineEvidence: { gitRoot: git.gitRoot, branch: git.branch || "", head: git.head || "", dirtyFiles: allDirty.slice(0, 200), dirtyFileTotalCount: allDirty.length, dirtyFilesTruncated: allDirty.length > 200, diffStatLines: git.diffStatLines ?? 0, modifiedFiles: (ledger?.modifiedFiles ?? []).slice(0, 200), inspectedFiles: (ledger?.inspectedFiles ?? []).slice(0, 200), verificationCommands: (ledger?.verificationCommands ?? []).slice(-20) },
+    verifiedFacts: asList(verifiedFacts).slice(0, 40), remainingTasks: asList(remainingTasks).slice(0, 40),
+    failedApproaches: asList(failedApproaches).slice(0, 20), openRisks: asList(openRisks).slice(0, 20),
+    machineEvidence: { gitRoot: git.gitRoot, branch: git.branch || "", head: git.head || "", dirtyFiles: allDirty.slice(0, 200), dirtyFileTotalCount: allDirty.length, dirtyFilesTruncated: allDirty.length > 200, dirtyFilesSha256: dirtyDigest(allDirty), diffStatLines: git.diffStatLines ?? 0, modifiedFiles: (ledger?.modifiedFiles ?? []).slice(0, 200), inspectedFiles: (ledger?.inspectedFiles ?? []).slice(0, 200), verificationCommands: (ledger?.verificationCommands ?? []).slice(-20) },
   };
   withFileLock(lock, () => {
     writeJsonAtomic(snapFile(dir, snapshotId), record);
@@ -86,16 +88,16 @@ export function loadHandoffSnapshot({ cwd, gitRoot = null, snapshotId = "", gitL
   if (!rec || typeof rec !== "object" || Array.isArray(rec)) return { ok: false, error: `스냅샷을 읽을 수 없습니다: ${tid}` };
   const git = gitLedger ?? readGitLedger(root), ev = rec.machineEvidence ?? {}, dirty = ev.dirtyFiles ?? [], curDirty = git.allDirtyFiles ?? [];
   const headDrift = Boolean(ev.head) !== Boolean(git.head) || Boolean(ev.head && git.head && ev.head !== git.head);
-  const treeDrift = headDrift || curDirty.length !== (ev.dirtyFilesTruncated ? Number(ev.dirtyFileTotalCount) : dirty.length) || curDirty.some((f) => !dirty.includes(f));
+  const treeDrift = headDrift || (typeof ev.dirtyFilesSha256 === "string" ? dirtyDigest(curDirty) !== ev.dirtyFilesSha256 : (curDirty.length !== (ev.dirtyFilesTruncated ? Number(ev.dirtyFileTotalCount) : dirty.length) || curDirty.some((f) => !dirty.includes(f))));
   const lines = [
     `[팩트 증류 인수인계서] (${rec.snapshotId || tid}) (${rec.savedAt || ""})${rec.producerHost ? ` [${rec.producerHost}]` : ""}`,
     `목표: ${rec.objective ?? ""}`,
     `브랜치/HEAD: ${ev.branch || "-"}@${ev.head || "-"}${headDrift ? ` (현재 HEAD ${git.head}로 변경됨)` : ""}`,
     ...(treeDrift ? [`[작업 트리 변동 감지] 현재 변경 파일 ${curDirty.length}건`] : []),
     `변경 파일(${ev.dirtyFileTotalCount ?? dirty.length}건): ${dirty.slice(0, 15).join(", ") || "없음"}`,
-    `검증된 팩트:\n${(rec.verifiedFacts ?? []).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
-    `남은 작업:\n${(rec.remainingTasks ?? []).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
-    `미해소 위험:\n${(rec.openRisks ?? []).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
+    `검증된 팩트:\n${asList(rec.verifiedFacts).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
+    `남은 작업:\n${asList(rec.remainingTasks).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
+    `미해소 위험:\n${asList(rec.openRisks).map((x) => `- ${x}`).join("\n") || "- 없음"}`,
   ];
   return { ok: true, snapshotId: rec.snapshotId ?? tid, record: rec, headDrift, treeDrift, formattedText: lines.join("\n") };
 }

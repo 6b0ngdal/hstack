@@ -242,20 +242,6 @@ export function normalizeEffortForModel(modelId, requestedEffort, { allowExtreme
   return { effort: spec.defaultEffort, adjusted: false, reason: null };
 }
 
-export function assertImmutableMidNodeTransition(currentAssignment, nextAssignment) {
-  if (!currentAssignment || !nextAssignment) return { allowed: true };
-  const curSpec = FIVE_MODELS[currentAssignment.model];
-  if (curSpec?.nodeBoundaryImmutable) {
-    if (currentAssignment.model !== nextAssignment.model || currentAssignment.effort !== nextAssignment.effort) {
-      throw Object.assign(
-        new Error(`Gemini 4 계열(${currentAssignment.model}:${currentAssignment.effort})은 노드 실행 도중 모델이나 강도를 바꿀 수 없습니다. 노드 경계에서만 전환하세요.`),
-        { code: "ERR_GEMINI_MID_NODE_SWITCH" },
-      );
-    }
-  }
-  return { allowed: true };
-}
-
 export function pickRunnerForModel(modelId, { preferredRunner = null, availableRunners = null } = {}) {
   const spec = FIVE_MODELS[modelId];
   if (!spec) throw Object.assign(new Error(`알 수 없는 모델: ${modelId}`), { code: "ERR_UNSUPPORTED_MODEL" });
@@ -338,12 +324,26 @@ export function assignModelForNode({
     return keys.some((k) => Object.hasOwn(quotaStatus.buckets, k) && Number(quotaStatus.buckets[k]) <= floor);
   };
 
+  const contextTokens = Number(estimatedContextTokens) || 0;
+  const fitsWindow = (modelId) => Boolean(FIVE_MODELS[modelId]) && !excluded.has(FIVE_MODELS[modelId].family) && FIVE_MODELS[modelId].maxContextTokens >= contextTokens;
+  if (!chain.some((c) => fitsWindow(c.model))) {
+    const wider = ALLOWED_MODEL_IDS.filter(fitsWindow);
+    if (wider.length) {
+      chain = [...chain, ...wider.map((id) => ({ model: id, effort: FIVE_MODELS[id].defaultEffort }))];
+      reasons.push("context_window_wider_model");
+    } else {
+      reasons.push("context_window_exceeded");
+    }
+  }
+  const enforceWindow = !reasons.includes("context_window_exceeded");
+
   const filtered = [];
   const seen = new Set();
   for (const item of chain) {
     const spec = FIVE_MODELS[item.model];
     if (!spec) continue;
     if (excluded.has(spec.family)) continue;
+    if (enforceWindow && spec.maxContextTokens < contextTokens) continue;
     const norm = normalizeEffortForModel(item.model, item.effort, { allowExtremeMax });
     const key = `${item.model}:${norm.effort}`;
     if (seen.has(key)) continue;
@@ -402,33 +402,67 @@ export function assignModelForNode({
     nodeBoundaryImmutable: primary.nodeBoundaryImmutable,
     fallbacks: ordered.slice(1),
     reasons,
+    contextWindowExceeded: reasons.includes("context_window_exceeded"),
   };
 }
 
+const MODEL_RANK_ORDER = Object.freeze(["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "gpt-6.3-astra", "claude-mythos-5-2"]);
+const EFFORT_RANK_ORDER = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
+
+function assignmentRank(assignment) {
+  return MODEL_RANK_ORDER.indexOf(assignment?.model) * EFFORT_RANK_ORDER.length + EFFORT_RANK_ORDER.indexOf(assignment?.effort);
+}
+
 export function escalateAssignment(current, {
-  nextStep = 1,
   availableRunners = null,
   quotaStatus = null,
   confidentialMode = false,
   estimatedContextTokens = 0,
   prompt = "",
 } = {}) {
-  const curIdx = ESCALATION_LADDER.findIndex((e) => e.model === current?.model && e.effort === current?.effort);
-  const clampedStep = Math.min(4, Math.max(1, Number(nextStep) || 1));
-  const targetIdx = curIdx >= 0
-    ? Math.min(ESCALATION_LADDER.length - 1, curIdx + 1)
-    : Math.min(ESCALATION_LADDER.length - 1, clampedStep - 1);
-  const rung = ESCALATION_LADDER[targetIdx];
-  return assignModelForNode({
-    category: rung.category,
-    role: current?.role ?? "build",
-    prompt,
-    estimatedContextTokens,
-    confidentialMode,
-    availableRunners,
-    quotaStatus,
-    escalationStep: 0,
-  });
+  const curRank = assignmentRank(current);
+  const rung = ESCALATION_LADDER.find((e) => assignmentRank(e) > curRank);
+  const next = rung
+    ? assignModelForNode({
+      category: rung.category,
+      role: current?.role ?? "build",
+      prompt,
+      estimatedContextTokens,
+      confidentialMode,
+      availableRunners,
+      quotaStatus,
+      escalationStep: 0,
+    })
+    : null;
+  const candidates = next ? [next, ...next.fallbacks].filter((c) => assignmentRank(c) >= curRank) : [];
+  if (!candidates.length) {
+    const spec = FIVE_MODELS[current?.model];
+    if (!spec) throw Object.assign(new Error(`알 수 없는 모델: ${current?.model}`), { code: "ERR_UNSUPPORTED_MODEL" });
+    return {
+      ...current,
+      displayName: spec.displayName,
+      family: spec.family,
+      runner: current.runner ?? pickRunnerForModel(current.model, { availableRunners }),
+      guardrail: spec.guardrail,
+      nodeBoundaryImmutable: spec.nodeBoundaryImmutable,
+      fallbacks: (current.fallbacks ?? []).filter((c) => assignmentRank(c) >= curRank),
+      reasons: [...(current.reasons ?? []), "escalation_ceiling_hold"],
+    };
+  }
+  if (candidates[0] === next) return { ...next, fallbacks: candidates.slice(1) };
+  const primary = candidates[0];
+  return {
+    ...next,
+    model: primary.model,
+    displayName: primary.displayName,
+    family: primary.family,
+    effort: primary.effort,
+    runner: primary.runner,
+    guardrail: primary.guardrail,
+    nodeBoundaryImmutable: primary.nodeBoundaryImmutable,
+    fallbacks: candidates.slice(1),
+    reasons: [...next.reasons, "escalation_monotonic_floor"],
+  };
 }
 
 export function selectCrossFamilyReviewers(producerAssignments = [], opts = {}) {
@@ -553,8 +587,7 @@ export function buildWorkerDirectivePrompt({
     .filter((p) => existsSync(p));
 
   const lines = [
-    `Read ${workerMd} before anything else.`,
-    "",
+    ...(existsSync(workerMd) ? [`Read ${workerMd} before anything else.`, ""] : []),
     `[RUN GOAL] ${runGoal || node?.label || node?.id || "작업 완수"}`,
     `[ASSIGNED MODEL] ${assignment?.displayName || assignment?.model || "auto"} (${assignment?.effort || "medium"}) via ${assignment?.runner || "auto"}`,
   ];
@@ -694,6 +727,10 @@ export function decideExecutionTopology({
   const fileCount = Array.isArray(candidateFiles) && candidateFiles.length
     ? candidateFiles.length
     : new Set(list.flatMap((n) => n.writeScope ?? [])).size;
+  const preMetrics = computeGraphMetrics(list);
+  if (preMetrics.hasCycle) {
+    return { ok: false, mode: "rejected", code: "ERR_GRAPH_CYCLE", error: "작업 그래프에 순환 의존성이 존재합니다." };
+  }
 
   // 1. 긴 단일 산문·문서 작성은 억지로 쪼개지 않고 단일 최상위 모델 직행
   if (isLongProseOrDoc) {
@@ -738,10 +775,6 @@ export function decideExecutionTopology({
   }
 
   // 3. 1~2개 파일 단순 작업(노드 1~2개 이하이고 병렬 분업 이득 없음)은 단일 직행
-  const preMetrics = computeGraphMetrics(list);
-  if (preMetrics.hasCycle) {
-    return { ok: false, mode: "rejected", code: "ERR_GRAPH_CYCLE", error: "작업 그래프에 순환 의존성이 존재합니다." };
-  }
   if (list.length <= 1 || (fileCount > 0 && fileCount <= 2 && list.length <= 2 && preMetrics.maxParallelWidth <= 1)) {
     const soloCat = list[0]?.category || (Number(estimatedMinutes) >= 20 ? "deep" : "unspecified-high");
     const route = assignModelForNode({

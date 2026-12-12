@@ -154,7 +154,13 @@ export function consumeMcpContext(toolName, token, dataDir = defaultDataDir()) {
 }
 const AGY_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "TOOL_CALL", "TOOL_RESULT", "GENERIC"]);
 const textBlocks = (c, type = "text", key = "text") => (typeof c === "string" ? (type === "text" ? c : "") : (Array.isArray(c) ? c.filter((b) => b?.type === type && typeof b[key] === "string").map((b) => b[key]).join("\n") : ""));
-const stripTrailer = (s) => String(s ?? "").replace(/(?:\r?\n<usage>[\s\S]*<\/usage>|\r?\nagentId:\s*\S+[^\r\n]*|\r?\n\s*\[Harness note,[^\r\n]*\])\s*$/g, "").trimEnd();
+const stripTrailer = (s) => {
+  const t = String(s ?? "").trimEnd();
+  const u = t.endsWith("</usage>") ? t.lastIndexOf("\n<usage>") : -1;
+  if (u >= 0) return t.slice(0, u).trimEnd();
+  const nl = t.lastIndexOf("\n"), last = t.slice(nl + 1);
+  return nl >= 0 && (/^agentId:\s*\S/.test(last) || /^\s*\[Harness note,.*\]$/.test(last)) ? t.slice(0, nl).trimEnd() : t;
+};
 export function parseClaudeTranscript(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== "string") return null;
   let fd = -1, raw = "";
@@ -186,7 +192,7 @@ export function parseClaudeTranscript(transcriptPath) {
     if (typeof row.sessionId === "string") { if (sid && sid !== row.sessionId) continue; sid = row.sessionId; }
     const content = row.message.content;
     if (row.type === "assistant") {
-      if (!hasHeader) break;
+      if (!hasHeader) continue;
       const arr = Array.isArray(content) ? content : [], toolCalls = [];
       for (const b of arr) {
         if (b?.type !== "tool_use" || typeof b.id !== "string" || !b.id) continue;

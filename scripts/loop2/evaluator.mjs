@@ -80,6 +80,7 @@ export function runDeclarativeRules(repoRoot, rulesOverride = null) {
     const excludes = (Array.isArray(rule.excludeGlobs) ? rule.excludeGlobs : []).map(globToRegex);
     const re = new RegExp(rule.pattern, String(rule.flags ?? "").replace(/g/g, ""));
     const matchedFiles = allFiles.filter((f) => globs.some((g) => g.test(f)) && !excludes.some((x) => x.test(f)));
+    if (rule.kind === "require_regex" && !matchedFiles.length) violations.push({ ruleId: rule.id, file: rule.fileGlobs.join(","), message: rule.message || `필수 패턴(${rule.pattern}) 대상 파일 없음` });
     for (const rel of matchedFiles) {
       let content = "";
       try { content = readFileSync(join(root, rel), "utf8"); } catch { continue; }

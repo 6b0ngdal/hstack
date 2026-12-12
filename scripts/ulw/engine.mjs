@@ -12,7 +12,7 @@ import {
   probeNativeQuotaAsync, resolveNativeHarnessBinary, runNativeVerifyAsync,
 } from "../governance/native-harness.mjs";
 import {
-  ALLOWED_MODEL_IDS, assignModelForNode, assertImmutableMidNodeTransition, buildWorkerDirectivePrompt,
+  ALLOWED_MODEL_IDS, assignModelForNode, buildWorkerDirectivePrompt,
   decideExecutionTopology, escalateAssignment, FIVE_MODELS, readPstackSheets, selectCrossFamilyReviewers,
 } from "./router.mjs";
 import {
@@ -20,7 +20,7 @@ import {
 } from "./library.mjs";
 import { detectAvailableRunners, runExternalWorker } from "./runners.mjs";
 import {
-  archiveWorktreeArtifacts, assertSafeId, cleanupSiblingWorktree, DEFAULT_PROTECTED_TEST_GLOBS,
+  archiveWorktreeArtifacts, assertSafeId, cleanupRunGitState, cleanupSiblingWorktree, DEFAULT_PROTECTED_TEST_GLOBS,
   inspectAndScrubWorktreeScope, provisionSiblingWorktree, runGitIsolated, safeNodeDirSlug,
   sealWorktreeToCommit, SingleMergeQueue, validateExclusiveWriteScopes,
 } from "./worktree.mjs";
@@ -32,6 +32,7 @@ export const DEFAULT_RUNNER_CONCURRENCY = Object.freeze({
   agy: 3,
 });
 
+const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const MAX_ROOT_CAUSE_CHARS = 500;
 const RE_LINE_COL = /:\d+(?::\d+)?/g;
 const RE_HEX_TOKEN = /\b[0-9a-f]{7,40}\b/g;
@@ -42,6 +43,19 @@ const RE_BUILTIN_REWARD_HACK = /\b(?:test|it|describe|t)\s*\.\s*(?:skip|only|tod
 async function restoreWorktreeToBase(worktreePath, baseSha, env = process.env) {
   await runGitIsolated(worktreePath, ["reset", "--hard", baseSha], { env });
   await runGitIsolated(worktreePath, ["clean", "-fd"], { env });
+}
+
+async function snapshotLiveRepo(repoRoot, env = process.env) {
+  const spec = ["--", ".", ":(exclude).hstack", ":(exclude).harness"];
+  const nulList = async (args) => (await runGitIsolated(repoRoot, args, { env })).stdout.split("\0").filter(Boolean);
+  const head = (await runGitIsolated(repoRoot, ["rev-parse", "HEAD"], { env })).stdout;
+  const status = (await runGitIsolated(repoRoot, ["status", "--porcelain", "-z", "-uall", ...spec], { env })).stdout;
+  const changed = [...new Set([
+    ...await nulList(["diff", "HEAD", "--name-only", "-z", ...spec]),
+    ...await nulList(["ls-files", "--others", "--exclude-standard", "-z", ...spec]),
+  ])].filter((rel) => existsSync(join(repoRoot, rel)));
+  const blobs = changed.length ? (await runGitIsolated(repoRoot, ["hash-object", "--stdin-paths"], { env, input: `${changed.join("\n")}\n` })).stdout : "";
+  return sha256([head, status, changed.join("\0"), blobs].join("\n---\n"));
 }
 
 async function runBuiltinFallbackVerifyAsync({
@@ -112,8 +126,7 @@ async function runBuiltinFallbackVerifyAsync({
   // 5. 명령 실패 및 기준선 면제 판정
   if (cmdRes.error || cmdRes.signal || cmdRes.status !== 0) {
     const errText = (cmdRes.stderr || cmdRes.stdout || `exit=${cmdRes.status}`).slice(0, 600);
-    const sigHash = normalizeErrorSignature(errText, "baseline_failure").hash;
-    if (Array.isArray(baselineSignatures) && baselineSignatures.includes(sigHash)) {
+    if (isBaselineFailure(`${cmdRes.stdout || ""}\n${cmdRes.stderr || ""}`, baselineSignatures)) {
       return { passed: true };
     }
     return {
@@ -255,6 +268,17 @@ export function decideRepairStrategy({
   };
 }
 
+function failureSignatures(text) {
+  const combined = String(text ?? "").trim();
+  const failLines = combined.split(/\r?\n/).filter((l) => /(?:FAIL|not ok|AssertionError|Error:|✗|✖)/i.test(l));
+  return [...new Set((failLines.length ? failLines : [combined.slice(0, 240)]).map((l) => normalizeErrorSignature(l, "baseline_failure").hash))];
+}
+
+function isBaselineFailure(text, baselineSignatures = []) {
+  const sigs = failureSignatures(text);
+  return Array.isArray(baselineSignatures) && sigs.length > 0 && sigs.every((h) => baselineSignatures.includes(h));
+}
+
 // --- 착수 전 기존 실패 기준선 기록 ---
 export async function captureBaselineFailures({ repoRoot, baselineVerifyCmd = "", env = process.env } = {}) {
   const cmd = String(baselineVerifyCmd ?? "").trim();
@@ -265,13 +289,10 @@ export async function captureBaselineFailures({ repoRoot, baselineVerifyCmd = ""
   const ok = !res.error && !res.signal && res.status === 0;
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`.trim();
   if (ok) return { captured: true, passed: true, signatures: [], exitCode: 0, outputSnippet: combined.slice(0, 400) };
-  // 실패 라인별 시그니처 추출
-  const failLines = combined.split(/\r?\n/).filter((l) => /(?:FAIL|not ok|AssertionError|Error:|✗|✖)/i.test(l));
-  const sigs = (failLines.length ? failLines : [combined.slice(0, 240)]).map((l) => normalizeErrorSignature(l, "baseline_failure").hash);
   return {
     captured: true,
     passed: false,
-    signatures: [...new Set(sigs)],
+    signatures: failureSignatures(combined),
     exitCode: res.status ?? 1,
     outputSnippet: combined.slice(0, 600),
   };
@@ -477,14 +498,20 @@ export async function runCrossFamilyReviewGate({
       env,
     });
     const text = r.output || r.rawStderr || "";
-    const verdict = /\bISSUES\b|\[감사 판정:\s*반려\]/i.test(text) ? "ISSUES" : "PASS";
-    return { verdict, findings: verdict === "ISSUES" ? [{ summary: text.slice(0, 400), evidenceVerified: false }] : [], raw: text };
+    if (!r.ok) {
+      return { verdict: "ERROR", findings: [{ summary: `검수자 실행 실패(${r.failureKind || "worker_failed"}): ${text.slice(0, 400)}`, evidenceVerified: false }], raw: text };
+    }
+    const verdict = [...text.matchAll(/^\s*VERDICT:\s*(PASS|ISSUES)\b/gim)].pop()?.[1]?.toUpperCase()
+      ?? text.match(/^\s*(PASS|ISSUES)\b/i)?.[1]?.toUpperCase()
+      ?? (/\[감사 판정:\s*반려\]/.test(text) ? "ISSUES" : "ERROR");
+    return { verdict, findings: verdict === "PASS" ? [] : [{ summary: text.slice(0, 400), evidenceVerified: false }], raw: text };
   };
 
   const basePrompt = (lens) => [
     `[교차 검수 (${lens})] 변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
     diffSummary ? `변경 요약:\n${diffSummary.slice(0, 4000)}` : "",
     "실제 파일과 줄 번호 근거로 입증 가능한 결함만 ISSUES로 보고하고, 없으면 PASS로 답하라.",
+    "마지막 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: ISSUES` 중 하나만 적어라.",
   ].filter(Boolean).join("\n");
 
   const [deepR1, wideR1] = await Promise.all([
@@ -495,6 +522,13 @@ export async function runCrossFamilyReviewGate({
   const rounds = [{ round: 1, deep: deepR1, wide: wideR1 }];
   let finalVerdict = "PASS";
   let adoptedFindings = [];
+  const reviewerError = (...rs) => {
+    const failed = rs.filter((x) => x.verdict !== "PASS" && x.verdict !== "ISSUES");
+    if (!failed.length) return null;
+    return { ok: false, verdict: "ERROR", reviewers, rounds, adoptedFindings: failed.flatMap((x) => x.findings ?? []) };
+  };
+  const r1Error = reviewerError(deepR1, wideR1);
+  if (r1Error) return r1Error;
 
   if (deepR1.verdict === "PASS" && wideR1.verdict === "PASS") {
     return { ok: true, verdict: "PASS", reviewers, rounds, adoptedFindings: [] };
@@ -518,12 +552,15 @@ export async function runCrossFamilyReviewGate({
       `상대 검수자(${challengerKind}) 지적 사항: ${JSON.stringify(challenger.findings ?? [])}`,
       `기계 스팬 검증 결과: 유효=${citeAudit.verified.length}건, 허위=${citeAudit.forged.length}건`,
       "실제 코드와 실행 근거로 지적의 진위를 판정하고 최종 PASS 또는 ISSUES를 반환하라.",
+      "마지막 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: ISSUES` 중 하나만 적어라.",
     ].join("\n");
     const [dNext, wNext] = await Promise.all([
       runReviewer("deep", reviewers.deep, debatePrompt, debateRound + 1),
       runReviewer("wide", reviewers.wide, debatePrompt, debateRound + 1),
     ]);
     rounds.push({ round: debateRound + 1, debateRound, deep: dNext, wide: wNext, citeAudit });
+    const debateError = reviewerError(dNext, wNext);
+    if (debateError) return debateError;
     curDeep = dNext;
     curWide = wNext;
     if (curDeep.verdict === curWide.verdict) {
@@ -654,7 +691,7 @@ export function planUlwRun({
       availableRunners,
     });
   }
-  const producers = Object.values(assignments).filter((_, i) => (topo.nodes[i]?.writeScope?.length ?? 0) > 0);
+  const producers = topo.nodes.filter((n) => (n.writeScope?.length ?? 0) > 0).map((n) => assignments[n.id]);
   const crossReviewers = producers.length ? selectCrossFamilyReviewers(producers, { availableRunners, confidentialMode }) : null;
 
   return {
@@ -769,7 +806,8 @@ export async function runUlwGraph({
     if (preserveSet.has(n.id) && prev && (prev.status === "merged" || prev.status === "accepted")) {
       nodeStates[n.id] = { ...prev, reusedFromCache: true };
     } else {
-      const assignment = assignModelForNode({
+      const useDirectRoute = plan.mode === "direct_single" && plan.directRoute && !n.runner && (n.confidentialMode ?? confidentialMode) === confidentialMode;
+      const assignment = useDirectRoute ? { ...plan.directRoute } : assignModelForNode({
         category: n.category || "unspecified-high",
         role: n.role || "build",
         prompt: n.prompt || goal,
@@ -823,6 +861,11 @@ export async function runUlwGraph({
     baseline,
     quotaStatus,
     definitionNodes: graphNodes,
+    options: {
+      candidateFiles, isLongProseOrDoc, isTightlyCoupledSingleProblem, importCouplingRatio, fanoutJustification,
+      baselineVerifyCmd, integrationVerifyCmd, protectedTests, globalConcurrency, runnerConcurrency,
+      maxRepairRounds, landMode, confidentialMode, estimatedContextTokens,
+    },
     nodes: nodeStates,
     eventsCount: 0,
     startedAt: existingState?.startedAt ?? new Date().toISOString(),
@@ -892,9 +935,17 @@ export async function runUlwGraph({
     let repairBrief = null;
     let currentWorktree = null;
     let nodeBaseSha = mergeQueue.acceptedTip;
+    const cancelNode = () => {
+      st.status = "cancelled";
+      st.timeline.finishedAtMs = Date.now();
+      emit("NodeCancelled", { nodeId });
+      persistState();
+      return { ok: false, nodeId, cancelled: true };
+    };
 
     try {
       while (true) {
+        if (signal?.aborted) return cancelNode();
         st.attempts++;
         if (hasWrite && !currentWorktree) {
           nodeBaseSha = mergeQueue.acceptedTip;
@@ -922,6 +973,7 @@ export async function runUlwGraph({
         });
 
         const nodeTmpDir = currentWorktree?.tmpDir || join(paths.dir, "tmp", safeNodeDirSlug(nodeId));
+        const liveSnapBefore = hasWrite ? null : await snapshotLiveRepo(absRepo, env);
         // 작업원 실행(보안 필터 오탐 시 Claude Mythos 5.2로 즉시 우회)
         let workerRes = await runExternalWorker({
           runner: st.assignment.runner,
@@ -1002,6 +1054,10 @@ export async function runUlwGraph({
           }
         }
 
+        if (!hasWrite && await snapshotLiveRepo(absRepo, env) !== liveSnapBefore) {
+          workerRes = { ok: false, failureKind: "read_only_write_detected", rawStderr: "읽기 전용 노드 실행 중 메인 작업 폴더(추적 파일·새 파일·HEAD) 변경 감지" };
+        }
+        if (signal?.aborted) return cancelNode();
         // 워커 완료 주장은 무조건 불신(reported_done) -> 실물 검문소 진입
         st.status = "reported_done";
         let verifyFailure = null;
@@ -1049,8 +1105,7 @@ export async function runUlwGraph({
               st.nativeReceipt = nv.nativeReceipt ?? null;
               if (!nv.skipped && !nv.passed) {
                 // 기준선에 이미 있던 동일 실패 시그니처인지 확인(보안·눈속임·Exit 86은 절대 면제 불가)
-                const sigHash = normalizeErrorSignature(nv.error, "baseline_failure").hash;
-                const isExemptBaseline = nv.failureKind === "verify_command_failed" && baseline.signatures.includes(sigHash);
+                const isExemptBaseline = nv.failureKind === "verify_command_failed" && isBaselineFailure(nv.error, baseline.signatures);
                 if (!isExemptBaseline) {
                   verifyFailure = { failureKind: nv.failureKind || "verify_command_failed", error: nv.error || "네이티브 실물 검증 실패" };
                 }
@@ -1166,7 +1221,7 @@ export async function runUlwGraph({
           treeHistory: st.treeHistory,
           sigCounts: st.sigCounts,
           repairRound: st.repairRound,
-          maxRepairRounds,
+          maxRepairRounds: verifyFailure.failureKind === "read_only_write_detected" ? 0 : maxRepairRounds,
           originalGoal: node.prompt || goal,
         });
         st.sigCounts[decision.signature.hash] = decision.nextSigCount;
@@ -1221,7 +1276,6 @@ export async function runUlwGraph({
           // 최대 4단계 단조 모델 승격
           st.escalationStep = Math.min(4, (st.escalationStep ?? 0) + 1);
           const nextAssign = escalateAssignment(st.assignment, {
-            nextStep: st.escalationStep,
             availableRunners: plan.availableRunners,
             quotaStatus,
             confidentialMode,
@@ -1238,7 +1292,6 @@ export async function runUlwGraph({
           });
         } else {
           // 단순 1회 실패: 제자리 수리 (Gemini 4 계열은 노드 내부 강도·모델 고정)
-          assertImmutableMidNodeTransition(st.assignment, st.assignment);
           emit("NodeInPlaceRepair", { nodeId, round: st.repairRound, reason: decision.reason });
         }
         persistState();
@@ -1256,7 +1309,7 @@ export async function runUlwGraph({
   await new Promise((resolveLoop) => {
     const pump = () => {
       let launched = true;
-      while (launched) {
+      while (launched && !signal?.aborted) {
         launched = false;
         for (let i = 0; i < readyQueue.length; i++) {
           const nid = readyQueue[i];
@@ -1277,7 +1330,7 @@ export async function runUlwGraph({
                   pushReady(childId);
                 }
               }
-            } else {
+            } else if (!res.cancelled) {
               markDescendantsSkipped(nid);
             }
             pump();
@@ -1293,19 +1346,26 @@ export async function runUlwGraph({
           break;
         }
       }
-      if (runningPromises.size === 0 && readyQueue.length === 0) {
+      if (runningPromises.size === 0 && (readyQueue.length === 0 || signal?.aborted)) {
         resolveLoop();
       }
     };
     pump();
   });
 
+  const aborted = Boolean(signal?.aborted);
+  if (aborted) {
+    for (const st of Object.values(nodeStates)) {
+      if (st.status === "pending" || st.status === "ready") st.status = "cancelled";
+    }
+  }
+
   // 4. 생산자 변경이 있으면 타사 모델 교차 검수 게이트 실행
   const allNodesArr = Object.values(nodeStates);
   const failedNodes = allNodesArr.filter((n) => n.status === "failed");
   const allChangedFiles = [...new Set(allNodesArr.flatMap((n) => n.changedFiles ?? []))];
   let crossReview = null;
-  if (failedNodes.length === 0 && enableCrossReview && allChangedFiles.length > 0 && (reviewExecutor || customExecutor === null)) {
+  if (!aborted && failedNodes.length === 0 && enableCrossReview && allChangedFiles.length > 0 && (reviewExecutor || customExecutor === null)) {
     const producerAssignments = allNodesArr.filter((n) => (n.changedFiles?.length ?? 0) > 0).map((n) => n.assignment);
     const diffRes = await runGitIsolated(absRepo, ["diff", "--stat", baseSha, mergeQueue.acceptedTip], { env });
     crossReview = await runCrossFamilyReviewGate({
@@ -1325,13 +1385,14 @@ export async function runUlwGraph({
 
   // 5. 최종 안전 착륙(메인 작업 폴더 반영)
   let landing = { ok: true, landed: false, reason: "skipped" };
-  if (failedNodes.length === 0 && (!crossReview || crossReview.ok) && autoLand && allChangedFiles.length > 0) {
+  if (!aborted && failedNodes.length === 0 && (!crossReview || crossReview.ok) && autoLand && allChangedFiles.length > 0) {
     landing = await mergeQueue.landToWorkspace({ mode: landMode });
     emit("RunLanded", landing);
   }
+  await cleanupRunGitState({ repoRoot: absRepo, runId, keepAcceptedRef: !landing.landed && mergeQueue.acceptedTip !== baseSha, env });
 
-  const allOk = failedNodes.length === 0 && (!crossReview || crossReview.ok) && landing.ok;
-  state.status = allOk ? "completed" : (crossReview && !crossReview.ok ? "review_rejected" : "failed");
+  const allOk = !aborted && failedNodes.length === 0 && (!crossReview || crossReview.ok) && landing.ok;
+  state.status = allOk ? "completed" : aborted ? "cancelled" : (crossReview && !crossReview.ok ? "review_rejected" : "failed");
   state.crossReview = crossReview;
   state.landing = landing;
   state.finishedAt = new Date().toISOString();
@@ -1391,6 +1452,7 @@ export async function retryUlwRun({
     return n;
   });
   return runUlwGraph({
+    ...(prev.options ?? {}),
     repoRoot: absRepo,
     runId,
     goal: prev.goal,
@@ -1453,6 +1515,7 @@ export async function amendUlwRun({
   for (const n of nodes) evaluateNode(n.id);
 
   const res = await runUlwGraph({
+    ...(prev.options ?? {}),
     repoRoot: absRepo,
     runId,
     goal: goal ?? prev.goal,
@@ -1469,12 +1532,12 @@ export async function amendUlwRun({
   return { ...res, preservedNodeIds: [...preserved], rerunNodeIds: [...dirty] };
 }
 
-export function inspectUlwReadiness({ env = process.env, root = process.cwd() } = {}) {
+export function inspectUlwReadiness({ env = process.env } = {}) {
   const runners = detectAvailableRunners(env);
   const nativeBin = resolveNativeHarnessBinary(env);
   const pstack = readPstackSheets(env);
-  const hamModeSkillPath = join(resolve(root), "skills", "ham-mode", "SKILL.md");
-  const squadSkillPath = join(resolve(root), "skills", "squad", "SKILL.md");
+  const hamModeSkillPath = join(PLUGIN_ROOT, "skills", "ham-mode", "SKILL.md");
+  const squadSkillPath = join(PLUGIN_ROOT, "skills", "squad", "SKILL.md");
   const hamModeSkillExists = existsSync(hamModeSkillPath);
   const squadSkillExists = existsSync(squadSkillPath);
   const skillExists = hamModeSkillExists && squadSkillExists;
@@ -1571,7 +1634,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
 
   try {
     if (sub === "runners") {
-      const info = inspectUlwReadiness({ env, root });
+      const info = inspectUlwReadiness({ env });
       const quota = noQuota ? null : await probeNativeQuotaAsync({ env });
       return emit({ ...info, quota }, info.ok ? 0 : 1);
     }

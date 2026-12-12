@@ -1,5 +1,5 @@
 // ulw-dag 계층 2: Glob 곱 오토마타 배타 구역 검증, 저장소 바깥 옆자리 임시 작업방, 아티팩트 회수, 단일 직렬 합류 창구
-import { cpSync, existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, readdirSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import {
   cleanGitEnv, computeWorkspaceKey, defaultDataDir, ensureDir, hasUnsafePathSymlink,
@@ -415,6 +415,20 @@ export async function cleanupSiblingWorktree({ repoRoot, runId, nodeId, worktree
   }
   await runGitIsolated(repoRoot, ["worktree", "prune"], { env });
   return { ok: true, archived };
+}
+
+export async function cleanupRunGitState({ repoRoot, runId, keepAcceptedRef = false, env = process.env } = {}) {
+  const absRepo = resolve(repoRoot);
+  const prefix = `refs/hstack-ulw/${assertSafeId(runId, "runId")}/`;
+  const list = await runGitIsolated(absRepo, ["for-each-ref", "--format=%(refname)", prefix], { env });
+  const refs = String(list.stdout || "").split(/\r?\n/).map((s) => s.trim())
+    .filter((ref) => ref && !(keepAcceptedRef && ref === `${prefix}accepted`));
+  for (const ref of refs) await runGitIsolated(absRepo, ["update-ref", "-d", ref], { env });
+  const { siblingRoot, runDir } = siblingWorktreePath(absRepo, runId, "cleanup");
+  for (const dir of [runDir, siblingRoot]) {
+    try { rmdirSync(dir); } catch {}
+  }
+  return { ok: true, deletedRefs: refs };
 }
 
 function parseNulList(raw) {

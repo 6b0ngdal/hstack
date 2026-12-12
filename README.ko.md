@@ -13,7 +13,7 @@
 | 코어 | `scripts/core/{io,guard}.mjs`, `scripts/host/host.mjs` | 원자 I/O, 심링크·잠금 방어, 비동기 프로세스 그룹 실행기, 한국어 사고-담화 브리지(찰떡 의도 복원·상황별 답변 그릇 설계·인간 문체 및 4대 형식 감지기 `proseMode`), 양 호스트 정규화 및 1회용 MCP 토큰 |
 | 거버넌스 | `scripts/governance/{constants,fact-ledger,tree-receipt,decide-gate,handoff-store,native-harness}.mjs` | 쉘 명령 분류기, 증분 트랜스크립트 원장, 작업 트리 지문·GC, R1~R9 게이트, 공유 핸드오프 스토어, `genius-harness` 브리지(1-hop 고속 RevertProof 축소·동적 타임아웃) |
 | 훅 & 서버 | `scripts/{session-start,prompt-router,pre-tool-use,pre-tool-gate,post-invocation,stop,setup}.mjs`, `scripts/hooks/claude.mjs`, `scripts/mcp/server.mjs` | Antigravity 5종·Claude Code 4종 훅(상시 `ham-mode` 총감독 자동 구동, 읽기 전용 워커 readonly 셸 허용), MCP `verify_completion`·`manage_handoff`·`manage_squad`(하위 호환 `manage_ulw`), CLI `verify|relay|gc|handoff|loop2|squad|ham|ulw` |
-| 수렴 엔진 | `scripts/loop2/{scope,evaluator,runner}.mjs`, `.hstack/rules/*.json`, `.hstack/seal.json` | Tree-Hash Epoch Seal(무변경 시 워커 0회 즉시 `converged`), 선언적 불변식 규칙, 비동기 Shadow Worktree 검증 (`ham-mode` 내장 자동 구동) |
+| 수렴 엔진 | `scripts/loop2/{scope,evaluator,runner}.mjs`, `.hstack/rules/*.json`, `.hstack/seal.json` | Tree-Hash Epoch Seal(무변경 시 워커 0회 즉시 `converged`), 선언적 불변식 규칙, Shadow Worktree 검증 API(`runLoop2`에 `workerExecutor` 지정 시, `loop2 run` CLI는 점검 전용) |
 | 정예 분업 엔진 | `scripts/ulw/{router,worktree,runners,library,engine}.mjs`, `skills/squad/SKILL.md` | 5대 모델 파레토 최적 배정, 4대 실행기(Codex·Claude Code·Pi·Antigravity) 격리 구동, 양방향 판단기, Glob 곱 오토마타 배타 구역, 외부 옆자리 작업방 및 단일 직렬 합류 창구, `genius-harness` 실물 검문·새 출발 복구·타사 교차 검수·2단계 무손실 요약·보관함 |
 | 에이전트 & 스킬 | `agents/`, `.claude-plugin/agents/`, `skills/{ham-mode,squad}/SKILL.md`, `rules/AGENTS.md` | 상시 총감독 `ham-mode`와 정예 분업 `squad` 2종 스킬, 읽기 전용 `ham-auditor`·`ham-challenger`(Antigravity 1배 과금 `research` 포인터), 통합 격리 실행 `ham-agent` |
 
@@ -30,10 +30,10 @@ node scripts/setup.mjs doctor --live
 node scripts/mcp/server.mjs --cli squad runners --cwd .
 node scripts/mcp/server.mjs --cli squad plan --cwd . --spec spec.json
 
-# 선언적 불변식 규칙 검사 · 검증 트리 봉인 · 수렴 점검
+# 선언적 불변식 규칙 검사 · 검증 트리 봉인 · 봉인 일치 점검
 node scripts/mcp/server.mjs --cli loop2 rules check --cwd .
 node scripts/mcp/server.mjs --cli loop2 seal --cwd .
-node scripts/mcp/server.mjs --cli loop2 run --cwd .
+node scripts/mcp/server.mjs --cli loop2 run --cwd .   # 점검 전용(워커 미구동): 봉인과 일치하면 converged, 변경분이 있으면 drifted_unsealed
 
 # 고밀도 불변식·속성 퍼저·장애 주입 테스트
 node test/tiers.mjs fast && node test/tiers.mjs full && node test/tiers.mjs fault

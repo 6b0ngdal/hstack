@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSyn
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  cleanGitEnv, defaultDataDir, ensureDir, hasUnsafePathSymlink, isSymlink, MAX_JSON_BYTES,
+  cleanGitEnv, defaultDataDir, ensureDir, hasUnsafePathSymlink, isSymlink,
   openNoFollowRead, readJsonSafe, readProcessStartTicks, resolveGitRootFast, resolveSharedStoreBaseDir, sha256, withFileLock, writeJsonAtomic,
 } from "../core/io.mjs";
 
@@ -309,7 +309,6 @@ export function readLatestVerifyTree(cid, dataDir = defaultDataDir(), cwd = null
 }
 export const writeTreeReceiptForOid = (oid, dataDir = defaultDataDir(), diag = {}) => (isValidTreeOid(oid) ? (writeJsonAtomic(receiptPath(oid, dataDir), { tree: oid, _diagnostic: { ...diag, issuedAt: new Date().toISOString() } }, 0o600), oid) : null);
 export const hasTreeReceipt = (oid, dataDir = defaultDataDir()) => { if (!isValidTreeOid(oid)) return false; try { const s = lstatSync(receiptPath(oid, dataDir)); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } };
-export const readTreeReceipt = (oid, dataDir = defaultDataDir()) => (isValidTreeOid(oid) ? readJsonSafe(receiptPath(oid, dataDir), null, MAX_JSON_BYTES) : null);
 const workerRecPath = (bk, oid, d) => join(resolve(d), "worker-receipts", sha256(bk), `${oid}.json`);
 export const writeWorkerTreeReceiptForOid = (bk, oid, dataDir = defaultDataDir(), diag = {}) => (bk && isValidTreeOid(oid) ? (writeJsonAtomic(workerRecPath(bk, oid, dataDir), { tree: oid, workerOnly: true, _diagnostic: { ...diag, issuedAt: new Date().toISOString() } }, 0o600), oid) : null);
 export const hasWorkerTreeReceipt = (bk, oid, dataDir = defaultDataDir()) => { if (!bk || !isValidTreeOid(oid)) return false; try { const s = lstatSync(workerRecPath(bk, oid, dataDir)); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } };

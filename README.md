@@ -13,7 +13,7 @@
 | Core | `scripts/core/{io,guard}.mjs`, `scripts/host/host.mjs` | Atomic I/O, symlink/lock guards, async process-group runner, Korean thought-to-discourse bridge (tacit intent recovery, adaptive format blueprints, human-prose & structure guard `proseMode`), dual-host normalization & 1-time MCP tokens |
 | Governance | `scripts/governance/{constants,fact-ledger,tree-receipt,decide-gate,handoff-store,native-harness}.mjs` | Shell classifier, incremental transcript ledger, worktree fingerprints & GC, R1~R9 gate, shared handoff store, `genius-harness` bridge (1-hop RevertProof narrowing & dynamic timeout) |
 | Hooks & Server | `scripts/{session-start,prompt-router,pre-tool-use,pre-tool-gate,post-invocation,stop,setup}.mjs`, `scripts/hooks/claude.mjs`, `scripts/mcp/server.mjs` | Antigravity 5 hooks, Claude Code 4 hooks (always-on `ham-mode` orchestration), MCP `verify_completion` / `manage_handoff` / `manage_squad` (alias `manage_ulw`), CLI `verify|relay|gc|handoff|loop2|squad|ham|ulw` |
-| Convergence | `scripts/loop2/{scope,evaluator,runner}.mjs`, `.hstack/rules/*.json`, `.hstack/seal.json` | Tree-Hash Epoch Seal (0-worker instant `converged` when unchanged), declarative invariant rules, async Shadow Worktree verification (auto-driven by `ham-mode`) |
+| Convergence | `scripts/loop2/{scope,evaluator,runner}.mjs`, `.hstack/rules/*.json`, `.hstack/seal.json` | Tree-Hash Epoch Seal (0-worker instant `converged` when unchanged), declarative invariant rules, Shadow Worktree verification API (`runLoop2` with a `workerExecutor`; the `loop2 run` CLI is check-only) |
 | Squad Engine | `scripts/ulw/{router,worktree,runners,library,engine}.mjs`, `skills/squad/SKILL.md` | 5-model Pareto-optimal routing, 4-runner isolated dispatch (Codex/Claude/Pi/Antigravity), bidirectional topology selector, Glob product-automaton write-scope verification, sibling worktrees & single serial merge queue, `genius-harness` verification, clean-slate repair, cross-family review, 2-stage lossless synthesis, template library |
 | Agents & Skills | `agents/`, `.claude-plugin/agents/`, `skills/{ham-mode,squad}/SKILL.md`, `rules/AGENTS.md` | Always-on `ham-mode` + `squad` 2-skill architecture, read-only `ham-auditor` & `ham-challenger` (1x `research` pointers on Antigravity), unified isolated executor `ham-agent` |
 
@@ -33,10 +33,10 @@ node scripts/setup.mjs doctor --live
 node scripts/mcp/server.mjs --cli squad runners --cwd .
 node scripts/mcp/server.mjs --cli squad plan --cwd . --spec spec.json
 
-# Declarative rules check, seal verified tree, and run convergence check
+# Declarative rules check, seal verified tree, and seal-match check
 node scripts/mcp/server.mjs --cli loop2 rules check --cwd .
 node scripts/mcp/server.mjs --cli loop2 seal --cwd .
-node scripts/mcp/server.mjs --cli loop2 run --cwd .
+node scripts/mcp/server.mjs --cli loop2 run --cwd .   # check only, runs no worker: converged when the tree matches the seal, drifted_unsealed otherwise
 
 # High-density invariant, property-fuzzing, and fault test suites
 node test/tiers.mjs fast && node test/tiers.mjs full && node test/tiers.mjs fault

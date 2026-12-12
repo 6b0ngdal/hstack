@@ -38,15 +38,15 @@
 ## 작업 완료 전 증거 기반 검증 및 무조작 자율 수렴
 
 - 면제 문서나 자산만 바꾼 경우를 제외하고 파일을 새로 만들거나 수정한 작업에서는 최종 완료 보고를 작성하기 전에 반드시 완료 검증 도구(`verify_completion`)를 호출해 변경 파일, 직접 확인한 파일, 수정 이후 검증 실행 결과를 대조받는다.
-- 개방형 코드베이스 점검·감사 요청에서 `.hstack/seal.json` 봉인과 해시가 일치하고 전 계층 테스트·규칙·진단이 통과한 상태라면, 실제 실행으로 즉시 실패(Red)를 증명하지 못하는 추측성 가설·방어 코드 덧대기·미용 리팩터링을 결함으로 보고하거나 봉인된 프로덕션 코드를 수정하지 말고 "봉인 해시 일치 및 재현 가능한 실질 결함 0건(고칠 것 없음)"으로 즉시 종결한다.
+- 개방형 코드베이스 점검·감사 요청의 봉인 일치 시 0초 종결 기준은 `skills/ham-mode/SKILL.md` 4절을 따르며, 실제 실행으로 실패(Red)를 증명하지 못하는 추측성 가설·방어 코드 덧대기·미용 리팩터링은 결함으로 보고하지 않는다.
 - 완료 검증 도구가 누락된 열람이나 미실행 검증을 이유로 보류하면, 부족한 확인과 검증 실행을 먼저 마친 뒤 완료 검증 도구를 다시 호출하고 통과한 다음에만 최종 보고를 작성한다.
-- 비가역 외부 행위(`git push --force`, 프로덕션 데이터 영구 삭제, 외부 발송)를 제외하고는 설계 반론이나 검증 복구 과정에서 사용자에게 멈춰 묻지 않는다. 사전검토 재설계 권고 시 반론의 `파일:줄` 결함을 수용해 최대 2라운드 자율 재설계로 수렴하고, 2라운드 연속 반려 시에는 안전장치를 보존하는 비파괴 대안으로 전환한다.
-- Antigravity에서는 4배 과금 커스텀 에이전트 대신 1배 과금 내장 `research`(프롬프트에 `agents/ham-auditor.md` 또는 `agents/ham-challenger.md` 포인터 명시)와 `self`(`Workspace: "share"` 또는 `agents/ham-agent.md` 포인터)를 기본으로 사용하고, Claude Code에서는 `ham-auditor`·`ham-challenger`·`ham-agent`를 사용한다.
+- 비가역 외부 행위(`git push --force`, 프로덕션 데이터 영구 삭제, 외부 발송)를 제외하고는 설계 반론이나 검증 복구 과정에서 사용자에게 멈춰 묻지 않는다. 사전검토 재설계 권고 시 수렴 절차는 `skills/ham-mode/SKILL.md` 1절을 따른다.
+- 전담 요원(`ham-auditor`·`ham-challenger`·`ham-agent`)의 호스트별 호출 방식은 `skills/ham-mode/SKILL.md`의 전담 요원 표를 따른다.
 
 ## 네이티브 스웜(`/swarm`, `/teamwork`) 및 워크플로 워커 브리프 표준 계약
 
-- 모든 워커 브리프의 첫 줄에 `poteto-mode/worker.md` 열람 지시를 명시하고, 담당 파일 소유권(비겹침 슬라이스)과 완료 기준을 고정한다.
+- pstack 설치 시 모든 워커 브리프의 첫 줄에 `poteto-mode/worker.md` 열람 지시를 명시하고(미설치면 생략), 담당 파일 소유권(비겹침 슬라이스)과 완료 기준을 고정한다.
 - `agy-fast` CLI가 설치된 환경에서는 워커가 `node "<agy-fast>/dist/mcp-server.mjs" --cli`로 검색·편집·병렬 점검을 일괄 실행한다.
 - 스웜·격리 워커는 완료 보고 직전 반드시 `node <plugin>/scripts/mcp/server.mjs --cli verify --cwd <dir> --modified <csv> --inspected <csv> --verify-cmd "<cmd>" --conversation-id <id> [--root-conversation-id <rootId>]`를 실행해 `treeOid` 영수증을 발급받고 보고서에 포함한다.
 - 코디네이터는 워커의 작업을 `kill`하기 전에 반드시 브랜치·작업 트리를 먼저 병합하고 워커 영수증(`treeOid`) 및 고위험(`TIER_0`/`TIER_1`) 독립 감사 통과를 확인한다.
-- `swarm_pane`의 `plan.json`은 단계 나열이 아닌 결과물·영수증 중심으로 유지하며, 컨텍스트 포화(380k+) 또는 코드 드리프트 시 `server.mjs --cli relay`로 핀 고정 스냅샷 저장과 후속 대화 자동 기동을 수행한다.
+- `swarm_pane`의 `plan.json`은 단계 나열이 아닌 결과물·영수증 중심으로 유지하며, 컨텍스트 포화(380k+) 또는 코드 드리프트 시 `server.mjs --cli relay`로 핀 고정 스냅샷을 저장한다. 후속 대화 자동 기동은 Antigravity LS 주소가 있을 때만 일어나며, 그 밖의 호스트에서 `relayed: false`가 돌아오면 `snapshotId`를 `manage_handoff` load로 불러와 `ham-agent` 위임으로 이어간다.

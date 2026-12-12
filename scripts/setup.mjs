@@ -4,7 +4,7 @@ import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync,
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultDataDir, ensureDir, isSymlink, readJsonSafe, resolveClaudeConfigDir, safeParseJson, sha256 } from "./core/io.mjs";
+import { defaultDataDir, ensureDir, hasUnsafePathSymlink, isMainModule, isSymlink, readJsonSafe, resolveClaudeConfigDir, safeParseJson, sha256 } from "./core/io.mjs";
 import { handlePreInvocation } from "./prompt-router.mjs";
 import { createMcpServerHandler } from "./mcp/server.mjs";
 import { runNativeDoctor } from "./governance/native-harness.mjs";
@@ -52,7 +52,9 @@ export function validateAgentFrontmatterTools(root) {
   }
   return { ok: issues.length === 0, issues };
 }
-const agyPluginDir = (env = process.env) => join(resolve(env.AGY_CONFIG_DIR?.trim() || join(homedir(), ".gemini", "config")), "plugins", "hstack");
+const agyConfigDir = (env = process.env) => resolve(env.AGY_CONFIG_DIR?.trim() || join(homedir(), ".gemini", "config"));
+const agyPluginDir = (env = process.env) => join(agyConfigDir(env), "plugins", "hstack");
+const isHostOwned = (name) => name.startsWith(".") && !SYNC_ITEMS.includes(name);
 function copyTreeSafe(src, dst) {
   const st = lstatSync(src);
   if (st.isSymbolicLink()) return;
@@ -77,7 +79,7 @@ function syncDir(srcRoot, dstRoot) {
     const s = join(srcRoot, item);
     if (existsSync(s) && !isSymlink(s)) { keep.add(item); copyTreeSafe(s, join(dstRoot, item)); }
   }
-  for (const name of readdirSync(dstRoot)) if (!keep.has(name)) rmSync(join(dstRoot, name), { recursive: true, force: true });
+  for (const name of readdirSync(dstRoot)) if (!keep.has(name) && !isHostOwned(name)) rmSync(join(dstRoot, name), { recursive: true, force: true });
 }
 function inspectClaudeInstalls(env = process.env) {
   const base = resolve(join(resolveClaudeConfigDir(env), "plugins")), valid = [], broken = [];
@@ -129,7 +131,7 @@ function manifestHashes(root, recSym = false) {
 }
 function matchManifest(srcH, dstRoot, allowedTop) {
   if (!existsSync(dstRoot) || isSymlink(dstRoot)) return false;
-  for (const n of readdirSync(dstRoot)) if (!allowedTop.has(n)) return false;
+  for (const n of readdirSync(dstRoot)) if (!allowedTop.has(n) && !isHostOwned(n)) return false;
   const dstH = manifestHashes(dstRoot, true);
   if (srcH.size !== dstH.size) return false;
   for (const [k, v] of srcH.entries()) if (dstH.get(k) !== v) return false;
@@ -173,11 +175,14 @@ export function runDoctor(opts = {}) {
   add("D6_syntax_check", !syntaxBad.length, syntaxBad.length ? `syntax error: ${syntaxBad.join(",")}` : `${targets.length} modules ok`);
   const srcH = manifestHashes(root), allowedTop = new Set(SYNC_ITEMS.filter((it) => existsSync(join(root, it)) && !isSymlink(join(root, it))));
   const agyOk = existsSync(join(agyDst, "scripts", "prompt-router.mjs")) && !isSymlink(agyDst) && (resolve(root) === resolve(agyDst) || matchManifest(srcH, agyDst, allowedTop));
+  const agyRequired = existsSync(agyConfigDir(env)) || resolve(root) === resolve(agyDst);
   const { valid: cValid, broken: cBroken } = inspectClaudeInstalls(env);
-  const synced = agyOk && !cBroken.length && cValid.every((p) => resolve(root) === resolve(p) || matchManifest(srcH, p, allowedTop));
-  add("D7_agy_installed", synced, synced ? agyDst : `missing or drifted: ${agyOk ? "claude-cache" : agyDst}`);
+  const cOk = !cBroken.length && cValid.every((p) => resolve(root) === resolve(p) || matchManifest(srcH, p, allowedTop));
+  const synced = (agyOk || (!agyRequired && cValid.length > 0)) && cOk;
+  add("D7_agy_installed", synced, synced ? (agyOk ? agyDst : `claude-only: ${cValid.join(",")}`) : `missing or drifted: ${cOk ? agyDst : "claude-cache"}`);
   let dSafe = false;
-  if (!isSymlink(dataDir)) {
+  const dLink = hasUnsafePathSymlink(dataDir);
+  if (!dLink) {
     try {
       if (existsSync(dataDir)) {
         const st = lstatSync(dataDir), mcDir = join(dataDir, "mcp-context");
@@ -188,7 +193,7 @@ export function runDoctor(opts = {}) {
       }
     } catch { dSafe = false; }
   }
-  add("D8_data_dir_safe", dSafe, dataDir);
+  add("D8_data_dir_safe", dSafe, dLink ? `심볼릭 링크 경로 포함: ${dataDir}` : dataDir);
   add("D9_router_probe", String(handlePreInvocation({ prompt: "[hstack:doctor-probe]", cwd: root }, { dataDir })?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[hstack:doctor-ok]"), "PreInvocation probe");
   const tNames = (createMcpServerHandler({ cwd: root, dataDir }).handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" })?.result?.tools ?? []).map((t) => t.name);
   add("D10_mcp_tools", ["verify_completion", "manage_handoff", "manage_squad", "manage_ulw"].every((t) => tNames.includes(t)), tNames.join(","));
@@ -211,7 +216,7 @@ export function runDoctor(opts = {}) {
   const nativeDoctor = runNativeDoctor({ root: opts.cwd ?? root, env });
   return { ok: checks.every((c) => c.ok), action: "doctor", passed: checks.filter((c) => c.ok).length, total: checks.length, checks, nativeDoctor, ulwDoctor };
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2), sub = args[0] || "doctor", ci = args.indexOf("--cwd");
   let res;
   try {

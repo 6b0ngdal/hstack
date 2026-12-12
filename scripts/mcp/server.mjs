@@ -2,11 +2,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { defaultDataDir, hasUnsafePathSymlink, isSymlink, normalizeRelPath, resolveSharedHandoffBaseDir, safeParseJson, writeFileAtomic } from "../core/io.mjs";
+import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveSharedHandoffBaseDir, safeParseJson, writeFileAtomic } from "../core/io.mjs";
 import { consumeMcpContext, HOSTS, translateHostToolNames } from "../host/host.mjs";
-import { DEFAULT_CONFIG, isExemptDocOrAssetPath } from "../governance/constants.mjs";
-import { classifyCommand, detectTestInfrastructure, loadProjectConfig, readGitLedger, readTurnLedger, splitShellSegments, tokenizeShellSegment } from "../governance/fact-ledger.mjs";
+import { isExemptDocOrAssetPath } from "../governance/constants.mjs";
+import { classifyCommand, detectTestInfrastructure, loadProjectConfig, readGitLedger, readTurnLedger } from "../governance/fact-ledger.mjs";
 import { clearHandoffSnapshots, computeWorkspaceKey, listHandoffSnapshots, loadHandoffSnapshot, saveHandoffSnapshot, setHandoffPin } from "../governance/handoff-store.mjs";
 import { applyNativeVerificationToDecision, decideVerificationGate } from "../governance/decide-gate.mjs";
 import {
@@ -31,15 +30,8 @@ const SERVER_INFO = { name: "hstack-gate", version: "0.1.0" };
 export const BOOT_RUNTIME_HASH = computeRuntimeCodeHash();
 const MAX_FRAME = 4 * 1024 * 1024;
 const MAX_RELAY_DEPTH = 3;
-const SYNTAX_ONLY_RE = /^\s*(?:(?:ba)?sh\s+-n\b|node\s+--check\b|python3?\s+-m\s+(?:py_compile|compileall)\b)/i;
-const LEAD_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
 const LOOPBACK_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})$/i;
 
-function isSyntaxOnlyVerifyChain(cmd) {
-  const segs = splitShellSegments(String(cmd ?? "")).filter((r) => { const t = r.trim(); return t && !/^cd\s+/i.test(t) && classifyCommand(t) === "verification"; })
-    .map((r) => { const w = r.replace(LEAD_ENV_RE, "").trim(); return (tokenizeShellSegment(w).join(" ") || w).replace(LEAD_ENV_RE, "").trim(); });
-  return segs.length > 0 && segs.every((s) => SYNTAX_ONLY_RE.test(s));
-}
 export function planNativeVerifyExecution({ repoRoot = "", changedFiles = [], commands = [], baseRef = "", env = process.env, config = {}, explicitTimeoutMs = null } = {}) {
   const cleanCmds = (Array.isArray(commands) ? commands : [commands]).map((c) => String(c ?? "").trim()).filter(Boolean);
   const normChanged = [...new Set((Array.isArray(changedFiles) ? changedFiles : []).map((f) => String(f ?? "").trim().replace(/\\/g, "/")).filter((f) => f && !isExemptDocOrAssetPath(f)))];
@@ -154,7 +146,7 @@ export function createMcpServerHandler(defaults = {}) {
     const ctx = resolveCallContext(name, args, defaults);
     if (ctx.error) return textResult(`[MCP 컨텍스트 거부] ${ctx.error}`, true, defaults.host ?? HOSTS.ANTIGRAVITY);
     if (name === "verify_completion") {
-      const cfg = { ...DEFAULT_CONFIG, ...loadProjectConfig(ctx.cwd) }, gitLedger = readGitLedger(ctx.cwd), testInfra = detectTestInfrastructure(ctx.cwd);
+      const cfg = loadProjectConfig(ctx.cwd), gitLedger = readGitLedger(ctx.cwd), testInfra = detectTestInfrastructure(ctx.cwd);
       const ledger = ctx.transcriptPath ? readTurnLedger(ctx.transcriptPath, ctx.cwd, { dataDir: ctx.dataDir }) : null;
       const baseKey = ctx.baselineKey || ctx.conversationId, baseline = baseKey ? readTurnBaseline(baseKey, ctx.dataDir, ctx.cwd) : null;
       const objOpts = baseKey ? { scopeKey: baseKey } : { ephemeral: true };
@@ -336,11 +328,13 @@ export function createMcpServerHandler(defaults = {}) {
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") return null;
     const { id, method, params } = msg;
-    if (method === "notifications/initialized") return null;
+    if (typeof method !== "string") return { jsonrpc: "2.0", id: id ?? null, error: { code: -32600, message: "Invalid Request" } };
+    if (id === undefined) return null;
+    if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
     if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: SERVER_INFO } };
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     if (method === "tools/call") { try { return { jsonrpc: "2.0", id, result: callTool(params?.name, params?.arguments ?? {}) }; } catch (e) { return { jsonrpc: "2.0", id, result: textResult(`[MCP 내부 오류] ${String(e?.message ?? e).slice(0, 300)}`, true, defaults.host ?? HOSTS.ANTIGRAVITY) }; } }
-    return id !== undefined ? { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } } : null;
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
   const fn = (m) => handleMessage(m);
   return Object.assign(fn, { handleMessage, callTool, tools: TOOLS });
@@ -367,7 +361,7 @@ function runCliVerify(argv) {
   const baseKey = rootCid || cid || "", isWorker = Boolean(rootCid && cid && rootCid !== cid), objOpts = baseKey ? { scopeKey: baseKey } : { ephemeral: true };
   const preTree = computeWorktreeFingerprint(rCwd, dDir, objOpts);
   const rawTo = Number(process.env.HSTACK_VERIFY_TIMEOUT_MS), expTo = Number.isFinite(rawTo) && rawTo >= 1000 ? rawTo : null;
-  const cfg = { ...DEFAULT_CONFIG, ...loadProjectConfig(rCwd) }, meta = resolveGitPathsAndHead(rCwd), curTop = meta?.top ?? null;
+  const cfg = loadProjectConfig(rCwd), meta = resolveGitPathsAndHead(rCwd), curTop = meta?.top ?? null;
   const baseline = baseKey ? readTurnBaseline(baseKey, dDir, rCwd) : null;
   const nMode = resolveNativeGateMode(process.env, cfg), nBin = resolveNativeHarnessBinary(process.env, cfg);
   if (nMode === "force" && !nBin.available) return outJson({ ok: false, passed: false, exitCode: 1, error: `genius-harness 바이너리 없음(${nBin.reason})`, violations: [{ rule: "R6", message: "네이티브 검증 바이너리 누락" }] }, 1);
@@ -408,12 +402,11 @@ function runCliVerify(argv) {
   const baseChanged = [...new Set([...dCh, ...hCh, ...fbDirty, ...localIgn.map((e) => (curTop && e.gitTop === curTop ? e.relPath : e.absPath)).filter(Boolean)])];
   const ledger = tp
     ? (() => { const r = readTurnLedger(tp, rCwd, { dataDir: dDir }); const next = Math.max(r.lastWriteStepIndex ?? 0, r.lastVerifyStepIndex ?? 0, r.lastFailedVerifyStepIndex ?? 0) + 1; return { ...r, verificationCommands: [...(r.verificationCommands ?? []), { command: verifyCmd, stepIndex: next, outcome: "pass" }], lastVerifyStepIndex: next }; })()
-    : { available: true, host: HOSTS.ANTIGRAVITY, cwd: rCwd, modifiedFiles: [...new Set([...mod, ...baseChanged])], inspectedFiles: [...insp], verificationCommands: [{ command: verifyCmd, stepIndex: 2, outcome: "pass" }], failedVerifyCommands: [], destructiveSignals: [], lastWriteStepIndex: 1, lastVerifyStepIndex: 2, lastFailedVerifyStepIndex: -1, auditDispatched: false, auditVerdict: null, lastAuditStepIndex: -1 };
+    : { available: true, host: HOSTS.ANTIGRAVITY, cwd: rCwd, modifiedFiles: [...new Set([...mod, ...baseChanged])], inspectedFiles: [...insp], verificationCommands: [{ command: verifyCmd, stepIndex: 2, outcome: "pass" }], failedVerifyCommands: [], destructiveSignals: [], lastWriteStepIndex: 1, lastVerifyStepIndex: 2, lastFailedVerifyStepIndex: -1, auditVerdict: null, lastAuditStepIndex: -1 };
   const cliExtraUnrec = tp
     ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir }).filteredExtraUnrec
     : extraUnrec;
   const extraVs = cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : [];
-  if (!tp && testInfra?.detected && isSyntaxOnlyVerifyChain(verifyCmd)) extraVs.push({ rule: "R8", message: `테스트 인프라 감지됨: 단순 구문 검사(${verifyCmd.trim()}) 대신 실제 테스트를 실행하세요.` });
   const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra });
   const vs = [...(decision.violations ?? []), ...extraVs, ...(nativeFail ? [{ rule: nativeFail.rule || "R7", message: formatNativeFailureMessage(nativeFail) }] : [])];
   const ok = decision.passed && !extraVs.length && !fpUnavail && !nativeFail;
@@ -474,7 +467,7 @@ async function runCliRelay(argv) {
   return outJson({ ok: true, relayed: true, snapshotId: saved.snapshotId, relayDepth: nextDepth, nextConversationId: nextCid, archivedPrevious: archived }, 0);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   if (process.argv[2] === "--cli") {
     const sub = process.argv[3], argv = process.argv.slice(4);
     if (sub === "verify") process.exit(runCliVerify(argv));
@@ -498,17 +491,17 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     }
     if (sub === "handoff") {
       const act = argv[0] ?? "", args = { action: act, verified_facts: [], remaining_tasks: [], failed_approaches: [], open_risks: [] };
-      if (!["save", "load", "list", "list_pinned", "pin", "unpin", "clear"].includes(act)) process.exit(1);
+      if (!["save", "load", "list", "list_pinned", "pin", "unpin", "clear"].includes(act)) process.exit(outJson({ ok: false, error: `지원하지 않는 handoff action: ${act}` }, 1));
       let cwd = process.cwd(), dataDir;
       for (let i = 1; i < argv.length; i++) {
-        const k = argv[i], v = argv[i + 1]; if (v === undefined) process.exit(1);
+        const k = argv[i], v = argv[i + 1]; if (v === undefined) process.exit(outJson({ ok: false, error: `옵션 값 누락: ${k}` }, 1));
         if (k === "--cwd") cwd = v; else if (k === "--data-dir") dataDir = v; else if (k === "--id") args.snapshot_id = v;
         else if (k === "--objective") args.objective = v; else if (k === "--fact") args.verified_facts.push(v);
         else if (k === "--task") args.remaining_tasks.push(v); else if (k === "--failed") args.failed_approaches.push(v);
-        else if (k === "--risk") args.open_risks.push(v); else if (k === "--pin-owner") args.pin_owner = v; else process.exit(1);
+        else if (k === "--risk") args.open_risks.push(v); else if (k === "--pin-owner") args.pin_owner = v; else process.exit(outJson({ ok: false, error: `알 수 없는 옵션: ${k}` }, 1));
         i++;
       }
-      if (hasUnsafePathSymlink(resolve(cwd)) || hasUnsafePathSymlink(dataDir ? resolve(dataDir) : defaultDataDir())) process.exit(1);
+      if (hasUnsafePathSymlink(resolve(cwd)) || hasUnsafePathSymlink(dataDir ? resolve(dataDir) : defaultDataDir())) process.exit(outJson({ ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." }, 1));
       const res = createMcpServerHandler({ cwd: resolve(cwd), host: process.env.HSTACK_HOST || HOSTS.ANTIGRAVITY, cliMode: true, ...(dataDir ? { dataDir: resolve(dataDir) } : {}) }).callTool("manage_handoff", args);
       process.stdout.write((res?.content?.[0]?.text ?? "") + "\n");
       process.exit(res?.isError ? 1 : 0);
@@ -518,7 +511,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const handler = createMcpServerHandler({ ...(process.env.HSTACK_HOST === HOSTS.CLAUDE ? { host: HOSTS.CLAUDE } : {}) });
   const send = (p, framed) => { const j = JSON.stringify(p); process.stdout.write(framed ? `Content-Length: ${Buffer.byteLength(j, "utf8")}\r\n\r\n${j}` : `${j}\n`); };
   const dispatch = (raw, framed) => {
-    const req = safeParseJson(raw, null); if (!req) return;
+    const bad = {}, req = safeParseJson(raw, bad);
+    if (req === bad) { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, framed); return; }
     try { const r = handler.handleMessage(req); if (r) send(r, framed); }
     catch (e) { if (req?.id !== undefined) send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: String(e?.message ?? e).slice(0, 300) } }, framed); }
   };
@@ -528,12 +522,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       let s = 0; while (s < buf.length && (buf[s] === 0x20 || buf[s] === 0x09 || buf[s] === 0x0d || buf[s] === 0x0a)) s++;
       if (s > 0) buf = buf.subarray(s);
       if (!buf.length) break;
-      if (buf.length > MAX_FRAME) { buf = Buffer.alloc(0); send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Frame exceeds maximum allowed size" } }, false); break; }
       const nl = buf.indexOf(0x0a), probe = buf.subarray(0, nl >= 0 ? Math.min(nl, 1024) : Math.min(buf.length, 1024)).toString("ascii");
       if (/^[A-Za-z][A-Za-z0-9-]*\s*:/.test(probe)) {
         const crlf = buf.indexOf("\r\n\r\n"), lf = buf.indexOf("\n\n");
         const sep = crlf >= 0 && (lf < 0 || crlf < lf) ? [crlf, 4] : (lf >= 0 ? [lf, 2] : [-1, 0]);
-        if (sep[0] < 0) break;
+        if (sep[0] < 0) { if (buf.length > MAX_FRAME) { buf = Buffer.alloc(0); send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Frame exceeds maximum allowed size" } }, false); } break; }
         const cls = buf.subarray(0, sep[0]).toString("ascii").split(/\r?\n/).map((l) => /^Content-Length\s*:\s*(.*)$/i.exec(l.trim())?.[1]?.trim()).filter((v) => v !== undefined);
         if (!cls.length) { buf = buf.subarray(sep[0] + sep[1]); continue; }
         const okCl = cls.length === 1 && /^\d+$/.test(cls[0]), len = okCl ? Number(cls[0]) : -1;
@@ -547,6 +540,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         const body = buf.subarray(sep[0] + sep[1], sep[0] + sep[1] + len).toString("utf8");
         buf = buf.subarray(sep[0] + sep[1] + len);
         dispatch(body, true); continue;
+      }
+      if (nl < 0 ? buf.length > MAX_FRAME : nl > MAX_FRAME) {
+        buf = nl < 0 ? Buffer.alloc(0) : buf.subarray(nl + 1);
+        send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Frame exceeds maximum allowed size" } }, false);
+        if (nl < 0) break; continue;
       }
       if (nl < 0) { if (flush) { dispatch(buf.toString("utf8"), false); buf = Buffer.alloc(0); } break; }
       dispatch(buf.subarray(0, nl).toString("utf8"), false); buf = buf.subarray(nl + 1);

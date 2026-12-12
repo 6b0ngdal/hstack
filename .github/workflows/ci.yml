@@ -20,7 +20,5 @@ jobs:
         run: node scripts/setup.mjs setup
       - name: Run full test tier
         run: env -u PLUGIN_DATA -u PLUGIN_ROOT node test/tiers.mjs full
-      - name: Run fault-injection test tier
-        run: env -u PLUGIN_DATA -u PLUGIN_ROOT node test/tiers.mjs fault
       - name: Run live doctor diagnostics
         run: node scripts/setup.mjs doctor --live

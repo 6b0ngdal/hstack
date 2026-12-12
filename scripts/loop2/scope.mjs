@@ -19,6 +19,35 @@ export function hashFileSha256(absPath) {
   return buf !== null ? sha256(buf) : null;
 }
 
+const GOVERNANCE_RE = /^(?:\.claude-plugin\/)?(?:hooks|mcp|plugin)\.json$|^(?:mcp_config|\.claude-plugin\/marketplace)\.json$|^(?:\.claude-plugin\/)?agents\/[^/]+\.md$|^skills\/[^/]+\/SKILL\.md$|^rules\/AGENTS\.md$|^\.hstack\/rules\/[^/]+\.json$|^test\/tiers\.mjs$/;
+const GOVERNANCE_DIRS = ["", ".claude-plugin", "agents", ".claude-plugin/agents", "rules", ".hstack/rules", "test"];
+
+const isGovernancePath = (rel) => GOVERNANCE_RE.test(String(rel ?? "").replace(/\\/g, "/"));
+
+function collectGovernanceFiles(repoRoot) {
+  const root = resolve(repoRoot), out = [];
+  const scan = (dir) => {
+    const abs = dir ? join(root, dir) : root;
+    if (!existsSync(abs) || isSymlink(abs) || (dir && hasUnsafePathSymlink(abs))) return [];
+    return readdirSync(abs, { withFileTypes: true });
+  };
+  for (const dir of GOVERNANCE_DIRS) {
+    for (const e of scan(dir)) {
+      const rel = dir ? `${dir}/${e.name}` : e.name;
+      if (e.isFile() && isGovernancePath(rel)) out.push(rel);
+    }
+  }
+  for (const e of scan("skills")) {
+    const rel = `skills/${e.name}/SKILL.md`;
+    if (e.isDirectory() && !isSymlink(join(root, rel)) && existsSync(join(root, rel)) && statSync(join(root, rel)).isFile()) out.push(rel);
+  }
+  return out.sort();
+}
+
+function collectSealedFiles(repoRoot, allowSelfEdit, code = collectAuditableFiles(repoRoot, { includeTests: false, allowSelfEdit })) {
+  return [...code, ...collectGovernanceFiles(repoRoot).filter((f) => !code.includes(f))];
+}
+
 export function collectAuditableFiles(repoRoot, { includeTests = false, allowSelfEdit = false } = {}) {
   const root = resolve(repoRoot), out = [];
   const walk = (abs, relPrefix) => {
@@ -115,7 +144,7 @@ export function loadTreeSeal(repoRoot) {
   return { exists: true, schemaVersion: Number(raw.schemaVersion) || 1, sealedAt: raw.sealedAt ?? null, files: raw.files, sealPath: p };
 }
 
-export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", head = "", filesToUpdate = null } = {}) {
+export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", head = "", filesToUpdate = null, sourceRoot = null } = {}) {
   const root = resolve(repoRoot), p = sealFilePath(root);
   if (hasUnsafePathSymlink(root) || isSymlink(p)) throw new Error("심볼릭 링크 봉인 경로 금지");
   let files = {};
@@ -125,8 +154,9 @@ export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", 
     for (const rel of filesToUpdate) {
       const cleanRel = String(rel ?? "").replace(/\\/g, "/");
       if (!cleanRel || cleanRel === SEAL_REL) continue;
-      const h = hashFileSha256(join(root, cleanRel));
+      const h = hashFileSha256(join(sourceRoot ? resolve(sourceRoot) : root, cleanRel));
       if (h) files[cleanRel] = h;
+      else if (!existsSync(join(root, cleanRel))) delete files[cleanRel];
     }
   } else {
     const existing = loadTreeSeal(root);
@@ -135,7 +165,7 @@ export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", 
         if (SELF_LOOP2_RE.test(k)) files[k] = v;
       }
     }
-    const auditable = collectAuditableFiles(root, { includeTests: false, allowSelfEdit });
+    const auditable = collectSealedFiles(root, allowSelfEdit);
     for (const rel of auditable) {
       const h = hashFileSha256(join(root, rel));
       if (h) files[rel] = h;
@@ -149,7 +179,8 @@ export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", 
 
 export function selectNextScope({ repoRoot, allowSelfEdit = false, maxSliceFiles = 4 } = {}) {
   const root = resolve(repoRoot);
-  const auditable = collectAuditableFiles(root, { includeTests: false, allowSelfEdit });
+  const code = collectAuditableFiles(root, { includeTests: false, allowSelfEdit });
+  const auditable = collectSealedFiles(root, allowSelfEdit, code);
   const seal = loadTreeSeal(root);
   const stale = [], unaudited = [];
   for (const rel of auditable) {
@@ -157,6 +188,9 @@ export function selectNextScope({ repoRoot, allowSelfEdit = false, maxSliceFiles
     const sealedHash = seal.files[rel];
     if (!sealedHash) unaudited.push(rel);
     else if (sealedHash !== curHash) stale.push(rel);
+  }
+  for (const rel of Object.keys(seal.files)) {
+    if (!auditable.includes(rel) && (isGovernancePath(rel) || !existsSync(join(root, rel)))) stale.push(rel);
   }
   const drifted = [...stale, ...unaudited];
   if (!drifted.length) {
@@ -179,7 +213,7 @@ export function selectNextScope({ repoRoot, allowSelfEdit = false, maxSliceFiles
     pickedSet.add(f);
   }
   if (picked.length < cap) {
-    const graph = buildImportAdjacency(root, auditable);
+    const graph = buildImportAdjacency(root, code);
     for (const f of [...picked]) {
       for (const neighbor of [...(graph.get(f) ?? [])].sort()) {
         if (picked.length >= cap) break;

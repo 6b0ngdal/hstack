@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DATA_DIR_ENV, isReservedName, RESERVED_KEYS } from "../governance/constants.mjs";
 
 export const MAX_JSON_BYTES = 256 * 1024;
@@ -38,24 +39,28 @@ function safePluginDataEnv(env) {
   }
   return p;
 }
+function canonDataDir(p) {
+  const abs = resolve(p), par = resolvePathRealOrMissing(dirname(abs)).realAbs;
+  return par ? join(par, basename(abs)) : abs;
+}
 export function defaultDataDir(env = process.env) {
   const explicit = env[DATA_DIR_ENV]?.trim();
-  if (explicit) return resolve(explicit);
+  if (explicit) return canonDataDir(explicit);
   const pd = safePluginDataEnv(env);
-  if (pd) return pd;
+  if (pd) return canonDataDir(pd);
   const host = (env.CLAUDE_PLUGIN_DATA || env.AGY_PLUGIN_DATA)?.trim();
-  return host ? resolve(host) : join(resolve(env.HOME?.trim() || homedir()), ".gemini", "antigravity-cli", "plugin_data", "hstack");
+  return canonDataDir(host ? host : join(resolve(env.HOME?.trim() || homedir()), ".gemini", "antigravity-cli", "plugin_data", "hstack"));
 }
 export function resolveSharedStoreBaseDir(subDir = "handoffs", explicitDataDir = null, env = process.env) {
   if (isReservedName(subDir)) throw new Error(`유효하지 않은 스토어 경로: ${subDir}`);
   const pinned = explicitDataDir || env[DATA_DIR_ENV];
-  if (pinned && String(pinned).trim()) return join(resolve(String(pinned).trim()), subDir);
+  if (pinned && String(pinned).trim()) return join(canonDataDir(String(pinned).trim()), subDir);
   const cand = [safePluginDataEnv(env), env.CLAUDE_PLUGIN_DATA?.trim(), env.AGY_PLUGIN_DATA?.trim()].find(Boolean);
   if (cand) {
     const r = resolve(cand);
-    if (!hostPluginPrefixes(env).some((p) => r === p || r.startsWith(`${p}/`))) return join(r, subDir);
+    if (!hostPluginPrefixes(env).some((p) => r === p || r.startsWith(`${p}/`))) return join(canonDataDir(r), subDir);
   }
-  return join(resolve(env.HOME?.trim() || homedir()), ".hstack", subDir);
+  return join(canonDataDir(join(resolve(env.HOME?.trim() || homedir()), ".hstack")), subDir);
 }
 export const resolveSharedHandoffBaseDir = (explicitDataDir = null, env = process.env) => resolveSharedStoreBaseDir("handoffs", explicitDataDir, env);
 export const ensureDir = (dirPath, mode = 0o700) => { mkdirSync(dirPath, { recursive: true, mode }); return dirPath; };
@@ -112,7 +117,7 @@ export function readProcessStartTicks(pid) {
   } catch {}
   return null;
 }
-function isStaleOwner(o) {
+export function isStaleOwner(o) {
   if (!o || typeof o !== "object" || (o.host && o.host !== hostname())) return false;
   const pid = Number(o.pid);
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
@@ -233,6 +238,10 @@ export function normalizeRelPath(filePath, rootDir) {
   if (isOutside(rel)) return isAbsolute(cleaned) ? posix.normalize(abs.replace(/\\/g, "/")) : posix.normalize(cleaned);
   return rel.replace(/^\.\//, "");
 }
+export function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl)); } catch { return false; }
+}
 export function runHookCli(handler, { failClosedDeny = false, host = "antigravity" } = {}) {
   try {
     const raw = (() => { try { return readFileSync(0, "utf8"); } catch { return ""; } })();
@@ -263,7 +272,7 @@ export function runSubprocessAsync(bin, args, { cwd, env, input = "", timeout = 
       if (killTimer) clearTimeout(killTimer);
       if (exitTimer) clearTimeout(exitTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
-      if (reaping || timedOut || aborted || overflow) killGrp("SIGKILL");
+      if (isPosix || reaping || timedOut || aborted || overflow) killGrp("SIGKILL");
       const error = spawnErr || (aborted ? Object.assign(new Error("Aborted"), { code: "ABORT_ERR" }) : (timedOut ? Object.assign(new Error(`Command timed out after ${safeTimeout}ms`), { code: "ETIMEDOUT" }) : (overflow ? Object.assign(new Error("maxBuffer exceeded"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }) : null)));
       const st = error ? (aborted ? 130 : (timedOut ? 124 : (c ?? 1))) : (c ?? 0);
       done({ status: st, signal: s ?? sig, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), timedOut, error });

@@ -1,8 +1,7 @@
 // 계층 3 훅: PreInvocation / UserPromptSubmit 라우터 (한국어 사고 규칙, 고위험 사전 검토 지시, Doctor 탐침)
-import { fileURLToPath } from "node:url";
-import { defaultDataDir, runHookCli } from "./core/io.mjs";
+import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
 import { agyContext, claudeContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
-import { ANCHOR_KO_THINKING, DEFAULT_CONFIG, HAM_MODE_TURN_REMINDER, resolveEffectiveHamMode } from "./governance/constants.mjs";
+import { ANCHOR_KO_THINKING, HAM_MODE_TURN_REMINDER, resolveEffectiveHamMode } from "./governance/constants.mjs";
 import { buildDiscourseBlueprintHint } from "./core/guard.mjs";
 import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
 import { readTurnBaseline, replaceTurnBaseline } from "./governance/tree-receipt.mjs";
@@ -19,7 +18,7 @@ export function handlePreInvocation(rawInput, opts = {}) {
   const dataDir = opts.dataDir ?? defaultDataDir();
   const env = opts.env ?? process.env;
   const isWorker = Boolean(input.rootConversationId && input.conversationId && input.conversationId !== input.rootConversationId);
-  const cfg = { ...DEFAULT_CONFIG, ...loadProjectConfig(input.cwd) };
+  const cfg = loadProjectConfig(input.cwd);
   const prompt = input.prompt ?? "";
   // Doctor 라이브 탐침 응답
   if (prompt.includes("[hstack:doctor-probe]")) {
@@ -68,7 +67,7 @@ export function handlePreInvocation(rawInput, opts = {}) {
     parts.push(`고위험 설계·안전장치 변경 요청이다. 코드를 고치기 전에 ${challengerRef} 사전 검토를 받는다. 진행 가능 또는 조건부 진행이면 지적 사항을 반영해 진행하고, 재설계 권고이면 반론을 수용해 최대 2라운드 자율 재설계로 수렴한다.`);
   }
   if (EXPLICIT_LOOP2_SLASH_RE.test(prompt)) {
-    parts.push("변경분 정밀 수렴·봉인 점검 요청(`ham-mode` 내장 구 `/loop2` 호환)이다. `skills/ham-mode/SKILL.md`의 마감 봉인 절차에 따라 `server.mjs --cli loop2 dry-run` 확인 뒤 `run`으로 무변경 0초 수렴 또는 변경분 점검을 실행하고, 수정이 있으면 `verify_completion`으로 완료 영수증을 마감한다.");
+    parts.push("변경분 정밀 수렴·봉인 점검 요청(`ham-mode` 내장 구 `/loop2` 호환)이다. `skills/ham-mode/SKILL.md`의 마감 봉인 절차에 따라 `server.mjs --cli loop2 dry-run`으로 변경분을 확인하고(`run`은 봉인 일치 여부만 점검하며 워커를 띄우지 않는다), 수정이 있으면 실물 검증 뒤 `verify_completion`으로 완료 영수증을 마감하고 `server.mjs --cli loop2 seal`로 봉인을 갱신한다.");
   }
   if (EXPLICIT_HANDOFF_SLASH_RE.test(prompt)) {
     parts.push("기억 인수인계·격리 위임 요청(`ham-mode` 내장 구 `/handoff` 호환)이다. `skills/ham-mode/SKILL.md` 절차에 따라 `manage_handoff`(또는 `server.mjs --cli handoff|relay`)로 검증된 사실을 저장·복원하고 격리 실행은 `ham-agent`에게 위임한다.");
@@ -96,6 +95,6 @@ export function handlePreInvocation(rawInput, opts = {}) {
   const combined = parts.join("\n");
   return input.host === HOSTS.CLAUDE ? claudeContext("UserPromptSubmit", combined) : agyContext(combined);
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePreInvocation(raw));
 }

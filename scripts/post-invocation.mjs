@@ -1,17 +1,15 @@
 // 계층 3 훅: PostInvocation (한국어 사고·응답 비중, 인간 전문가 문체 및 답변 구성 비차단 점검)
-import { fileURLToPath } from "node:url";
-import { runHookCli } from "./core/io.mjs";
+import { isMainModule, runHookCli } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeField, analyzeHumanProse, formatDiscourseFeedback,
   formatProseFeedback, isExplicitForeignRequest, resolveEffectiveProseMode,
 } from "./core/guard.mjs";
 import { agyContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
-import { DEFAULT_CONFIG } from "./governance/constants.mjs";
 import { loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
 export function handlePostInvocation(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host);
   if (input.host === HOSTS.CLAUDE) return {};
-  const cfg = { ...DEFAULT_CONFIG, ...loadProjectConfig(input.cwd) };
+  const cfg = loadProjectConfig(input.cwd);
   if (cfg.language !== "ko" || !input.transcriptPath) return {};
   const ledger = readTurnLedger(input.transcriptPath, input.cwd, opts.dataDir !== undefined ? { dataDir: opts.dataDir } : {});
   if (!ledger?.available) return {};
@@ -37,6 +35,6 @@ export function handlePostInvocation(rawInput, opts = {}) {
   }
   return msgs.length ? agyContext(msgs.join("\n")) : {};
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePostInvocation(raw));
 }

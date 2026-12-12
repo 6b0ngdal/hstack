@@ -14,22 +14,6 @@ export const MAX_NATIVE_VERIFY_TIMEOUT_MS = 900_000;
 export const DEFAULT_MONITORED_QUOTA_BUCKETS = Object.freeze(["gemini-5h", "gemini-weekly", "3p-weekly"]);
 const SHA_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
-export function resolveBucketForModelFamily(family, quotaReport = null) {
-  const fam = String(family ?? "").trim().toLowerCase();
-  const buckets = quotaReport?.buckets ?? quotaReport?.quota_remaining_pct ?? {};
-  const floor = Number(quotaReport?.floorPct ?? DEFAULT_QUOTA_FLOOR_PCT);
-  const keys = fam === "google" ? ["gemini-5h", "gemini-weekly"] : ["3p-5h", "3p-weekly"];
-  const matched = {};
-  let lowest = null;
-  for (const k of keys) {
-    if (Object.hasOwn(buckets, k) && Number.isFinite(Number(buckets[k]))) {
-      const val = Number(buckets[k]);
-      matched[k] = val;
-      if (lowest === null || val < lowest) lowest = val;
-    }
-  }
-  return { family: fam, keys, buckets: matched, lowestPct: lowest, low: lowest !== null && lowest <= floor };
-}
 const HEAVY_SUITE_RE = /\b(?:tiers\.mjs\s+(?:full|fault)|test:full|test:all|test:e2e|playwright\s+test|cargo\s+test|go\s+test\s+\.\/\.\.\.|mvn\s+test|gradle\s+test)\b/i;
 
 export function resolveNativeGateMode(env = process.env, config = {}) {

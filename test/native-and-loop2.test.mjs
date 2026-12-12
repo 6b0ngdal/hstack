@@ -31,7 +31,7 @@ function makeSampleRepo(prefix, slowMs = 2400) {
   writeFileSync(join(dir, "src/math.mjs"), "export const add = (a, b) => a - b;\nexport const mul = (a, b) => a * b;\n");
   writeFileSync(join(dir, "src/orphan.mjs"), "export const v = 1;\n");
   writeFileSync(join(dir, "test/math.test.mjs"), 'import test from "node:test"; import assert from "node:assert/strict"; import { mul } from "../src/math.mjs"; test("mul", () => assert.equal(mul(2, 3), 6));\n');
-  writeFileSync(join(dir, "test/slow.test.mjs"), `import test from "node:test"; import assert from "node:assert/strict"; test("slow", async () => { await new Promise((r) => setTimeout(r, ${slowMs})); assert.equal(1, 1); });\n`);
+  writeFileSync(join(dir, "test/slow.test.mjs"), `import test from "node:test"; import assert from "node:assert/strict"; import { writeFileSync } from "node:fs"; test("slow", async () => { writeFileSync(${JSON.stringify(join(dir, ".git", "slow-ran"))}, "1"); await new Promise((r) => setTimeout(r, ${slowMs})); assert.equal(1, 1); });\n`);
   writeFileSync(join(dir, "test/tiers.mjs"), 'import { spawnSync } from "node:child_process"; process.exit(spawnSync(process.execPath, ["--test", "test/math.test.mjs", "test/slow.test.mjs"], { stdio: "inherit" }).status ?? 1);\n');
   git(["add", "-A"]);
   git(["commit", "-q", "-m", "init"]);
@@ -157,24 +157,21 @@ test("네이티브 게이트: 1-hop 고속 타깃 RevertProof 축소·보안 불
     const autoFallbackBody = JSON.parse(autoFallbackRes.content[0].text.trim().split(/\r?\n/).pop());
     assert.equal(autoFallbackBody.nativeGate, undefined);
 
-    // 실 바이너리가 있으면 실 바이너리로, 클린 CI 러너에서는 동일 CLI 계약의 실행형 스텁 바이너리로 전체 네이티브 브리지 검증
-    const realBin = resolveNativeHarnessBinary(process.env);
-    const nativeEnv = realBin.available
-      ? { ...process.env, HSTACK_NATIVE_GATE: "1", HSTACK_NATIVE_VERIFY_TIMEOUT_MS: "3500" }
-      : { ...process.env, HSTACK_NATIVE_GATE: "1", HSTACK_NATIVE_BIN: createMockNativeHarnessBin(outer), HSTACK_NATIVE_VERIFY_TIMEOUT_MS: "3500" };
+    // 호스트 바이너리와 무관하게 동일 CLI 계약의 실행형 스텁 바이너리로 전체 네이티브 브리지 검증
+    const nativeEnv = { ...process.env, HSTACK_NATIVE_GATE: "1", HSTACK_NATIVE_BIN: createMockNativeHarnessBin(outer), HSTACK_NATIVE_VERIFY_TIMEOUT_MS: "30000" };
 
-    const started = Date.now();
+    const slowMarker = join(repo.dir, ".git", "slow-ran");
+    rmSync(slowMarker, { force: true });
     const mcp = createMcpServerHandler({ cwd: repo.dir, dataDir, conversationId: cid, transcriptPath: tp, env: nativeEnv });
     const res = mcp.callTool("verify_completion", {
       modified_files: ["src/math.mjs", "test/math.test.mjs"], inspected_files: ["src/math.mjs", "test/math.test.mjs"],
       verification_runs: [{ command: fullCmd, outcome: "pass" }], unverified_scope: [], self_assessment: "고속 RevertProof 통과 확인",
     });
-    const elapsed = Date.now() - started;
     assert.notEqual(res.isError, true, res.content?.[0]?.text);
     const body = JSON.parse(res.content[0].text.trim().split(/\r?\n/).pop());
     assert.equal(body.nativeGate?.revertProved, true);
     assert.equal(body.nativeGate?.diffGuardClean, true);
-    assert.ok(elapsed < 3400, `느린 테스트 미실행 고속 통과 필요(elapsed=${elapsed}ms)`);
+    assert.equal(existsSync(slowMarker), false, "변경과 무관한 느린 테스트는 실행되지 않아야 함");
 
     // 미매핑 파일 폴백 검증
     const unmapped = planNativeVerifyExecution({ repoRoot: repo.dir, changedFiles: ["src/orphan.mjs"], commands: [fullCmd], baseRef: "HEAD", env: {}, config: {} });
