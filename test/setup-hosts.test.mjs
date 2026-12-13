@@ -353,3 +353,43 @@ test("S10-14: collectAuditableFiles 결과에 package.json과 pi/index.js가 들
   assert.equal(files.includes("package.json"), true, "package.json 누락");
   assert.equal(files.includes("pi/index.js"), true, "pi/index.js 누락");
 });
+
+function declareHstackTwice(home) {
+  const piAgent = join(home, ".pi", "agent");
+  const gitClone = join(piAgent, "git", "github.com", "6b0ngdal", "hstack");
+  mkdirSync(gitClone, { recursive: true });
+  cpSync(join(REPO_ROOT, "package.json"), join(gitClone, "package.json"));
+  const settingsFile = join(piAgent, "settings.json");
+  writeFileSync(settingsFile, JSON.stringify({ packages: ["git:github.com/other/pkg", REPO_ROOT, "git:github.com/6b0ngdal/hstack"] }));
+  return settingsFile;
+}
+
+test("S10-15: hstack이 Pi에 두 번 선언되면 doctor D7_pi_installed가 실패하고 중복 출처를 모두 보고한다", () => {
+  const home = mkdtempSync(join(tmpdir(), "hstack-s10-15-"));
+  try {
+    declareHstackTwice(home);
+    const doc = runDoctor({ env: baseIsoEnv(home), pluginRoot: REPO_ROOT });
+    const d7 = doc.checks.find((c) => c.id === "D7_pi_installed");
+    assert.equal(d7?.status, "fail");
+    assert.match(d7.detail, /git:github\.com\/6b0ngdal\/hstack/);
+    assert.ok(d7.detail.includes(REPO_ROOT));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("S10-16: uninstall이 중복 선언된 hstack 출처를 모두 pi remove하고 다른 패키지는 보존한다", () => {
+  const home = mkdtempSync(join(tmpdir(), "hstack-s10-16-"));
+  try {
+    const settingsFile = declareHstackTwice(home);
+    const logFile = join(home, "pi.log");
+    const binDir = join(home, "bin");
+    makeFakePiBin(binDir, logFile, settingsFile);
+    const res = runUninstall({ env: baseIsoEnv(home, binDir), pluginRoot: REPO_ROOT });
+    assert.equal(res.ok, true);
+    const after = JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.deepEqual(after.packages, ["git:github.com/other/pkg"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
