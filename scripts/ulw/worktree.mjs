@@ -417,6 +417,31 @@ export async function cleanupSiblingWorktree({ repoRoot, runId, nodeId, worktree
   return { ok: true, archived };
 }
 
+export async function provisionReviewWorktree(repoRoot, runId, tip, round = 1, { env = process.env } = {}) {
+  const absRepo = resolve(repoRoot);
+  if (hasUnsafePathSymlink(absRepo)) {
+    throw Object.assign(new Error("심볼릭 링크 저장소 경로 금지"), { code: "ERR_SYMLINK_FORBIDDEN" });
+  }
+  const safeRound = Number.isInteger(Number(round)) && Number(round) >= 0 ? Number(round) : 1;
+  const refTip = String(tip ?? "").trim();
+  if (!refTip || refTip.startsWith("-") || /[\0\r\n\s]/.test(refTip)) {
+    throw Object.assign(new Error(`유효하지 않은 심사 기준 지점입니다: ${tip}`), { code: "ERR_INVALID_TIP" });
+  }
+  const { runDir } = siblingWorktreePath(absRepo, runId, "review");
+  ensureDir(runDir, 0o700);
+  const reviewPath = join(runDir, `_review-r${safeRound}`);
+  if (existsSync(reviewPath)) {
+    await runGitIsolated(absRepo, ["worktree", "unlock", reviewPath], { env });
+    await runGitIsolated(absRepo, ["worktree", "remove", "--force", reviewPath], { env });
+    rmSync(reviewPath, { recursive: true, force: true });
+  }
+  const add = await runGitIsolated(absRepo, ["worktree", "add", "--detach", reviewPath, refTip], { env });
+  if (!add.ok) {
+    throw Object.assign(new Error(`심사용 임시 작업방 생성 실패: ${add.stderr || add.stdout}`), { code: "ERR_REVIEW_WORKTREE_CREATE" });
+  }
+  return { path: reviewPath };
+}
+
 export async function cleanupRunGitState({ repoRoot, runId, keepAcceptedRef = false, env = process.env } = {}) {
   const absRepo = resolve(repoRoot);
   const prefix = `refs/hstack-ulw/${assertSafeId(runId, "runId")}/`;
@@ -425,6 +450,17 @@ export async function cleanupRunGitState({ repoRoot, runId, keepAcceptedRef = fa
     .filter((ref) => ref && !(keepAcceptedRef && ref === `${prefix}accepted`));
   for (const ref of refs) await runGitIsolated(absRepo, ["update-ref", "-d", ref], { env });
   const { siblingRoot, runDir } = siblingWorktreePath(absRepo, runId, "cleanup");
+  if (existsSync(runDir) && !isSymlink(runDir)) {
+    let entries = [];
+    try { entries = readdirSync(runDir, { withFileTypes: true }); } catch {}
+    for (const entry of entries) {
+      const childPath = join(runDir, entry.name);
+      await runGitIsolated(absRepo, ["worktree", "unlock", childPath], { env });
+      await runGitIsolated(absRepo, ["worktree", "remove", "--force", childPath], { env });
+      try { rmSync(childPath, { recursive: true, force: true }); } catch {}
+    }
+    await runGitIsolated(absRepo, ["worktree", "prune"], { env });
+  }
   for (const dir of [runDir, siblingRoot]) {
     try { rmdirSync(dir); } catch {}
   }

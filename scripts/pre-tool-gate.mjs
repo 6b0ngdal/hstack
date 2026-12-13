@@ -606,7 +606,9 @@ function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
   }
   const verdict = ledger?.preflightVerdict, exhausted = Boolean(ledger?.preflightExhausted);
   const approved = !exhausted && (verdict === "pass" || verdict === "conditional");
-  const hint = input.host === HOSTS.CLAUDE ? "`Agent`(`ham-challenger`)" : "`invoke_subagent`(`TypeName: \"research\"`, 프롬프트에 `agents/ham-challenger.md` 포인터 명시)";
+  const hint = input.host === HOSTS.PI
+    ? "`ham_agent`(`role: \"ham-challenger\"`)"
+    : (input.host === HOSTS.CLAUDE ? "`Agent`(`ham-challenger`)" : "`invoke_subagent`(`TypeName: \"research\"`, 프롬프트에 `agents/ham-challenger.md` 포인터 명시)");
   if (verdict === "reject" && !exhausted && nonExempt.length) {
     return deny(`[서킷브레이커 차단] 1차 적대적 사전 검토관이 재설계 권고 판정을 내렸다. 반론의 \`파일:줄\` 결함을 반영해 재설계한 뒤 ${hint} 2차 재검토로 잠금을 해제한다.`);
   }
@@ -633,6 +635,7 @@ export function handlePreToolGate(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host), dataDir = opts.dataDir ?? defaultDataDir();
   const toolName = input.toolName, rawName = input.rawToolName;
   if (ALL_HSTACK_MCP_TOOLS.has(toolName) || ALL_HSTACK_MCP_TOOLS.has(rawName)) {
+    if (input.host === HOSTS.PI) return formatPreToolResponse({ decision: "allow" }, input.host);
     if (input.host === HOSTS.CLAUDE && input.conversationId && input.transcriptPath) {
       const token = issueMcpContext(shortMcpToolName(rawName || toolName), { conversationId: input.conversationId, cwd: resolve(input.cwd), transcriptPath: resolve(input.transcriptPath) }, dataDir);
       return formatPreToolResponse({ decision: "allow", updatedInput: { ...(input.toolArgs ?? {}), _hstack_context_token: token } }, input.host);
@@ -647,6 +650,13 @@ export function handlePreToolGate(rawInput, opts = {}) {
   }
   const isShell = SHELL_TOOL_NAMES.has(toolName) || SHELL_TOOL_NAMES.has(rawName);
   const isWrite = WRITE_TOOL_NAMES.has(toolName) || WRITE_TOOL_NAMES.has(rawName);
+  const env = opts.env ?? process.env;
+  if (String(env.HSTACK_READONLY_AGENT ?? "") === "1" && (isWrite || isShell)) {
+    return formatPreToolResponse({
+      decision: "deny",
+      reason: "[읽기 전용 요원 보호] 읽기 전용 전담 요원은 파일 수정이나 셸 명령을 실행할 수 없습니다.",
+    }, input.host);
+  }
   const isDryRun = isWrite && input.toolArgs?.dryRun === true;
   const shell = isShell ? resolveShellCwds(toolName, input.toolArgs, input.cwd) : null;
   const bSet = new Set(shell ? shell.baselineCwds : [input.cwd]);
@@ -683,7 +693,7 @@ export function handlePreToolGate(rawInput, opts = {}) {
     recordIgnoredBatch(input.baselineKey, byRepo, dataDir);
   }
   if (isShell && input.conversationId && shell.isVerifyCall) {
-    const itemKey = input.host === HOSTS.CLAUDE ? input.toolUseId : (input.stepIdx !== undefined ? String(input.stepIdx) : "");
+    const itemKey = (input.host === HOSTS.CLAUDE || input.host === HOSTS.PI) ? input.toolUseId : (input.stepIdx !== undefined ? String(input.stepIdx) : "");
     if (itemKey) {
       const scopeKey = input.baselineKey || input.conversationId;
       for (const dir of (shell.verifyCwds.length ? shell.verifyCwds : [input.cwd])) {

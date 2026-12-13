@@ -12,9 +12,16 @@ const REGRESS = [
   "regress-fix-docs.test.mjs", "regress-fix-gov.test.mjs", "regress-fix-hooks.test.mjs", "regress-fix-loop2.test.mjs",
   "regress-fix-ulw-engine.test.mjs", "regress-fix-ulw-router.test.mjs", "regress-integrate.test.mjs", "regress-release-v01.test.mjs",
 ];
+const V011_TESTS = [
+  "host-pi-contract.test.mjs", "guard-copy-prompt.test.mjs", "pi-transcript.test.mjs",
+  "hooks-pi-branch.test.mjs", "mcp-pi-and-squad-actions.test.mjs", "pi-adapter.test.mjs",
+  "squad-control.test.mjs", "squad-review.test.mjs", "squad-criteria.test.mjs",
+  "squad-runners-router.test.mjs", "squad-engine-v011.test.mjs", "setup-hosts.test.mjs",
+  "regress-release-v011.test.mjs",
+];
 export const TIERS = Object.freeze({
-  fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS],
-  full: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", "setup-and-fault.test.mjs", ...REGRESS],
+  fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS],
+  full: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", "setup-and-fault.test.mjs", ...REGRESS, ...V011_TESTS],
   fault: ["setup-and-fault.test.mjs", "ulw-dag.test.mjs"],
 });
 const FAULT_TEST_NAME_PATTERN = "^(결함|장애) 주입\\(fault\\)";

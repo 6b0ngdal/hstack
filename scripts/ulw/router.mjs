@@ -573,6 +573,7 @@ export function buildWorkerDirectivePrompt({
   handoffReadPaths = [],
   handoffWritePath = "",
   repairBrief = null,
+  steeringNotes = [],
   env = process.env,
 } = {}) {
   const skillsRoot = resolvePstackRoot(env);
@@ -586,17 +587,23 @@ export function buildWorkerDirectivePrompt({
     .map((name) => join(skillsRoot, name, "SKILL.md"))
     .filter((p) => existsSync(p));
 
+  // 캐시 일치 고정 앞부분(모든 노드 동일 구역)
   const lines = [
     ...(existsSync(workerMd) ? [`Read ${workerMd} before anything else.`, ""] : []),
-    `[RUN GOAL] ${runGoal || node?.label || node?.id || "작업 완수"}`,
     `[ASSIGNED MODEL] ${assignment?.displayName || assignment?.model || "auto"} (${assignment?.effort || "medium"}) via ${assignment?.runner || "auto"}`,
   ];
+  if (assignment?.guardrail) {
+    lines.push(`[MODEL GUARDRAIL] ${assignment.guardrail}`);
+  }
+
+  // 노드별 가변 뒷부분
+  lines.push(
+    "",
+    `[RUN GOAL] ${runGoal || node?.label || node?.id || "작업 완수"}`,
+  );
   if (skillPointers.length) {
     lines.push("[PSTACK SKILLS]");
     for (const sp of skillPointers) lines.push(`- Read ${sp}`);
-  }
-  if (assignment?.guardrail) {
-    lines.push(`[MODEL GUARDRAIL] ${assignment.guardrail}`);
   }
   lines.push(
     "",
@@ -615,6 +622,14 @@ export function buildWorkerDirectivePrompt({
   }
   if (repairBrief) {
     lines.push("", repairBrief);
+  }
+  const cleanSteering = (Array.isArray(steeringNotes) ? steeringNotes : [])
+    .map((s) => (typeof s === "string" ? s.trim() : String(s?.text ?? "").trim()))
+    .filter(Boolean);
+  if (cleanSteering.length) {
+    lines.push("", "[사용자가 실행 중에 보낸 방향 조정]");
+    for (const note of cleanSteering) lines.push(`- ${note}`);
+    lines.push("[/사용자가 실행 중에 보낸 방향 조정]");
   }
   return lines.join("\n");
 }
@@ -708,6 +723,92 @@ export function validateFanoutJustification(fanoutJustification) {
   return { ok: missing.length === 0 && tooLong.length === 0, missing, tooLong };
 }
 
+const CATEGORY_DIFFICULTY_RANK = Object.freeze({
+  quick: 1,
+  "simple-work": 1,
+  swarm: 1,
+  "unspecified-low": 2,
+  "google-search": 2,
+  writing: 3,
+  synthesize: 3,
+  "unspecified-high": 4,
+  "visual-engineering": 4,
+  artistry: 4,
+  "review-wide": 4,
+  deep: 5,
+  capable: 5,
+  "x-search": 5,
+  "review-deep": 5,
+  "deep-work": 6,
+  architect: 7,
+  ultrabrain: 8,
+  forensics: 8,
+});
+
+function categoryDifficulty(category) {
+  return CATEGORY_DIFFICULTY_RANK[category] ?? 4;
+}
+
+export function collapseToSingleNode(nodes = [], goal = "") {
+  const list = Array.isArray(nodes) ? nodes.filter(Boolean) : [];
+  const trimmedGoal = String(goal ?? "").trim();
+  if (list.length === 0) {
+    return {
+      id: "direct",
+      role: "build",
+      category: "unspecified-high",
+      prompt: trimmedGoal,
+      writeScope: [],
+      readScope: ["."],
+      dependsOn: [],
+    };
+  }
+
+  const prompts = list
+    .map((n) => String(n?.prompt ?? "").trim())
+    .filter(Boolean);
+  const writeScope = [...new Set(list.flatMap((n) => (Array.isArray(n?.writeScope) ? n.writeScope : [])).filter(Boolean))];
+  const rawReadScope = [...new Set(list.flatMap((n) => (Array.isArray(n?.readScope) ? n.readScope : [])).filter(Boolean))];
+  const readScope = rawReadScope.length ? rawReadScope : ["."];
+
+  let bestCategory = list[0]?.category || "unspecified-high";
+  let bestRank = categoryDifficulty(bestCategory);
+  for (const n of list.slice(1)) {
+    if (!n?.category) continue;
+    const r = categoryDifficulty(n.category);
+    if (r > bestRank) {
+      bestRank = r;
+      bestCategory = n.category;
+    }
+  }
+
+  const verifyCmds = [...new Set(list.map((n) => String(n?.verifyCmd ?? "").trim()).filter(Boolean))];
+  const loadSkills = [...new Set(list.flatMap((n) => (Array.isArray(n?.loadSkills) ? n.loadSkills : [])).filter(Boolean))];
+  const maxCtx = Math.max(0, ...list.map((n) => Number(n?.estimatedContextTokens) || 0));
+
+  const collapsed = {
+    id: list[0]?.id || "direct",
+    role: list[0]?.role || "build",
+    category: bestCategory,
+    prompt: prompts.length ? prompts.join("\n\n") : trimmedGoal,
+    writeScope,
+    readScope,
+    dependsOn: [],
+  };
+  if (list[0]?.label) collapsed.label = list[0].label;
+  if (verifyCmds.length === 1) collapsed.verifyCmd = verifyCmds[0];
+  else if (verifyCmds.length > 1) collapsed.verifyCmd = verifyCmds.join(" && ");
+  if (list.some((n) => n?.allowTestMutation === true)) collapsed.allowTestMutation = true;
+  if (list.some((n) => n?.confidentialMode === true)) collapsed.confidentialMode = true;
+  if (list.some((n) => n?.strictScopeReject === false)) collapsed.strictScopeReject = false;
+  if (maxCtx > 0) collapsed.estimatedContextTokens = maxCtx;
+  if (loadSkills.length) collapsed.loadSkills = loadSkills;
+  if (list[0]?.runner) collapsed.runner = list[0].runner;
+  if (list[0]?.deliverable) collapsed.deliverable = list[0].deliverable;
+  if (list[0]?.stopWhen) collapsed.stopWhen = list[0].stopWhen;
+  return collapsed;
+}
+
 export function decideExecutionTopology({
   goal = "",
   nodes = [],
@@ -724,6 +825,14 @@ export function decideExecutionTopology({
   quotaStatus = null,
 } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
+  if (list.length === 0 && !String(goal ?? "").trim()) {
+    return {
+      ok: false,
+      mode: "rejected",
+      code: "nodes_or_goal_required",
+      error: "노드 목록 또는 목표(goal) 중 하나는 필요합니다.",
+    };
+  }
   const fileCount = Array.isArray(candidateFiles) && candidateFiles.length
     ? candidateFiles.length
     : new Set(list.flatMap((n) => n.writeScope ?? [])).size;
@@ -748,7 +857,7 @@ export function decideExecutionTopology({
       mode: "direct_single",
       reason: "long_prose_or_document_coherence",
       route,
-      nodes: list,
+      nodes: [collapseToSingleNode(list, goal)],
       insertedReducers: [],
     };
   }
@@ -769,7 +878,7 @@ export function decideExecutionTopology({
       mode: "direct_single",
       reason: "tightly_coupled_single_hard_problem",
       route,
-      nodes: list,
+      nodes: [collapseToSingleNode(list, goal)],
       insertedReducers: [],
     };
   }
@@ -791,7 +900,7 @@ export function decideExecutionTopology({
       mode: "direct_single",
       reason: "small_single_unit_no_fanout_gain",
       route,
-      nodes: list,
+      nodes: [collapseToSingleNode(list, goal)],
       insertedReducers: [],
     };
   }

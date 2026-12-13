@@ -1,0 +1,7 @@
+{"type":"session","version":3,"id":"sess-audit-004","timestamp":"2026-12-13T00:00:00.000Z","cwd":"/tmp/demo"}
+{"type":"message","id":"a1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"보안 설정 파일을 수정하고 독립 감사까지 마쳐 줘"}]}}
+{"type":"message","id":"a2","parentId":"a1","message":{"role":"assistant","content":[{"type":"text","text":"수정 후 검증과 독립 감사를 진행합니다."},{"type":"toolCall","id":"tc-ed","name":"edit","arguments":{"path":"src/auth.mjs","edits":[{"oldText":"const ok = false;","newText":"const ok = true;"}]}},{"type":"toolCall","id":"tc-sh","name":"bash","arguments":{"command":"node --test test/auth.test.mjs"}},{"type":"toolCall","id":"tc-au","name":"ham_agent","arguments":{"role":"ham-auditor","prompt":"src/auth.mjs 변경분을 독립 감사해 줘","description":"독립 감사 요원"}}]}}
+{"type":"message","id":"a3","parentId":"a2","message":{"role":"toolResult","toolCallId":"tc-ed","toolName":"edit","content":[{"type":"text","text":"Edited src/auth.mjs"}],"isError":false}}
+{"type":"message","id":"a4","parentId":"a3","message":{"role":"toolResult","toolCallId":"tc-sh","toolName":"bash","content":[{"type":"text","text":"ok 1 - auth test"}],"isError":false}}
+{"type":"message","id":"a5","parentId":"a4","message":{"role":"toolResult","toolCallId":"tc-au","toolName":"ham_agent","content":[{"type":"text","text":"변경 범위와 경계 조건을 점검했습니다.\n[감사 판정: 통과]"}],"isError":false}}
+{"type":"message","id":"a6","parentId":"a5","message":{"role":"assistant","content":[{"type":"text","text":"수정과 독립 감사를 완료했습니다."}]}}

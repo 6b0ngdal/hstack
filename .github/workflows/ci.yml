@@ -18,7 +18,9 @@ jobs:
           node-version: "22"
       - name: Sync local plugin layout
         run: node scripts/setup.mjs setup
-      - name: Run full test tier
+      - name: Run full test tier (includes host-isolation matrix and fault suite)
         run: env -u PLUGIN_DATA -u PLUGIN_ROOT node test/tiers.mjs full
       - name: Run live doctor diagnostics
         run: node scripts/setup.mjs doctor --live
+      - name: Check declarative rules
+        run: node scripts/mcp/server.mjs --cli loop2 rules check --cwd .

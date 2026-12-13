@@ -19,7 +19,7 @@ export function hashFileSha256(absPath) {
   return buf !== null ? sha256(buf) : null;
 }
 
-const GOVERNANCE_RE = /^(?:\.claude-plugin\/)?(?:hooks|mcp|plugin)\.json$|^(?:mcp_config|\.claude-plugin\/marketplace)\.json$|^(?:\.claude-plugin\/)?agents\/[^/]+\.md$|^skills\/[^/]+\/SKILL\.md$|^rules\/AGENTS\.md$|^\.hstack\/rules\/[^/]+\.json$|^test\/tiers\.mjs$/;
+const GOVERNANCE_RE = /^package\.json$|^(?:\.claude-plugin\/)?(?:hooks|mcp|plugin)\.json$|^(?:mcp_config|\.claude-plugin\/marketplace)\.json$|^(?:\.claude-plugin\/)?agents\/[^/]+\.md$|^skills\/[^/]+\/SKILL\.md$|^rules\/AGENTS\.md$|^\.hstack\/rules\/[^/]+\.json$|^test\/tiers\.mjs$/;
 const GOVERNANCE_DIRS = ["", ".claude-plugin", "agents", ".claude-plugin/agents", "rules", ".hstack/rules", "test"];
 
 const isGovernancePath = (rel) => GOVERNANCE_RE.test(String(rel ?? "").replace(/\\/g, "/"));
@@ -61,7 +61,7 @@ export function collectAuditableFiles(repoRoot, { includeTests = false, allowSel
       }
       if (!e.isFile()) continue;
       const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
-      if (rel === SEAL_REL || !CODE_EXTS.has(extname(e.name).toLowerCase()) || isExemptDocOrAssetPath(rel)) continue;
+      if (rel === SEAL_REL || (rel !== "package.json" && !CODE_EXTS.has(extname(e.name).toLowerCase())) || isExemptDocOrAssetPath(rel)) continue;
       if (!includeTests && isTestFilePath(rel)) continue;
       if (!allowSelfEdit && SELF_LOOP2_RE.test(rel)) continue;
       try { if (statSync(join(abs, e.name)).size <= 512 * 1024) out.push(rel); } catch {}

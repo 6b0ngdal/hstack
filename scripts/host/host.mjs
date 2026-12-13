@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { defaultDataDir, safeParseJson, sha256 } from "../core/io.mjs";
 import { RESERVED_KEYS } from "../governance/constants.mjs";
 
-export const HOSTS = Object.freeze({ ANTIGRAVITY: "antigravity", CLAUDE: "claude" });
+export const HOSTS = Object.freeze({ ANTIGRAVITY: "antigravity", CLAUDE: "claude", PI: "pi" });
 export const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const MCP_CTX_TTL_MS = 30 * 60_000, MCP_ALLOWED = new Set(["verify_completion", "manage_handoff", "manage_squad", "manage_ulw"]);
 const owned = (st) => !process.getuid || st.uid === process.getuid();
@@ -18,6 +18,20 @@ export const AGY_TO_CLAUDE_TOOL = Object.freeze({
   invoke_subagent: "Agent", run_command: "Bash", edit_file: "Edit", write_file: "Write", read_file: "Read", update_steps: "TodoWrite", todo_write: "TodoWrite",
   task_create: "TaskCreate", task_update: "TaskUpdate", ask_question: "AskUserQuestion",
   mcp_hstack_gate_verify_completion: "mcp__plugin_hstack_gate__verify_completion", mcp_hstack_gate_manage_handoff: "mcp__plugin_hstack_gate__manage_handoff", mcp_hstack_gate_manage_squad: "mcp__plugin_hstack_gate__manage_squad", mcp_hstack_gate_manage_ulw: "mcp__plugin_hstack_gate__manage_ulw",
+});
+export const PI_TO_AGY_TOOL = Object.freeze({
+  bash: "run_command", edit: "edit_file", write: "write_file", read: "read_file",
+  ham_agent: "invoke_subagent", agent: "invoke_subagent",
+  ask_user_question: "ask_question",
+  verify_completion: "mcp_hstack_gate_verify_completion",
+  manage_handoff: "mcp_hstack_gate_manage_handoff",
+  manage_squad: "mcp_hstack_gate_manage_squad",
+});
+export const AGY_TO_PI_TOOL = Object.freeze({
+  mcp_hstack_gate_verify_completion: "verify_completion",
+  mcp_hstack_gate_manage_handoff: "manage_handoff",
+  mcp_hstack_gate_manage_squad: "manage_squad",
+  invoke_subagent: "ham_agent",
 });
 const RAW_KEYS = new Set(["Content", "content", "CodeContent", "Target", "target", "Replacement", "replacement", "TargetContent", "ReplacementContent", "old_string", "new_string", "new_source", "CommandLine", "command", "Prompt", "prompt"]);
 const BOOL_KEYS = new Set(["dryRun", "Append", "append", "Overwrite", "overwrite", "run_in_background", "bestEffort", "diff"]);
@@ -47,7 +61,7 @@ export function unwrapArgs(args) {
   }
   return out;
 }
-export const normalizeToolName = (name) => (typeof name === "string" ? (CLAUDE_TO_AGY_TOOL[name] ?? name) : "");
+export const normalizeToolName = (name) => (typeof name === "string" ? (CLAUDE_TO_AGY_TOOL[name] ?? PI_TO_AGY_TOOL[name] ?? name) : "");
 export function unwrapLazyMcpCall(rawToolName, rawArgs = {}) {
   const norm = normalizeToolName(rawToolName), unwrapped = unwrapArgs(rawArgs);
   if (norm !== "call_mcp_tool") return { toolName: norm, toolArgs: unwrapped, isLazyMcpWrapper: false };
@@ -61,10 +75,51 @@ export function shortMcpToolName(name) {
   return "";
 }
 export function detectHost(p = {}, explicit = null) {
-  if (explicit === HOSTS.CLAUDE || explicit === HOSTS.ANTIGRAVITY) return explicit;
+  if (explicit === HOSTS.CLAUDE || explicit === HOSTS.ANTIGRAVITY || explicit === HOSTS.PI) return explicit;
+  if (p?.host === HOSTS.PI) return HOSTS.PI;
   if (p?.conversationId || p?.conversation_id || p?.hookEventName || p?.toolCall) return HOSTS.ANTIGRAVITY;
   if (p?.hook_event_name || p?.session_id || p?.tool_name || p?.tool_input) return HOSTS.CLAUDE;
   return HOSTS.ANTIGRAVITY;
+}
+export function normalizePiToolArgs(piToolName, input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return {};
+  const tool = String(piToolName ?? "").trim();
+  const out = { ...input };
+  if (tool === "edit" || tool === "edit_file") {
+    if (typeof input.path === "string" && out.Path === undefined) out.Path = input.path;
+    if (Array.isArray(input.edits)) {
+      out.edits = input.edits.map((e) => (e && typeof e === "object"
+        ? { ...e, old_string: e?.oldText ?? e?.old_string ?? "", new_string: e?.newText ?? e?.new_string ?? "" }
+        : e));
+    } else if (input.oldText !== undefined || input.newText !== undefined) {
+      out.old_string = input.oldText ?? input.old_string ?? "";
+      out.new_string = input.newText ?? input.new_string ?? "";
+    }
+    return out;
+  }
+  if (tool === "write" || tool === "write_file") {
+    if (typeof input.path === "string" && out.Path === undefined) out.Path = input.path;
+    if (input.content !== undefined && out.Content === undefined) out.Content = input.content;
+    return out;
+  }
+  if (tool === "read" || tool === "read_file") {
+    if (typeof input.path === "string" && out.Path === undefined) out.Path = input.path;
+    return out;
+  }
+  if (tool === "bash" || tool === "run_command") {
+    if (input.command !== undefined && out.CommandLine === undefined) out.CommandLine = input.command;
+    return out;
+  }
+  if (tool === "ham_agent" || tool === "agent" || tool === "invoke_subagent") {
+    if (input.role !== undefined) {
+      if (out.subagent_type === undefined) out.subagent_type = input.role;
+      if (out.TypeName === undefined) out.TypeName = input.role;
+    }
+    if (input.prompt !== undefined && out.Prompt === undefined) out.Prompt = input.prompt;
+    if (input.description !== undefined && out.Role === undefined) out.Role = input.description;
+    return out;
+  }
+  return out;
 }
 const optNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : undefined));
 export function normalizeHookInput(raw, explicitHost = null) {
@@ -75,6 +130,7 @@ export function normalizeHookInput(raw, explicitHost = null) {
   const conversationId = String(o.conversationId ?? o.conversation_id ?? o.session_id ?? o.sessionId ?? "").trim();
   const rootConversationId = String(o.rootConversationId ?? o.root_conversation_id ?? "").trim();
   const lazy = unwrapLazyMcpCall(rawTool, tc?.args ?? o.toolArgs ?? o.tool_input ?? o.arguments ?? o.input ?? {});
+  const toolArgs = host === HOSTS.PI ? normalizePiToolArgs(rawTool, lazy.toolArgs) : lazy.toolArgs;
   const wsPath = Array.isArray(o.workspacePaths) && typeof o.workspacePaths[0] === "string" ? o.workspacePaths[0].trim() : undefined;
   return {
     host, eventName: o.hookEventName ?? o.hook_event_name ?? o.event ?? "", conversationId, rootConversationId,
@@ -85,21 +141,52 @@ export function normalizeHookInput(raw, explicitHost = null) {
     transcriptPath: String(o.transcriptPath ?? o.transcript_path ?? "").trim(),
     prompt: String(o.prompt ?? o.lastUserInput ?? o.userPrompt ?? o.user_prompt ?? o.message ?? ""),
     rawToolName: rawTool, toolName: lazy.toolName, isLazyMcpWrapper: lazy.isLazyMcpWrapper,
-    toolUseId: String(tc?.id ?? o.tool_use_id ?? o.toolUseId ?? "").trim(), toolArgs: lazy.toolArgs,
+    toolUseId: String(tc?.id ?? o.tool_use_id ?? o.toolUseId ?? o.toolCallId ?? "").trim(), toolArgs,
     terminationReason: typeof (o.terminationReason ?? o.termination_reason) === "string" ? (o.terminationReason ?? o.termination_reason) : "",
     fullyIdle: typeof (o.fullyIdle ?? o.fully_idle) === "boolean" ? (o.fullyIdle ?? o.fully_idle) : undefined, raw: o,
   };
 }
+export function normalizePiEvent(kind, event = {}, info = {}) {
+  const ev = event && typeof event === "object" && !Array.isArray(event) ? event : {};
+  const meta = info && typeof info === "object" ? info : {};
+  const raw = {
+    ...ev,
+    host: HOSTS.PI,
+    event: String(kind ?? ""),
+    sessionId: String(meta.sessionId ?? ev.sessionId ?? "").trim(),
+    cwd: String(meta.cwd ?? ev.cwd ?? process.cwd()),
+    transcriptPath: meta.sessionFile ? String(meta.sessionFile) : "",
+    ...(meta.lastAssistantText !== undefined ? { last_assistant_message: meta.lastAssistantText } : {}),
+  };
+  return normalizeHookInput(raw, HOSTS.PI);
+}
 export function translateHostToolNames(text, host = HOSTS.ANTIGRAVITY) {
-  if (typeof text !== "string" || !text || host !== HOSTS.CLAUDE) return text ?? "";
-  let out = text;
-  for (const [a, c] of Object.entries(AGY_TO_CLAUDE_TOOL)) out = out.replaceAll(`\`${a}\``, `\`${c}\``);
-  return out.replace(/\binvoke_subagent\b/g, AGY_TO_CLAUDE_TOOL.invoke_subagent);
+  if (typeof text !== "string" || !text) return text ?? "";
+  if (host === HOSTS.CLAUDE) {
+    let out = text;
+    for (const [a, c] of Object.entries(AGY_TO_CLAUDE_TOOL)) out = out.replaceAll(`\`${a}\``, `\`${c}\``);
+    return out.replace(/\binvoke_subagent\b/g, AGY_TO_CLAUDE_TOOL.invoke_subagent);
+  }
+  if (host === HOSTS.PI) {
+    let out = text;
+    for (const [a, p] of Object.entries(AGY_TO_PI_TOOL)) {
+      out = out.replaceAll(`\`${a}\``, `\`${p}\``);
+      out = out.replace(new RegExp(`\\b${a}\\b`, "g"), p);
+    }
+    return out;
+  }
+  return text;
 }
 export const agyContext = (text) => (text ? { injectSteps: [{ systemMessage: { systemMessage: String(text) } }] } : {});
 export const claudeContext = (ev, text) => (text ? { hookSpecificOutput: { hookEventName: ev, additionalContext: translateHostToolNames(String(text), HOSTS.CLAUDE) } } : {});
 export const claudeStopBlock = (reason) => ({ decision: "block", reason: translateHostToolNames(String(reason ?? ""), HOSTS.CLAUDE) });
 export function formatPreToolResponse(res, host = HOSTS.ANTIGRAVITY) {
+  if (host === HOSTS.PI) {
+    if (res && typeof res === "object" && res.decision === "deny") {
+      return { block: true, reason: translateHostToolNames(String(res.reason ?? ""), HOSTS.PI) };
+    }
+    return undefined;
+  }
   if (!res || typeof res !== "object") return {};
   if (host === HOSTS.CLAUDE) {
     if (res.decision === "deny") return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: translateHostToolNames(String(res.reason ?? ""), HOSTS.CLAUDE) } };
@@ -284,3 +371,5 @@ export function extractWriteOperations(toolName, args = {}, baseCwd = null) {
   }
   return [{ path: p, kind: "hunk", target: String(args?.Target ?? args?.old_string ?? args?.TargetContent ?? ""), replacement: String(args?.Replacement ?? args?.new_string ?? args?.new_source ?? args?.ReplacementContent ?? args?.Content ?? args?.content ?? "") }];
 }
+
+export { isPiSessionHeader, parsePiSessionTranscript, selectActiveBranch } from "./pi-transcript.mjs";

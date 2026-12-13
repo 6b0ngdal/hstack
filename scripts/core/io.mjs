@@ -22,6 +22,7 @@ export function safeParseJson(text, fallback = null) {
   } catch { return fallback; }
 }
 export const resolveClaudeConfigDir = (env = process.env) => resolve(env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), ".claude"));
+export const resolvePiAgentDir = (env = process.env) => resolve(env.PI_CODING_AGENT_DIR?.trim() || join(resolve(env.HOME?.trim() || homedir()), ".pi", "agent"));
 function hostPluginPrefixes(env) {
   const home = resolve(env.HOME?.trim() || homedir());
   return [join(resolveClaudeConfigDir(env), "plugins", "data"), join(home, ".gemini", "antigravity-cli", "plugin_data"), join(home, ".gemini", "antigravity-cli", "plugin-data")];
@@ -46,6 +47,7 @@ function canonDataDir(p) {
 export function defaultDataDir(env = process.env) {
   const explicit = env[DATA_DIR_ENV]?.trim();
   if (explicit) return canonDataDir(explicit);
+  if (String(env.HSTACK_HOST ?? "").trim().toLowerCase() === "pi") return canonDataDir(join(resolvePiAgentDir(env), "hstack"));
   const pd = safePluginDataEnv(env);
   if (pd) return canonDataDir(pd);
   const host = (env.CLAUDE_PLUGIN_DATA || env.AGY_PLUGIN_DATA)?.trim();

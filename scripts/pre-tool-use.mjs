@@ -12,7 +12,10 @@ export function handlePreToolUse(rawInput, opts = {}) {
   if (cfg.language !== "ko" || !UI_LABEL_TOOL_NAMES.has(input.toolName) && !UI_LABEL_TOOL_NAMES.has(input.rawToolName)) {
     return formatPreToolResponse({ decision: "allow" }, input.host);
   }
-  const labels = extractUiLabels(input.toolName, input.toolArgs);
+  const uiArgs = (input.host === HOSTS.PI && input.toolName === "ask_question" && !Array.isArray(input.toolArgs?.questions) && (input.toolArgs?.question || input.toolArgs?.options))
+    ? { questions: [input.toolArgs] }
+    : input.toolArgs;
+  const labels = extractUiLabels(input.toolName, uiArgs);
   const bad = labels.filter((label) => analyzeUiLabel(label).status === "drifted");
   const dataDir = opts.dataDir ?? defaultDataDir();
   if (!bad.length) {

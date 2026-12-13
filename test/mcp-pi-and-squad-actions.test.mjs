@@ -1,0 +1,448 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { computeWorkspaceKey, resolveGitRootFast } from "../scripts/core/io.mjs";
+import { HOSTS } from "../scripts/host/host.mjs";
+import * as serverMod from "../scripts/mcp/server.mjs";
+import { createMcpServerHandler } from "../scripts/mcp/server.mjs";
+import {
+  listUnnotifiedFinishedRuns,
+  runPaths,
+  subscribeNotice,
+  writeDone,
+  writeHeartbeat,
+} from "../scripts/ulw/control.mjs";
+
+const SERVER_PATH = resolve("scripts/mcp/server.mjs");
+
+function makeTempDir(prefix = "hstack-s4-") {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeTempGitRepo() {
+  const dir = makeTempDir("hstack-s4-repo-");
+  spawnSync("git", ["init", "-q"], { cwd: dir });
+  spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  spawnSync("git", ["config", "user.name", "Test"], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "# demo\n", "utf8");
+  spawnSync("git", ["add", "README.md"], { cwd: dir });
+  spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+  return dir;
+}
+
+function makeRunDir(repoRoot, dataDir, runId) {
+  const absRoot = resolveGitRootFast(repoRoot) || resolve(repoRoot);
+  const wsKey = computeWorkspaceKey(absRoot);
+  const dir = join(resolve(dataDir), "ulw", wsKey, "runs", runId);
+  mkdirSync(dir, { recursive: true });
+  return { dir, wsKey, absRoot };
+}
+
+test("S4-1: callTool에 직접 전달된 Pi callContext는 토큰 없이 verify_completion과 TOOLS export가 동작한다", () => {
+  assert.ok(Array.isArray(serverMod.TOOLS), "TOOLS가 export되어야 한다");
+  assert.ok(serverMod.TOOLS.some((t) => t.name === "verify_completion"));
+  assert.ok(serverMod.TOOLS.some((t) => t.name === "manage_squad"));
+
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  try {
+    // Claude 환경 변수가 있어도 callContext로 Pi를 넘기면 1회용 토큰을 요구하지 않고 동작해야 한다.
+    const handler = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      env: { CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin" },
+    });
+    const res = handler.callTool(
+      "verify_completion",
+      {
+        modified_files: [],
+        inspected_files: ["README.md"],
+        verification_runs: [{ command: "none", outcome: "not_applicable", reason_if_na: "문서만 조회" }],
+        unverified_scope: [],
+        self_assessment: "Pi 직접 문맥 점검",
+      },
+      {
+        host: HOSTS.PI,
+        conversationId: "pi-sess-1",
+        cwd: repo,
+        transcriptPath: "",
+        dataDir,
+      },
+    );
+    assert.equal(res.isError, undefined, `Pi 직접 callContext는 토큰 거부 없이 실행되어야 한다: ${res?.content?.[0]?.text}`);
+    assert.ok(!String(res?.content?.[0]?.text ?? "").includes("컨텍스트 거부"));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-2: 표준 입출력 JSON-RPC 호출은 arguments 안에 callContext나 host를 넣어도 문맥으로 인정하지 않는다 (I11)", () => {
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  try {
+    // 1) handleMessage 직접 호출 시 Claude 호스트에서 arguments에 callContext를 위조해도 거부되어야 한다.
+    const handler = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      host: HOSTS.CLAUDE,
+      env: { CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin" },
+    });
+    const rpcRes = handler.handleMessage({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: {
+        name: "verify_completion",
+        arguments: {
+          modified_files: [],
+          inspected_files: [],
+          verification_runs: [],
+          unverified_scope: [],
+          self_assessment: "위조 시도",
+          callContext: { host: HOSTS.PI, conversationId: "spoof", cwd: repo, dataDir },
+          host: HOSTS.PI,
+        },
+      },
+    });
+    assert.equal(rpcRes?.result?.isError, true);
+    assert.ok(String(rpcRes?.result?.content?.[0]?.text ?? "").includes("_hstack_context_token"));
+
+    // 2) 실제 표준 입출력(stdio) 서버 프로세스에 JSON-RPC 요청을 보내도 동일하게 차단되어야 한다.
+    const req = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: {
+        name: "verify_completion",
+        arguments: {
+          modified_files: [],
+          inspected_files: [],
+          verification_runs: [],
+          unverified_scope: [],
+          self_assessment: "stdio 위조 시도",
+          callContext: { host: HOSTS.PI, conversationId: "spoof-stdio", cwd: repo, dataDir },
+          host: HOSTS.PI,
+        },
+      },
+    }) + "\n";
+    const child = spawnSync(process.execPath, [SERVER_PATH], {
+      input: req,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HSTACK_HOST: HOSTS.CLAUDE,
+        CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin",
+        HSTACK_DATA_DIR: dataDir,
+      },
+      timeout: 10_000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const parsed = JSON.parse(child.stdout.trim().split(/\r?\n/)[0]);
+    assert.equal(parsed.id, 99);
+    assert.equal(parsed.result?.isError, true);
+    assert.ok(String(parsed.result?.content?.[0]?.text ?? "").includes("_hstack_context_token"));
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-3: HSTACK_HOST=pi 또는 defaults.host=pi가 명시되면 CLAUDE_PLUGIN_ROOT가 함께 있어도 Claude로 판정하지 않는다", () => {
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  const prevPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  const prevHost = process.env.HSTACK_HOST;
+  try {
+    process.env.CLAUDE_PLUGIN_ROOT = "/fake/claude/plugin";
+    process.env.HSTACK_HOST = HOSTS.PI;
+    const hProc = createMcpServerHandler({ cwd: repo, dataDir });
+    const rProc = hProc.callTool("manage_squad", { action: "runners" });
+    assert.notEqual(rProc.isError, true, rProc?.content?.[0]?.text);
+    assert.ok(!String(rProc?.content?.[0]?.text ?? "").includes("_hstack_context_token"));
+
+    const hEnv = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      env: { HSTACK_HOST: HOSTS.PI, CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin" },
+    });
+    const rEnv = hEnv.callTool("manage_squad", { action: "runners" });
+    assert.notEqual(rEnv.isError, true, rEnv?.content?.[0]?.text);
+    assert.ok(!String(rEnv?.content?.[0]?.text ?? "").includes("_hstack_context_token"));
+
+    const hDefault = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      host: HOSTS.PI,
+      env: { CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin" },
+    });
+    const rDefault = hDefault.callTool("manage_squad", { action: "runners" });
+    assert.notEqual(rDefault.isError, true, rDefault?.content?.[0]?.text);
+
+    // 반대로 explicitHost가 없고 CLAUDE_PLUGIN_ROOT만 있으면 Claude로 판정해 토큰을 요구해야 한다.
+    const hClaudeOnly = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      env: { CLAUDE_PLUGIN_ROOT: "/fake/claude/plugin" },
+    });
+    const rClaudeOnly = hClaudeOnly.callTool("manage_squad", { action: "runners" });
+    assert.equal(rClaudeOnly.isError, true);
+    assert.ok(String(rClaudeOnly?.content?.[0]?.text ?? "").includes("_hstack_context_token"));
+  } finally {
+    if (prevPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+    else process.env.CLAUDE_PLUGIN_ROOT = prevPluginRoot;
+    if (prevHost === undefined) delete process.env.HSTACK_HOST;
+    else process.env.HSTACK_HOST = prevHost;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-4: manage_squad wait는 제한 시간 뒤 done: false와 진행 상황을 돌려주고, 완료 시 알림 처리한다", async () => {
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  try {
+    const runId = "run-wait-1";
+    const { dir: runDir, wsKey } = makeRunDir(repo, dataDir, runId);
+    writeHeartbeat(runDir, { pid: process.pid, phase: "executing", merged: 1, total: 3, running: ["n2"] });
+    writeFileSync(
+      runPaths(runDir).events,
+      `${JSON.stringify({ seq: 1, type: "NodeStarted", nodeId: "n2" })}\n`,
+      "utf8",
+    );
+
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const waitPromise = handler.callTool(
+      "manage_squad",
+      { action: "wait", run_id: runId, timeout_ms: 80, since_seq: 0 },
+      { host: HOSTS.PI, conversationId: "conv-w1", cwd: repo, dataDir },
+    );
+    assert.equal(typeof waitPromise?.then, "function", "wait 액션은 Promise를 반환해야 한다");
+    const res = await waitPromise;
+    assert.notEqual(res.isError, true, res?.content?.[0]?.text);
+    const body = JSON.parse(res.content[0].text);
+    assert.equal(body.ok, true);
+    assert.equal(body.done, false);
+    assert.equal(body.liveness, "alive");
+    assert.deepEqual(body.progress, { merged: 1, total: 3, running: ["n2"] });
+    assert.equal(body.events.length, 1);
+    assert.equal(body.nextSeq, 1);
+
+    // events 동작도 새 이벤트만 기다리지 않고 반환해야 한다.
+    const evRes = handler.callTool(
+      "manage_squad",
+      { action: "events", run_id: runId, since_seq: 0, limit: 10 },
+      { host: HOSTS.PI, conversationId: "conv-w1", cwd: repo, dataDir },
+    );
+    assert.equal(typeof evRes?.then, "undefined", "events는 동기 객체여야 한다");
+    const evBody = JSON.parse(evRes.content[0].text);
+    assert.equal(evBody.ok, true);
+    assert.equal(evBody.events.length, 1);
+    assert.equal(evBody.nextSeq, 1);
+
+    // 완료된 실행을 wait하면 markNotified가 호출되어 미통지 목록에서 제거되어야 한다.
+    subscribeNotice(dataDir, wsKey, "conv-w1", runId);
+    writeDone(runDir, { status: "completed", verdict: "PASS", nodes: { merged: 3, total: 3 }, summary: "완료됨" });
+    assert.equal(listUnnotifiedFinishedRuns(dataDir, wsKey, "conv-w1").length, 1);
+
+    const doneRes = await handler.callTool(
+      "manage_squad",
+      { action: "wait", run_id: runId, timeout_ms: 50 },
+      { host: HOSTS.PI, conversationId: "conv-w1", cwd: repo, dataDir },
+    );
+    const doneBody = JSON.parse(doneRes.content[0].text);
+    assert.equal(doneBody.ok, true);
+    assert.equal(doneBody.done, true);
+    assert.equal(doneBody.status, "completed");
+    assert.equal(listUnnotifiedFinishedRuns(dataDir, wsKey, "conv-w1").length, 0);
+
+    // 표준 입출력 JSON-RPC 경로에서도 비동기 wait가 정상 응답되어야 한다.
+    const rpcWait = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 77,
+      method: "tools/call",
+      params: {
+        name: "manage_squad",
+        arguments: { action: "wait", run_id: runId, timeout_ms: 50 },
+      },
+    }) + "\n";
+    const child = spawnSync(process.execPath, [SERVER_PATH], {
+      input: rpcWait,
+      encoding: "utf8",
+      env: { ...process.env, HSTACK_HOST: HOSTS.PI, HSTACK_CWD: repo, HSTACK_DATA_DIR: dataDir },
+      timeout: 10_000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const parsedRpc = JSON.parse(child.stdout.trim().split(/\r?\n/)[0]);
+    assert.equal(parsedRpc.id, 77);
+    assert.notEqual(parsedRpc.result?.isError, true);
+    assert.equal(JSON.parse(parsedRpc.result.content[0].text).done, true);
+
+    // defaults.control 주입과 timeout_ms 클램프(기본 25000, 최소 10, 최대 50000) 검증
+    const seenTimeouts = [];
+    const injected = createMcpServerHandler({
+      cwd: repo,
+      dataDir,
+      host: HOSTS.PI,
+      control: {
+        waitForRun: async (_dir, opts) => {
+          seenTimeouts.push(opts.timeoutMs);
+          return { done: false, liveness: "alive", progress: { merged: 0, total: 1, running: [] }, events: [], nextSeq: 0 };
+        },
+      },
+    });
+    await injected.callTool("manage_squad", { action: "wait", run_id: runId });
+    await injected.callTool("manage_squad", { action: "wait", run_id: runId, timeout_ms: 1 });
+    await injected.callTool("manage_squad", { action: "wait", run_id: runId, timeout_ms: 999_999 });
+    assert.deepEqual(seenTimeouts, [25_000, 10, 50_000]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-5: manage_squad cancel과 steer가 받은편지함에 형식에 맞는 파일을 만든다", () => {
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  try {
+    const runId = "run-ctrl-1";
+    const { dir: runDir } = makeRunDir(repo, dataDir, runId);
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const ctx = { host: HOSTS.PI, conversationId: "conv-ctrl", cwd: repo, dataDir };
+
+    const cRes = handler.callTool("manage_squad", { action: "cancel", run_id: runId, reason: "사용자 중단" }, ctx);
+    assert.notEqual(cRes.isError, true, cRes?.content?.[0]?.text);
+    const cBody = JSON.parse(cRes.content[0].text);
+    assert.equal(cBody.ok, true);
+    assert.equal(cBody.accepted, true);
+    assert.ok(typeof cBody.commandId === "string" && cBody.commandId.startsWith("c-"));
+
+    const sRes = handler.callTool(
+      "manage_squad",
+      { action: "steer", run_id: runId, text: "테스트 먼저 보강해 줘", node_id: "n2", restart: true },
+      ctx,
+    );
+    assert.notEqual(sRes.isError, true, sRes?.content?.[0]?.text);
+    const sBody = JSON.parse(sRes.content[0].text);
+    assert.equal(sBody.ok, true);
+    assert.equal(sBody.accepted, true);
+    assert.ok(typeof sBody.commandId === "string" && sBody.commandId.startsWith("c-"));
+
+    const inboxDir = runPaths(runDir).inbox;
+    const files = readdirSync(inboxDir).filter((f) => f.endsWith(".json")).sort();
+    assert.equal(files.length, 2);
+    const cancelRec = JSON.parse(readFileSync(join(inboxDir, files[0]), "utf8"));
+    const steerRec = JSON.parse(readFileSync(join(inboxDir, files[1]), "utf8"));
+    assert.equal(cancelRec.type, "cancel");
+    assert.equal(cancelRec.payload.reason, "사용자 중단");
+    assert.equal(cancelRec.by.host, HOSTS.PI);
+    assert.equal(cancelRec.by.conversationId, "conv-ctrl");
+    assert.equal(steerRec.type, "steer");
+    assert.equal(steerRec.payload.text, "테스트 먼저 보강해 줘");
+    assert.equal(steerRec.payload.nodeId, "n2");
+    assert.equal(steerRec.payload.restart, true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-6: status가 엔진이 죽은 실행에 대해 state.json을 고치지 않고 liveness: dead와 retry 안내를 돌려준다", () => {
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-data-");
+  try {
+    const runId = "run-dead-1";
+    const { dir: runDir } = makeRunDir(repo, dataDir, runId);
+    const stateBefore = { runId, status: "running", nodes: { n1: { id: "n1", status: "running" } } };
+    writeFileSync(runPaths(runDir).state, JSON.stringify(stateBefore, null, 2), "utf8");
+    // 존재하지 않는 PID로 heartbeat를 기록해 dead 상태를 재현한다.
+    writeHeartbeat(runDir, { pid: 999999, startTicks: "12345", phase: "executing", ts: new Date().toISOString() });
+
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const res = handler.callTool("manage_squad", { action: "status", run_id: runId });
+    assert.equal(typeof res?.then, "undefined", "status는 동기 객체여야 한다");
+    assert.notEqual(res.isError, true, res?.content?.[0]?.text);
+    const body = JSON.parse(res.content[0].text);
+    assert.equal(body.ok, true);
+    assert.equal(body.liveness, "dead");
+    assert.equal(body.livenessDetail?.state, "dead");
+    assert.ok(String(body.hint ?? "").includes("retry"));
+    assert.equal(body.state?.status, "running");
+
+    // state.json 파일은 읽기 측에서 수정하지 않아야 한다.
+    const stateAfter = JSON.parse(readFileSync(runPaths(runDir).state, "utf8"));
+    assert.deepEqual(stateAfter, stateBefore);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("S4-7: 입력 스키마의 action 목록에 새 동작 4개와 관련 인자 속성이 있으며 CLI 4종도 동작한다", () => {
+  const handler = createMcpServerHandler();
+  const listRes = handler.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.equal(typeof listRes?.then, "undefined", "tools/list는 동기 객체여야 한다");
+  const squadTool = listRes.result.tools.find((t) => t.name === "manage_squad");
+  const ulwTool = listRes.result.tools.find((t) => t.name === "manage_ulw");
+  assert.ok(squadTool && ulwTool);
+
+  for (const act of ["wait", "events", "cancel", "steer"]) {
+    assert.ok(squadTool.inputSchema.properties.action.enum.includes(act), `manage_squad action에 ${act}가 있어야 한다`);
+    assert.ok(ulwTool.inputSchema.properties.action.enum.includes(act), `manage_ulw action에 ${act}가 있어야 한다`);
+  }
+  for (const prop of ["timeout_ms", "since_seq", "limit", "reason", "text", "node_id", "restart"]) {
+    assert.ok(squadTool.inputSchema.properties[prop], `속성 ${prop}이 스키마에 있어야 한다`);
+  }
+
+  // CLI --cli squad wait|events|cancel|steer 점검
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-cli-");
+  try {
+    const runId = "run-cli-1";
+    const { dir: runDir } = makeRunDir(repo, dataDir, runId);
+    writeFileSync(
+      runPaths(runDir).events,
+      `${JSON.stringify({ seq: 1, type: "RunStarted" })}\n`,
+      "utf8",
+    );
+
+    const cliCancel = spawnSync(
+      process.execPath,
+      [SERVER_PATH, "--cli", "squad", "cancel", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--reason", "cli-stop"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(cliCancel.status, 0, cliCancel.stderr || cliCancel.stdout);
+    assert.equal(JSON.parse(cliCancel.stdout).accepted, true);
+
+    const cliSteer = spawnSync(
+      process.execPath,
+      [SERVER_PATH, "--cli", "squad", "steer", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--text", "조정", "--node-id", "n1", "--restart"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(cliSteer.status, 0, cliSteer.stderr || cliSteer.stdout);
+    assert.equal(JSON.parse(cliSteer.stdout).accepted, true);
+
+    const cliEvents = spawnSync(
+      process.execPath,
+      [SERVER_PATH, "--cli", "squad", "events", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--since-seq", "0", "--limit", "5"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(cliEvents.status, 0, cliEvents.stderr || cliEvents.stdout);
+    assert.equal(JSON.parse(cliEvents.stdout).events.length, 1);
+
+    writeDone(runDir, { status: "completed", verdict: "PASS", nodes: { merged: 1, total: 1 }, summary: "cli done" });
+    const cliWait = spawnSync(
+      process.execPath,
+      [SERVER_PATH, "--cli", "squad", "wait", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--until-done", "--timeout-ms", "500"],
+      { encoding: "utf8", timeout: 10_000 },
+    );
+    assert.equal(cliWait.status, 0, cliWait.stderr || cliWait.stdout);
+    assert.equal(JSON.parse(cliWait.stdout).done, true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

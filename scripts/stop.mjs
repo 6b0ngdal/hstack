@@ -1,10 +1,10 @@
 // 계층 3 훅: Stop (작업 트리 변경·영수증 기반 미검증 수정 차단 + 인간 문체 이중 모드 점검)
-import { defaultDataDir, isMainModule, resolveGitRootFast, runHookCli } from "./core/io.mjs";
+import { computeWorkspaceKey, defaultDataDir, isMainModule, resolveGitRootFast, runHookCli } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeHumanProse, formatDiscourseFeedback,
   formatProseFeedback, resolveEffectiveProseMode,
 } from "./core/guard.mjs";
-import { claudeStopBlock, HOSTS, normalizeHookInput } from "./host/host.mjs";
+import { claudeStopBlock, HOSTS, normalizeHookInput, translateHostToolNames } from "./host/host.mjs";
 import { isExemptDocOrAssetPath } from "./governance/constants.mjs";
 import { loadProjectConfig, readGitLedger, readTurnLedger } from "./governance/fact-ledger.mjs";
 import { resetSessionFieldIfPresent, updateSessionState } from "./governance/handoff-store.mjs";
@@ -13,9 +13,16 @@ import {
   filterGitIgnoredFiles, findUnverifiedIgnoredWrites, hasConcurrentRepoBaseline, hasTreeReceipt, hasWorkerTreeReceipt,
   incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead,
 } from "./governance/tree-receipt.mjs";
+import { listUnnotifiedFinishedRuns, markNotified } from "./ulw/control.mjs";
 
 export function handleStop(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host);
+  const env = opts.env ?? process.env;
+  const isPiSub = input.host === HOSTS.PI && (
+    String(env.HSTACK_ULW_WORKER ?? "").trim() === "1"
+    || Boolean(String(env.PI_SUBAGENT_PARENT_SESSION ?? "").trim())
+  );
+  if (isPiSub) return {};
   const dataDir = opts.dataDir ?? defaultDataDir();
   const key = input.baselineKey;
   const isWorker = input.host === HOSTS.ANTIGRAVITY && Boolean(input.rootConversationId && input.conversationId && input.conversationId !== input.rootConversationId);
@@ -28,9 +35,46 @@ export function handleStop(rawInput, opts = {}) {
     if (isWorker && input.conversationId) { try { resetSessionFieldIfPresent(input.conversationId, "workerStopBlocks", 0, dataDir); } catch {} }
     return extra;
   };
-  const block = (reason) => (input.host === HOSTS.CLAUDE ? claudeStopBlock(reason) : { decision: "block", reason });
+  const block = (reason) => (
+    input.host === HOSTS.CLAUDE
+      ? claudeStopBlock(reason)
+      : (input.host === HOSTS.PI
+        ? { decision: "block", reason: translateHostToolNames(String(reason ?? ""), HOSTS.PI) }
+        : { decision: "block", reason })
+  );
   const getLedger = () => ledgerCached ?? (input.transcriptPath ? readTurnLedger(input.transcriptPath, input.cwd, { dataDir }) : null);
+  const checkUnnotifiedSquad = () => {
+    if (isWorker || isPiSub || isBusy || !input.conversationId) return null;
+    const listFn = typeof opts.listUnnotifiedFinishedRuns === "function" ? opts.listUnnotifiedFinishedRuns : listUnnotifiedFinishedRuns;
+    const markFn = typeof opts.markNotified === "function" ? opts.markNotified : markNotified;
+    let pending = [];
+    let wsKey = "";
+    try {
+      wsKey = computeWorkspaceKey(input.cwd);
+      const listed = listFn(dataDir, wsKey, input.conversationId);
+      if (Array.isArray(listed)) pending = listed;
+    } catch { return null; }
+    if (!pending.length) return null;
+    const lines = [];
+    for (const item of pending) {
+      const runId = String(item?.runId ?? "").trim();
+      if (!runId) continue;
+      try { markFn(dataDir, wsKey, input.conversationId, runId); } catch {}
+      if (item?.done && typeof item.done === "object") {
+        const status = String(item.done.status ?? "completed").trim();
+        const summary = String(item.done.summary ?? "").trim();
+        lines.push(`- 실행 ${runId} (${status}): ${summary || "배경 분업 실행이 끝났습니다."}`);
+      } else {
+        const phase = String(item?.liveness?.phase ?? "실행 중").trim();
+        lines.push(`- 실행 ${runId} (중단 감지, 단계: ${phase}): 엔진 프로세스가 응답하지 않아 중단된 상태입니다. 필요하면 \`manage_squad\`의 \`retry\`로 이어서 재시도하세요.`);
+      }
+    }
+    if (!lines.length) return null;
+    return block(`[배경 분업 완료 알림] 아직 전달되지 않은 배경 분업 실행 결과가 있습니다. 아래 내용을 사용자에게 쉬운 일상 한국어로 안내한 뒤 응답을 마무리하세요.\n${lines.join("\n")}`);
+  };
   const checkProseAtStop = () => {
+    const noticeBlock = checkUnnotifiedSquad();
+    if (noticeBlock) return noticeBlock;
     if (isWorker || isBusy) return allow();
     const cfg = loadProjectConfig(input.cwd);
     if (cfg.language !== "ko") return allow();
@@ -40,7 +84,7 @@ export function handleStop(rawInput, opts = {}) {
       : (typeof input.raw?.response === "string" && input.raw.response.trim() ? input.raw.response : (l?.lastPlannerReply ?? ""));
     if (!reply) return allow();
     const prompt = l?.lastUserPrompt || input.prompt || "";
-    const mode = resolveEffectiveProseMode(cfg, prompt, opts.env ?? process.env);
+    const mode = resolveEffectiveProseMode(cfg, prompt, env);
     if (mode === "off") return allow();
     const prose = analyzeHumanProse(reply, { prompt });
     const structure = analyzeDiscourseStructure(reply, { prompt });

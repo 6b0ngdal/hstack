@@ -651,7 +651,7 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     }
 
     const claudeManifest = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin/plugin.json"), "utf8"));
-    assert.equal(claudeManifest.version, "0.1.0");
+    assert.equal(claudeManifest.version, "0.1.1");
     assert.deepEqual(claudeManifest.agents, [
       "./.claude-plugin/agents/ham-auditor.md",
       "./.claude-plugin/agents/ham-challenger.md",

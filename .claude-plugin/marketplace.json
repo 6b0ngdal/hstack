@@ -1,12 +1,12 @@
 {
   "name": "hstack",
-  "description": "Korean-native governance plugin for Antigravity CLI and Claude Code.",
-  "metadata": { "version": "0.1.0" },
+  "description": "Korean-native governance plugin for Antigravity CLI, Claude Code, and Pi.",
+  "metadata": { "version": "0.1.1" },
   "owner": { "name": "6b0ngdal" },
   "plugins": [
     {
       "name": "hstack",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "source": "./",
       "description": "Always-on ham-mode orchestration, 5-model squad delegation, and evidence-grounded completion gate.",
       "repository": "https://github.com/6b0ngdal/hstack",

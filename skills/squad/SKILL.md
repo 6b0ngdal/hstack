@@ -29,14 +29,16 @@ description: 5대 모델(GPT-6.3 Astra, Claude Mythos 5.2, Claude Opus 5.5, Gemi
 
 - **배타 수정 구역 사전 검증**: 동시 실행 쓰기 노드끼리 수정 범위(`writeScope`)가 겹치면 Glob 곱 오토마타로 최단 반례 경로를 찾아 실행 전 차단한다. 병렬 폭이 4를 넘으면 4대 병렬화 근거를 필수 검증하고 다대다 연결 사이에는 중간 취합 노드를 자동 삽입한다.
 - **외부 옆자리 독립 임시 작업방**: 저장소 바깥 경로(`../<repo>.hstack-wt/<runId>/<nodeId>`)에 독립 작업방을 생성한다. 범위 밖 수정은 자동 폐기하며 정리 직전 모든 요약과 기록을 중앙 보관 폴더로 회수한다.
-- **실시간 출발선 배경 구동**: 정적 웨이브 장벽 없이 선행 노드가 끝나는 즉시 후행 노드를 출발시킨다. 실행기별 동시성 상한과 `genius-harness quota --json` 잔여 사용량을 연동하며 `start_detached`(`--detach`)로 배경에서 끝까지 실행한다.
-- **단일 직렬 합류 창구**: 모든 완료 브랜치는 단일 직렬 큐에서 인메모리 `git merge-tree`와 최종 검증을 통과한 뒤에만 메인 브랜치에 반영한다.
+- **실시간 출발선 배경 구동 및 제어**: 정적 웨이브 장벽 없이 선행 노드가 끝나는 즉시 후행 노드를 출발시킨다. 실행기별 동시성 상한과 `genius-harness quota --json` 잔여 사용량을 연동하며 `start_detached`(`--detach`)로 배경에서 끝까지 실행한다. 엔진은 5초 간격 생존 표지(`heartbeat.json`)와 받은편지함 명령(`steer`/`cancel`)을 감시하고 종료 시 `done.json`을 1회 기록한다.
+- **호스트별 완료 알림**: Pi에서는 확장이 `done.json`을 감시해 완료 즉시 후속 턴으로 깨운다. Claude Code와 Antigravity에서는 `start_detached`가 돌려준 `notify.command` 하나만 배경 셸/배경 명령으로 띄우고 따로 반복 확인하지 말라. 모든 호스트에는 미통지 완료·비정상 종료를 1회 주입하는 `Stop` 공통 안전망이 동작한다.
+- **단일 직렬 합류 창구**: 모든 완료 브랜치는 단일 직렬 큐에서 인메모리 `git merge-tree`와 최종 검증을 통과한 뒤에만 메인 브랜치에 반영한다. 직행(`direct_single`)은 단일 노드·단일 작업방으로 접어 실행하고 출발 지점이 불변이면 중복 재검증을 생략한다.
 
-## 4. 실물 검문 · 타사 교차 검수 · 새 출발 복구
+## 4. 실물 검문 · 기준표 대조 · 타사 교차 심사 자동 수리 · 세션 이어받기
 
 - **기준선 대조 & `genius-harness` 눈속임 차단**: 착수 전 기존 실패 기준선을 기록해 기존 오류와 신규 회귀를 분리한다. 작업자의 완료 주장은 불신하고 `genius-harness verify`(트리 불변 확인 Exit 86, `.skip`/`.only` 눈속임 차단, RevertProof 대조, 오염 시 즉시 원복)로 실물 검증한다.
-- **타사 모델 교차 검수**: 구현 모델과 다른 회사 계열(`GPT-6.3 Astra @xhigh` 정밀 검수 + `Gemini 4 Neon @high` 광역 검수)이 교차 심사하며 의견 충돌 시 최대 2라운드 근거 대조로 자율 판정한다. 검수 실행기가 없거나 `PASS`·`ISSUES` 판정을 내지 못하면 합류하지 않고 반려한다.
-- **새 출발 복구 (Clean-Slate Discard)**: 동일 오류 2회 반복, 앞뒤 진동(A->B->A), 눈속임, 범위 이탈 시 오염된 작업방을 폐기하고 초기 깨끗한 상태에서 원래 목표, 500자 핵심 원인, 금지 경로만 전달해 4단 승격과 결합해 재시도한다.
+- **기준표 대조 및 동적 연장(`criteria`)**: 명세에 `criteria`가 있으면 심사 전에 합류 지점 작업방에서 `check` 명령과 근거 인용을 대조하고, 미충족 기준은 `extendScope`(또는 기존 쓰기 범위 합집합) 안에서 최대 2라운드 연장 노드를 자동 편성한다.
+- **실제 변경분 심사 작업방 & 자동 수리**: 합류 지점(`refs/hstack-ulw/<runId>/accepted`)을 격리 체크아웃한 심사 작업방(`_review-r<n>`)에 크기 상한별 실제 diff를 전달해 타사 모델(`GPT-6.3 Astra @xhigh` + `Gemini 4 Neon @high`)이 교차 심사한다. 파일·줄·인용문이 기계 검증된 `blocker`/`major` 지적이 나오면 원래 노드별로 수리 노드를 자동 편성해 최대 2라운드 수리·재심사한 뒤 착륙한다.
+- **새 출발 복구 & 세션 이어받기**: 동일 오류 2회 반복, 앞뒤 진동(A->B->A), 눈속임, 범위 이탈 시 오염된 작업방을 폐기하고 초기 깨끗한 상태에서 원래 목표, 500자 핵심 원인, 금지 경로만 전달해 4단 승격과 결합해 재시도한다. 같은 노드의 제자리 수리와 같은 심사원의 재심사에서는 비기밀 모드에 한해 실행기 세션을 이어받아 문맥 재독해를 줄인다.
 
 ## 5. 부분 재실행 · 2단계 무손실 요약 · 작업 흐름 보관함
 
@@ -46,8 +48,8 @@ description: 5대 모델(GPT-6.3 Astra, Claude Mythos 5.2, Claude Opus 5.5, Gemi
 
 ## 6. MCP 및 CLI 호출 방법
 
-- **MCP 도구**: `manage_squad` (Antigravity: `mcp_hstack_gate_manage_squad`, Claude Code: `mcp__plugin_hstack_gate__manage_squad`, 하위 호환 별칭 `manage_ulw` 동일 지원)
-  - 지원 액션: `runners`, `plan`, `start_detached`, `status`, `verify_citations`, `library_save`, `library_load`, `library_list`, `library_delete`
+- **MCP / Pi 도구**: `manage_squad` (Antigravity: `mcp_hstack_gate_manage_squad`, Claude Code: `mcp__plugin_hstack_gate__manage_squad`, Pi: `manage_squad`, 하위 호환 별칭 `manage_ulw` 동일 지원)
+  - 지원 액션: `plan`, `start_detached`, `status`, `wait`, `events`, `cancel`, `steer`, `runners`, `verify_citations`, `library_save`, `library_load`, `library_list`, `library_delete`
 - **CLI 실행** (`--cli squad` 기본, `--cli ham` 및 `--cli ulw` 별칭 동일 지원):
 
 ```sh
@@ -60,7 +62,13 @@ node <plugin>/scripts/mcp/server.mjs --cli squad plan --cwd . --spec spec.json
 # 3. 정예 분업 그래프 실행 (배경 연속 구동은 --detach 추가)
 node <plugin>/scripts/mcp/server.mjs --cli squad run --cwd . --spec spec.json [--detach]
 
-# 4. 상태 조회 · 실패 부분 재실행(retry) · 변경분 재실행(amend)
+# 4. 배경 실행 대기 · 이벤트 조회 · 방향 전환 · 안전한 취소
+node <plugin>/scripts/mcp/server.mjs --cli squad wait --cwd . --run-id <runId> [--until-done]
+node <plugin>/scripts/mcp/server.mjs --cli squad events --cwd . --run-id <runId> --since-seq 0
+node <plugin>/scripts/mcp/server.mjs --cli squad steer --cwd . --run-id <runId> --text "<조정 문구>"
+node <plugin>/scripts/mcp/server.mjs --cli squad cancel --cwd . --run-id <runId> --reason "<사유>"
+
+# 5. 상태·생존 조회 · 실패 부분 재실행(retry) · 변경분 재실행(amend)
 node <plugin>/scripts/mcp/server.mjs --cli squad status --cwd . --run-id <runId>
 node <plugin>/scripts/mcp/server.mjs --cli squad retry --cwd . --run-id <runId>
 node <plugin>/scripts/mcp/server.mjs --cli squad amend --cwd . --run-id <runId> --spec updated.json

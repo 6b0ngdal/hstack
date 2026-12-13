@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultDataDir, isSymlink, normalizeRelPath, readJsonSafe, resolveGitRootFast, resolvePathRealOrMissing, runGit, safeParseJson, sha256, writeFileAtomic } from "../core/io.mjs";
 import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_CONFIG, isExemptDocOrAssetPath, MARKERS, READ_TOOL_NAMES, RUN_CHECKS_TOOL_NAMES, sanitizePlainObject, SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES, VERIFICATION_TOOL_NAMES, WRITE_TOOL_NAMES } from "./constants.mjs";
 import { extractFilePathsFromToolArgs, extractWriteOperations, findSubagentPrompt, findSubagentType, MAX_TRANSCRIPT_BYTES, normalizeToolName, parseClaudeTranscript, unwrapLazyMcpCall } from "../host/host.mjs";
+import { parsePiSessionTranscript } from "../host/pi-transcript.mjs";
 import { detectDestructiveEdit } from "./decide-gate.mjs";
 
 const VERIFY_CMD_RE = /^\s*(?:(?:\.\/)?node_modules\/\.bin\/)?(?:node\s+(?:--test\b|--check\b|(?:\.\/)?test\/tiers\.mjs\b|(?:\.\/)?(?:tests?|scripts)\/[A-Za-z0-9_./-]*(?:test|check|verify|validate|lint)[A-Za-z0-9_./-]*\.m?js\b)|(?:npm|pnpm|yarn|bun|deno)\s+(?:(?:--prefix|--filter|--cwd|-[Cc])\s+\S+\s+)*(?:exec\s+|run\s+)?(?:test|lint|check|typecheck|build|vitest|tsc|eslint|playwright)\b|npx\s+(?:tsc|eslint|vitest|jest|playwright|biome)\b|playwright\s+test\b|python3?\s+-m\s+(?:unittest|pytest|py_compile|compileall|doctest|mypy|ruff|flake8)\b|(?:uv\s+run|uvx|poetry\s+run|pipenv\s+run)\s+(?:pytest|ruff|mypy|flake8|python3?\s+-m\s+unittest)\b|(?:pytest|vitest|jest|mocha|phpunit|rspec|ctest|shellcheck|tsc|eslint|ruff|mypy|flake8)\b|(?:cargo|go|dotnet|swift|flutter|mix|gradle|mvn|make)\s+(?:test|check|clippy|vet|build|analyze)\b|(?:ba)?sh\s+-n\b)/i;
@@ -219,9 +220,12 @@ export function detectTestInfrastructure(cwd = process.cwd()) {
 }
 export function classifySubagentRole(subType = "", prompt = "", roleTitle = "", args = {}) {
   const t = String(subType ?? "").trim(), p = String(prompt ?? "");
-  if (/(?:^|:)(?:ham-auditor|hstack-auditor)$/i.test(t)) return "auditor";
-  if (/(?:^|:)(?:ham-challenger|hstack-challenger)$/i.test(t)) return "challenger";
-  if (/(?:^|:)(?:ham-agent|hstack-worker)$/i.test(t)) return "worker";
+  const candidates = [t, String(args?.role ?? "").trim(), String(args?.subagent_type ?? "").trim(), String(args?.TypeName ?? "").trim()].filter(Boolean);
+  for (const cand of candidates) {
+    if (/(?:^|:)(?:ham-auditor|hstack-auditor)$/i.test(cand)) return "auditor";
+    if (/(?:^|:)(?:ham-challenger|hstack-challenger)$/i.test(cand)) return "challenger";
+    if (/(?:^|:)(?:ham-agent|hstack-worker)$/i.test(cand)) return "worker";
+  }
   if (/^research$/i.test(t)) {
     if (/(?:^|[\s"'`(/\\])agents[/\\](?:ham-auditor|hstack-auditor)\.md\b/i.test(p)) return "auditor";
     if (/(?:^|[\s"'`(/\\])agents[/\\](?:ham-challenger|hstack-challenger)\.md\b/i.test(p)) return "challenger";
@@ -278,6 +282,8 @@ function loadTranscript(tp) {
   if (!target) return { available: false, events: [], host: "unknown" };
   const claude = parseClaudeTranscript(target);
   if (claude !== null) return { ...claude, host: "claude", resolvedPath: target };
+  const piEvents = parsePiSessionTranscript(target);
+  if (piEvents !== null) return { available: piEvents.length > 0, events: piEvents, host: "pi", resolvedPath: target };
   let fd = -1;
   try {
     fd = openSync(target, fsConst.O_RDONLY | (fsConst.O_NOFOLLOW ?? 0));
@@ -447,7 +453,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
       const tn = normalizeToolName(ev.toolName || meta?.name || ""), failed = (ev.status !== "DONE" && ev.status !== "RUNNING") || Boolean(ev.error), out = String(ev.content ?? "");
       if (meta && failed) meta.failed = true;
       if (SHELL_TOOL_NAMES.has(tn)) {
-        const sk = loaded.host === "claude" ? (ev.toolUseId || meta?.id || null) : String(ev.stepIndex);
+        const sk = (loaded.host === "claude" || loaded.host === "pi") ? (ev.toolUseId || meta?.id || null) : String(ev.stepIndex);
         const pk = loaded.host === "antigravity" && Number.isFinite(Number(meta?.stepIndex)) ? String(meta.stepIndex) : null;
         if (RUN_CHECKS_TOOL_NAMES.has(tn) && Array.isArray(meta?.args?.commands)) {
           for (const c of meta.args.commands) {

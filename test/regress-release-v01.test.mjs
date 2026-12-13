@@ -176,7 +176,7 @@ test("T4: allowSelfEdit=false에서도 봉인된 scripts/loop2/* 변조를 drift
 test("T5: 공개 마켓플레이스 식별자·한국어 설치 안내·미등록 Claude 전용 환경 가드 정합성", () => {
   const mp = JSON.parse(readFileSync(join(REPO_ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
   assert.equal(mp.name, "hstack");
-  assert.equal(mp.plugins?.[0]?.version, "0.1.0");
+  assert.equal(mp.plugins?.[0]?.version, "0.1.1");
   assert.equal(mp.plugins?.[0]?.repository, "https://github.com/6b0ngdal/hstack");
   assert.match(readFileSync(join(REPO_ROOT, "README.ko.md"), "utf8"), /\/plugin install hstack --marketplace 6b0ngdal\/hstack/);
 

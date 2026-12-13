@@ -2,7 +2,8 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveSharedHandoffBaseDir, safeParseJson, writeFileAtomic } from "../core/io.mjs";
+import { fileURLToPath } from "node:url";
+import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveGitRootFast, resolveSharedHandoffBaseDir, safeParseJson, writeFileAtomic } from "../core/io.mjs";
 import { consumeMcpContext, HOSTS, translateHostToolNames } from "../host/host.mjs";
 import { isExemptDocOrAssetPath } from "../governance/constants.mjs";
 import { classifyCommand, detectTestInfrastructure, loadProjectConfig, readGitLedger, readTurnLedger } from "../governance/fact-ledger.mjs";
@@ -21,12 +22,17 @@ import {
   deleteGraphTemplate, listGraphTemplates, loadGraphTemplate, saveGraphTemplate,
 } from "../ulw/library.mjs";
 import {
+  enqueueControl, markNotified, readEventsSince, readLiveness, subscribeNotice, waitForRun,
+} from "../ulw/control.mjs";
+import { assertSafeId } from "../ulw/worktree.mjs";
+import {
   computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffStatLinesForTrees, diffTreesChangedFiles,
   findUnverifiedIgnoredWrites, hasTreeReceipt, markIgnoredWritesVerified, readLatestVerifyTree, readTurnBaseline,
   readVerifyTree, recordTurnGateOutcome, resolveGitPathsAndHead, runStorageGc, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
 } from "../governance/tree-receipt.mjs";
 
-const SERVER_INFO = { name: "hstack-gate", version: "0.1.0" };
+const SERVER_INFO = { name: "hstack-gate", version: "0.1.1" };
+const SERVER_FILE_PATH = resolve(fileURLToPath(import.meta.url));
 export const BOOT_RUNTIME_HASH = computeRuntimeCodeHash();
 const MAX_FRAME = 4 * 1024 * 1024;
 const MAX_RELAY_DEPTH = 3;
@@ -48,16 +54,54 @@ export function planNativeVerifyExecution({ repoRoot = "", changedFiles = [], co
   const timeoutMs = resolveNativeVerifyTimeoutMs({ commands: effectiveCommands, baseRef, explicitTimeoutMs, env, config });
   return { effectiveCommands, narrowed, matchedTests, fallbackReason, timeoutMs };
 }
-const SQUAD_INPUT_SCHEMA = { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["plan", "start_detached", "status", "runners", "verify_citations", "library_save", "library_load", "library_list", "library_delete"] }, run_id: { type: "string" }, name: { type: "string" }, scope: { type: "string", enum: ["project", "user"] }, suffix: { type: "string" }, vars: { type: "object" }, spec: { type: "object" }, citations: { type: "array", items: { type: "object" } }, _hstack_context_token: { type: "string" } } };
-const TOOLS = [
+const SQUAD_INPUT_SCHEMA = {
+  type: "object",
+  required: ["action"],
+  properties: {
+    action: {
+      type: "string",
+      enum: ["plan", "start_detached", "status", "runners", "verify_citations", "library_save", "library_load", "library_list", "library_delete", "wait", "events", "cancel", "steer"],
+    },
+    run_id: { type: "string" },
+    name: { type: "string" },
+    scope: { type: "string", enum: ["project", "user"] },
+    suffix: { type: "string" },
+    vars: { type: "object" },
+    spec: { type: "object" },
+    citations: { type: "array", items: { type: "object" } },
+    timeout_ms: { type: "number" },
+    since_seq: { type: "number" },
+    limit: { type: "number" },
+    reason: { type: "string" },
+    text: { type: "string" },
+    node_id: { type: "string" },
+    restart: { type: "boolean" },
+    _hstack_context_token: { type: "string" },
+  },
+};
+export const TOOLS = [
   { name: "verify_completion", description: "수정한 파일, 읽은 파일, 실행한 검증 명령을 실제 작업 기록과 대조해 완료 보고 정확성을 확인한다.", inputSchema: { type: "object", required: ["modified_files", "inspected_files", "verification_runs", "unverified_scope", "self_assessment"], properties: { modified_files: { type: "array", items: { type: "string" } }, inspected_files: { type: "array", items: { type: "string" } }, verification_runs: { type: "array", items: { type: "object", required: ["command", "outcome"], properties: { command: { type: "string" }, outcome: { type: "string", enum: ["pass", "fail", "expected_fail", "not_applicable"] }, reason_if_na: { type: "string" } } } }, unverified_scope: { type: "array", items: { type: "string" } }, self_assessment: { type: "string" }, _hstack_context_token: { type: "string" } } } },
   { name: "manage_handoff", description: "검증된 팩트와 남은 작업을 기계 증거와 결합해 저장·조회·불러오기·보존·정리한다.", inputSchema: { type: "object", required: ["action"], properties: { action: { type: "string", enum: ["save", "load", "list", "pin", "unpin", "list_pinned", "clear"] }, snapshot_id: { type: "string" }, objective: { type: "string" }, pin_owner: { type: "string" }, verified_facts: { type: "array", items: { type: "string" } }, remaining_tasks: { type: "array", items: { type: "string" } }, failed_approaches: { type: "array", items: { type: "string" } }, open_risks: { type: "array", items: { type: "string" } }, _hstack_context_token: { type: "string" } } } },
   { name: "manage_squad", description: "5대 모델 파레토 최적 배정과 외부 임시 작업방·실물 검문·타사 교차 검수·작업 흐름 보관함을 결합한 정예 합동 분업 스킬(squad) 엔진을 계획·배경 기동·조회·보관한다.", inputSchema: SQUAD_INPUT_SCHEMA },
   { name: "manage_ulw", description: "manage_squad의 하위 호환 별칭 도구. 5대 모델 정예 합동 분업 엔진을 계획·배경 기동·조회·보관한다.", inputSchema: SQUAD_INPUT_SCHEMA },
 ];
-function resolveCallContext(toolName, args, defaults = {}) {
+function resolveCallContext(toolName, args, defaults = {}, callContext = null) {
+  if (callContext && typeof callContext === "object" && !Array.isArray(callContext)) {
+    const cid = String(callContext.conversationId ?? "");
+    return {
+      host: callContext.host ?? defaults.host ?? HOSTS.PI,
+      conversationId: cid,
+      baselineKey: String(callContext.baselineKey ?? cid),
+      cwd: resolve(callContext.cwd || defaults.cwd || process.cwd()),
+      transcriptPath: callContext.transcriptPath ? resolve(callContext.transcriptPath) : "",
+      dataDir: callContext.dataDir ?? defaults.dataDir ?? defaultDataDir(),
+      handoffDataDir: callContext.dataDir ?? defaults.dataDir ?? null,
+    };
+  }
+  const env = defaults.env ?? process.env;
   const dataDir = defaults.dataDir ?? defaultDataDir(), handoffDataDir = defaults.dataDir ?? null;
-  const isClaude = !defaults.cliMode && (defaults.host === HOSTS.CLAUDE || process.env.HSTACK_HOST === HOSTS.CLAUDE || Boolean(process.env.CLAUDE_PLUGIN_ROOT));
+  const explicitHost = defaults.host || env.HSTACK_HOST || "";
+  const isClaude = !defaults.cliMode && (explicitHost === HOSTS.CLAUDE || (!explicitHost && Boolean(env.CLAUDE_PLUGIN_ROOT)));
   if (typeof args?._hstack_context_token === "string" && args._hstack_context_token) {
     const c = consumeMcpContext(toolName, args._hstack_context_token, dataDir);
     if (c === false) return { error: "만료된 MCP 컨텍스트 토큰입니다. 도구를 다시 호출해 새 토큰을 발급받으세요." };
@@ -66,12 +110,12 @@ function resolveCallContext(toolName, args, defaults = {}) {
   }
   if (isClaude) return { error: "Claude 호스트에서는 PreToolUse 훅이 발급한 1회용 _hstack_context_token이 필수입니다." };
   const s = args?._session && typeof args._session === "object" ? args._session : {};
-  const cid = String(s.conversationId ?? defaults.conversationId ?? process.env.HSTACK_CONVERSATION_ID ?? "");
+  const cid = String(s.conversationId ?? defaults.conversationId ?? env.HSTACK_CONVERSATION_ID ?? "");
   return {
     conversationId: cid, baselineKey: String(s.baselineKey ?? s.rootConversationId ?? defaults.baselineKey ?? defaults.rootConversationId ?? cid),
-    cwd: String((typeof s.cwd === "string" && isAbsolute(s.cwd) && !isSymlink(s.cwd) ? s.cwd : undefined) ?? defaults.cwd ?? process.env.HSTACK_CWD ?? process.cwd()),
-    transcriptPath: String((typeof s.transcriptPath === "string" && isAbsolute(s.transcriptPath) && !isSymlink(s.transcriptPath) ? s.transcriptPath : undefined) ?? defaults.transcriptPath ?? process.env.HSTACK_TRANSCRIPT_PATH ?? ""),
-    host: defaults.host ?? HOSTS.ANTIGRAVITY, dataDir, handoffDataDir,
+    cwd: String((typeof s.cwd === "string" && isAbsolute(s.cwd) && !isSymlink(s.cwd) ? s.cwd : undefined) ?? defaults.cwd ?? env.HSTACK_CWD ?? process.cwd()),
+    transcriptPath: String((typeof s.transcriptPath === "string" && isAbsolute(s.transcriptPath) && !isSymlink(s.transcriptPath) ? s.transcriptPath : undefined) ?? defaults.transcriptPath ?? env.HSTACK_TRANSCRIPT_PATH ?? ""),
+    host: explicitHost || HOSTS.ANTIGRAVITY, dataDir, handoffDataDir,
   };
 }
 function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts }) {
@@ -142,8 +186,23 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
 }
 export function createMcpServerHandler(defaults = {}) {
   const textResult = (text, isError = false, host = HOSTS.ANTIGRAVITY) => ({ content: [{ type: "text", text: translateHostToolNames(String(text), host) }], ...(isError ? { isError: true } : {}) });
-  function callTool(name, args = {}) {
-    const ctx = resolveCallContext(name, args, defaults);
+  const ctrl = {
+    enqueueControl,
+    markNotified,
+    readEventsSince,
+    readLiveness,
+    subscribeNotice,
+    waitForRun,
+    ...(defaults.control && typeof defaults.control === "object" ? defaults.control : {}),
+  };
+  const runDirInfo = (ctx, runId) => {
+    const absRoot = resolveGitRootFast(ctx.cwd) || resolve(ctx.cwd);
+    const wsKey = computeWorkspaceKey(absRoot);
+    const safeRunId = assertSafeId(runId, "runId");
+    return { absRoot, wsKey, safeRunId, runDir: join(resolve(ctx.dataDir), "ulw", wsKey, "runs", safeRunId) };
+  };
+  function callTool(name, args = {}, callContext = null) {
+    const ctx = resolveCallContext(name, args, defaults, callContext);
     if (ctx.error) return textResult(`[MCP 컨텍스트 거부] ${ctx.error}`, true, defaults.host ?? HOSTS.ANTIGRAVITY);
     if (name === "verify_completion") {
       const cfg = loadProjectConfig(ctx.cwd), gitLedger = readGitLedger(ctx.cwd), testInfra = detectTestInfrastructure(ctx.cwd);
@@ -301,11 +360,75 @@ export function createMcpServerHandler(defaults = {}) {
           const p = planUlwRun({ ...spec, env: defaults.env ?? process.env });
           if (!p.ok) return textResult(JSON.stringify(p, null, 2), true, ctx.host);
           const bg = spawnDetachedUlwRun({ repoRoot: ctx.cwd, specObj: spec, runId: args.run_id || spec.runId || `ulw-${Date.now().toString(36)}`, dataDir: ctx.dataDir, env: defaults.env ?? process.env });
-          return textResult(JSON.stringify(bg, null, 2), !bg.ok, ctx.host);
+          if (!bg.ok) return textResult(JSON.stringify(bg, null, 2), true, ctx.host);
+          const { absRoot, wsKey, safeRunId, runDir } = runDirInfo(ctx, bg.runId);
+          if (ctx.conversationId) {
+            try { ctrl.subscribeNotice(ctx.dataDir, wsKey, ctx.conversationId, safeRunId); } catch {}
+          }
+          const enriched = {
+            ...bg,
+            runDir,
+            notify: {
+              command: `node ${SERVER_FILE_PATH} --cli squad wait --cwd ${absRoot} --run-id ${safeRunId} --until-done`,
+            },
+          };
+          return textResult(JSON.stringify(enriched, null, 2), false, ctx.host);
         }
         if (act === "status") {
           const st = loadUlwRunState({ repoRoot: ctx.cwd, runId: args.run_id, dataDir: ctx.dataDir });
-          return st ? textResult(JSON.stringify({ ok: true, state: st }, null, 2), false, ctx.host) : textResult(JSON.stringify({ ok: false, code: "ERR_RUN_NOT_FOUND" }), true, ctx.host);
+          if (!st) return textResult(JSON.stringify({ ok: false, code: "ERR_RUN_NOT_FOUND" }), true, ctx.host);
+          const { runDir } = runDirInfo(ctx, args.run_id);
+          const lv = ctrl.readLiveness(runDir);
+          const payload = {
+            ok: true,
+            liveness: lv.state,
+            livenessDetail: lv,
+            ...(lv.state === "dead" ? { hint: "엔진이 종료되었습니다. retry로 이어서 실행할 수 있습니다." } : {}),
+            state: st,
+          };
+          return textResult(JSON.stringify(payload, null, 2), false, ctx.host);
+        }
+        if (act === "wait") {
+          const { wsKey, safeRunId, runDir } = runDirInfo(ctx, args.run_id);
+          const rawTo = args.timeout_ms === undefined || args.timeout_ms === null ? 25_000 : Number(args.timeout_ms);
+          const timeoutMs = Math.min(50_000, Math.max(10, Number.isFinite(rawTo) ? rawTo : 25_000));
+          const sinceSeq = Number(args.since_seq ?? 0);
+          return Promise.resolve(ctrl.waitForRun(runDir, { timeoutMs, sinceSeq })).then(
+            (res) => {
+              if (res?.done && ctx.conversationId) {
+                try { ctrl.markNotified(ctx.dataDir, wsKey, ctx.conversationId, safeRunId); } catch {}
+              }
+              return textResult(JSON.stringify({ ok: true, ...res }, null, 2), false, ctx.host);
+            },
+            (e) => textResult(JSON.stringify({ ok: false, code: e?.code || "ERR_ULW", error: String(e?.message ?? e) }), true, ctx.host),
+          );
+        }
+        if (act === "events") {
+          const { runDir } = runDirInfo(ctx, args.run_id);
+          const res = ctrl.readEventsSince(runDir, Number(args.since_seq ?? 0), Number(args.limit ?? 100));
+          return textResult(JSON.stringify({ ok: true, ...res }, null, 2), false, ctx.host);
+        }
+        if (act === "cancel") {
+          const { runDir } = runDirInfo(ctx, args.run_id);
+          const queued = ctrl.enqueueControl(runDir, {
+            type: "cancel",
+            payload: { reason: String(args.reason ?? "") },
+            by: { host: ctx.host, conversationId: ctx.conversationId },
+          });
+          return textResult(JSON.stringify({ ok: true, accepted: true, commandId: queued.commandId }, null, 2), false, ctx.host);
+        }
+        if (act === "steer") {
+          const { runDir } = runDirInfo(ctx, args.run_id);
+          const queued = ctrl.enqueueControl(runDir, {
+            type: "steer",
+            payload: {
+              text: String(args.text ?? ""),
+              nodeId: args.node_id ?? null,
+              restart: Boolean(args.restart),
+            },
+            by: { host: ctx.host, conversationId: ctx.conversationId },
+          });
+          return textResult(JSON.stringify({ ok: true, accepted: true, commandId: queued.commandId }, null, 2), false, ctx.host);
         }
         if (act === "verify_citations") {
           const vc = verifyCitationSpans(ctx.cwd, args.citations ?? []);
@@ -333,7 +456,20 @@ export function createMcpServerHandler(defaults = {}) {
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
     if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: SERVER_INFO } };
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
-    if (method === "tools/call") { try { return { jsonrpc: "2.0", id, result: callTool(params?.name, params?.arguments ?? {}) }; } catch (e) { return { jsonrpc: "2.0", id, result: textResult(`[MCP 내부 오류] ${String(e?.message ?? e).slice(0, 300)}`, true, defaults.host ?? HOSTS.ANTIGRAVITY) }; } }
+    if (method === "tools/call") {
+      try {
+        const res = callTool(params?.name, params?.arguments ?? {});
+        if (res && typeof res.then === "function") {
+          return res.then(
+            (resolved) => ({ jsonrpc: "2.0", id, result: resolved }),
+            (e) => ({ jsonrpc: "2.0", id, result: textResult(`[MCP 내부 오류] ${String(e?.message ?? e).slice(0, 300)}`, true, defaults.host ?? HOSTS.ANTIGRAVITY) }),
+          );
+        }
+        return { jsonrpc: "2.0", id, result: res };
+      } catch (e) {
+        return { jsonrpc: "2.0", id, result: textResult(`[MCP 내부 오류] ${String(e?.message ?? e).slice(0, 300)}`, true, defaults.host ?? HOSTS.ANTIGRAVITY) };
+      }
+    }
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
   const fn = (m) => handleMessage(m);
@@ -467,13 +603,83 @@ async function runCliRelay(argv) {
   return outJson({ ok: true, relayed: true, snapshotId: saved.snapshotId, relayDepth: nextDepth, nextConversationId: nextCid, archivedPrevious: archived }, 0);
 }
 
+async function runCliSquadControl(argv) {
+  const act = argv[0] ?? "";
+  let cwd = process.cwd(), dataDir, runId = "", untilDone = false, timeoutMs = null, sinceSeq = 0, limit = 100, reason = "", text = "", nodeId = null, restart = false, cid = process.env.HSTACK_CONVERSATION_ID || "";
+  for (let i = 1; i < argv.length; i++) {
+    const k = argv[i];
+    if (k === "--until-done") { untilDone = true; continue; }
+    if (k === "--restart") { restart = true; continue; }
+    const v = argv[i + 1];
+    if (v === undefined) return outJson({ ok: false, error: `옵션 값 누락: ${k}` }, 1);
+    if (k === "--cwd") cwd = v;
+    else if (k === "--data-dir") dataDir = v;
+    else if (k === "--run-id" || k === "--run") runId = v;
+    else if (k === "--timeout-ms") timeoutMs = Number(v);
+    else if (k === "--since-seq") sinceSeq = Number(v);
+    else if (k === "--limit") limit = Number(v);
+    else if (k === "--reason") reason = v;
+    else if (k === "--text") text = v;
+    else if (k === "--node-id") nodeId = v;
+    else if (k === "--conversation-id") cid = v;
+    else return outJson({ ok: false, error: `알 수 없는 옵션: ${k}` }, 1);
+    i++;
+  }
+  if (!runId) return outJson({ ok: false, error: "--run-id가 필요합니다." }, 1);
+  const rCwd = resolve(cwd), dDir = dataDir ? resolve(dataDir) : defaultDataDir();
+  if (hasUnsafePathSymlink(rCwd) || hasUnsafePathSymlink(dDir)) return outJson({ ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." }, 1);
+  try {
+    const absRoot = resolveGitRootFast(rCwd) || rCwd;
+    const wsKey = computeWorkspaceKey(absRoot);
+    const safeRunId = assertSafeId(runId, "runId");
+    const runDir = join(dDir, "ulw", wsKey, "runs", safeRunId);
+    if (act === "wait") {
+      const opts = {
+        untilDone,
+        sinceSeq: Number.isFinite(sinceSeq) ? sinceSeq : 0,
+        ...(timeoutMs !== null && Number.isFinite(timeoutMs) ? { timeoutMs: Math.max(0, timeoutMs) } : {}),
+      };
+      const res = await waitForRun(runDir, opts);
+      if (res?.done && cid) { try { markNotified(dDir, wsKey, cid, safeRunId); } catch {} }
+      return outJson({ ok: true, ...res }, 0);
+    }
+    if (act === "events") {
+      const res = readEventsSince(runDir, Number.isFinite(sinceSeq) ? sinceSeq : 0, Number.isFinite(limit) ? limit : 100);
+      return outJson({ ok: true, ...res }, 0);
+    }
+    if (act === "cancel") {
+      const queued = enqueueControl(runDir, {
+        type: "cancel",
+        payload: { reason: String(reason) },
+        by: { host: process.env.HSTACK_HOST || HOSTS.ANTIGRAVITY, conversationId: cid },
+      });
+      return outJson({ ok: true, accepted: true, commandId: queued.commandId }, 0);
+    }
+    if (act === "steer") {
+      const queued = enqueueControl(runDir, {
+        type: "steer",
+        payload: { text: String(text), nodeId: nodeId ?? null, restart },
+        by: { host: process.env.HSTACK_HOST || HOSTS.ANTIGRAVITY, conversationId: cid },
+      });
+      return outJson({ ok: true, accepted: true, commandId: queued.commandId }, 0);
+    }
+    return outJson({ ok: false, error: `지원하지 않는 squad 제어 동작: ${act}` }, 1);
+  } catch (e) {
+    return outJson({ ok: false, code: e?.code || "ERR_ULW_CLI", error: String(e?.message ?? e) }, 1);
+  }
+}
+
 if (isMainModule(import.meta.url)) {
   if (process.argv[2] === "--cli") {
     const sub = process.argv[3], argv = process.argv.slice(4);
     if (sub === "verify") process.exit(runCliVerify(argv));
     if (sub === "relay") process.exit(await runCliRelay(argv));
     if (sub === "loop2") { const { runCliLoop2 } = await import("../loop2/runner.mjs"); process.exit((await runCliLoop2(argv)).code ?? 1); }
-    if (sub === "squad" || sub === "ham" || sub === "ulw") { const { runCliUlw } = await import("../ulw/engine.mjs"); process.exit((await runCliUlw(argv)).code ?? 1); }
+    if (sub === "squad" || sub === "ham" || sub === "ulw") {
+      if (["wait", "events", "cancel", "steer"].includes(argv[0])) process.exit(await runCliSquadControl(argv));
+      const { runCliUlw } = await import("../ulw/engine.mjs");
+      process.exit((await runCliUlw(argv)).code ?? 1);
+    }
     if (sub === "gc") {
       const o = { dryRun: false };
       for (let i = 0; i < argv.length; i++) {
@@ -508,13 +714,23 @@ if (isMainModule(import.meta.url)) {
     }
     process.exit(1);
   }
-  const handler = createMcpServerHandler({ ...(process.env.HSTACK_HOST === HOSTS.CLAUDE ? { host: HOSTS.CLAUDE } : {}) });
+  const explicitBootHost = Object.values(HOSTS).includes(process.env.HSTACK_HOST) ? process.env.HSTACK_HOST : undefined;
+  const handler = createMcpServerHandler({ ...(explicitBootHost ? { host: explicitBootHost } : {}) });
   const send = (p, framed) => { const j = JSON.stringify(p); process.stdout.write(framed ? `Content-Length: ${Buffer.byteLength(j, "utf8")}\r\n\r\n${j}` : `${j}\n`); };
   const dispatch = (raw, framed) => {
     const bad = {}, req = safeParseJson(raw, bad);
     if (req === bad) { send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, framed); return; }
-    try { const r = handler.handleMessage(req); if (r) send(r, framed); }
-    catch (e) { if (req?.id !== undefined) send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: String(e?.message ?? e).slice(0, 300) } }, framed); }
+    try {
+      const r = handler.handleMessage(req);
+      if (r && typeof r.then === "function") {
+        r.then(
+          (resolved) => { if (resolved) send(resolved, framed); },
+          (e) => { if (req?.id !== undefined) send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: String(e?.message ?? e).slice(0, 300) } }, framed); },
+        );
+      } else if (r) send(r, framed);
+    } catch (e) {
+      if (req?.id !== undefined) send({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: String(e?.message ?? e).slice(0, 300) } }, framed);
+    }
   };
   let buf = Buffer.alloc(0);
   const drain = (flush = false) => {

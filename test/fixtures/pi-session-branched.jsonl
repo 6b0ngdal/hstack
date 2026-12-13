@@ -1,0 +1,8 @@
+{"type":"session","version":3,"id":"sess-branch-002","timestamp":"2026-12-13T00:00:00.000Z","cwd":"/tmp/demo"}
+{"type":"message","id":"b1","parentId":null,"timestamp":"2026-12-13T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"공통 시작 질문"}]}}
+{"type":"message","id":"b2","parentId":"b1","timestamp":"2026-12-13T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"첫 번째 답변"}]}}
+{"type":"message","id":"dead1","parentId":"b2","timestamp":"2026-12-13T00:00:03.000Z","message":{"role":"user","content":[{"type":"text","text":"버려진 가지의 질문"}]}}
+{"type":"message","id":"dead2","parentId":"dead1","timestamp":"2026-12-13T00:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"버려진 가지의 답변"},{"type":"toolCall","id":"tc-dead","name":"write","arguments":{"path":"src/dead.mjs","content":"dead"}}]}}
+{"type":"message","id":"dead3","parentId":"dead2","timestamp":"2026-12-13T00:00:05.000Z","message":{"role":"toolResult","toolCallId":"tc-dead","toolName":"write","content":[{"type":"text","text":"ok"}],"isError":false}}
+{"type":"message","id":"live1","parentId":"b2","timestamp":"2026-12-13T00:00:06.000Z","message":{"role":"user","content":[{"type":"text","text":"활성 가지의 질문"}]}}
+{"type":"message","id":"live2","parentId":"live1","timestamp":"2026-12-13T00:00:07.000Z","message":{"role":"assistant","content":[{"type":"text","text":"활성 가지의 답변"}]}}

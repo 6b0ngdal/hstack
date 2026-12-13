@@ -1,0 +1,13 @@
+{
+  "name": "hstack",
+  "version": "0.1.1",
+  "description": "Korean-first governance plugin for Antigravity CLI, Claude Code, and Pi",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "engines": { "node": ">=18" },
+  "pi": {
+    "extensions": ["./pi/index.js"],
+    "skills": ["./skills"]
+  }
+}

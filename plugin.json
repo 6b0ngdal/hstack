@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "hstack",
   "displayName": "hstack",
-  "version": "0.1.0",
-  "description": "Korean-native governance plugin for Antigravity CLI and Claude Code: always-on ham-mode orchestration, squad 5-model delegation, unified ham agents, evidence-grounded completion gate, and cross-host handoff.",
+  "version": "0.1.1",
+  "description": "Korean-native governance plugin for Antigravity CLI, Claude Code, and Pi: always-on ham-mode orchestration, squad 5-model delegation, unified ham agents, evidence-grounded completion gate, and cross-host handoff.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "6b0ngdal",

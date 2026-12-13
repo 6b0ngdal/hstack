@@ -1,13 +1,15 @@
 // ulw-dag 계층 2: 차세대 통합 작업 지휘 엔진(실시간 출발선, 기준선 대조, genius 실물 검문, 타사 교차 검수, 새 출발 복구, 부분 재실행, 2단계 무손실 요약)
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   cleanGitEnv, computeWorkspaceKey, defaultDataDir, ensureDir, hasUnsafePathSymlink,
-  openNoFollowRead, readJsonSafe, resolveGitRootFast, runSubprocessAsync, safeParseJson, sha256,
-  writeFileAtomic, writeJsonAtomic,
+  openNoFollowRead, readJsonSafe, readProcessStartTicks, resolveGitRootFast, runSubprocessAsync,
+  safeParseJson, sha256, writeFileAtomic, writeJsonAtomic,
 } from "../core/io.mjs";
+import { isSensitivePath } from "../governance/decide-gate.mjs";
 import {
   probeNativeQuotaAsync, resolveNativeHarnessBinary, runNativeVerifyAsync,
 } from "../governance/native-harness.mjs";
@@ -20,10 +22,90 @@ import {
 } from "./library.mjs";
 import { detectAvailableRunners, runExternalWorker } from "./runners.mjs";
 import {
+  drainControlWithRejected, enqueueControl, readEventsSince, readLiveness, runPaths,
+  waitForRun, writeDone, writeHeartbeat,
+} from "./control.mjs";
+import {
+  buildReviewInput, decideReviewOutcome, findingFingerprint, parseReviewerOutput,
+  planReviewRepairs, REVIEW_LIMITS, verifyFindings,
+} from "./review.mjs";
+import {
+  criteriaDigest, normalizeCriteria, parseCriteriaOutput, planExtension,
+  renderCriteriaPrompt, runCriteriaChecks, settleCriteria,
+} from "./criteria.mjs";
+import {
   archiveWorktreeArtifacts, assertSafeId, cleanupRunGitState, cleanupSiblingWorktree, DEFAULT_PROTECTED_TEST_GLOBS,
-  inspectAndScrubWorktreeScope, provisionSiblingWorktree, runGitIsolated, safeNodeDirSlug,
+  inspectAndScrubWorktreeScope, provisionReviewWorktree, provisionSiblingWorktree, runGitIsolated, safeNodeDirSlug,
   sealWorktreeToCommit, SingleMergeQueue, validateExclusiveWriteScopes,
 } from "./worktree.mjs";
+
+export const RUN_LIMITS = Object.freeze({
+  maxExtendRounds: 2,
+  maxReviewRepairRounds: 2,
+  maxOuterIterations: 5,
+});
+
+export function nextPhase(state, signal = {}) {
+  if (signal?.cancelled) {
+    return { phase: "done", reason: "cancelled" };
+  }
+  const phase = String(state?.phase ?? "planning");
+  const rounds = state?.rounds ?? {};
+  const extendRounds = Number(rounds.extend ?? 0);
+  const reviewRepairRounds = Number(rounds.reviewRepair ?? 0);
+  const outer = Number(rounds.outer ?? 0);
+
+  if (phase === "planning") {
+    return signal?.planValid
+      ? { phase: "executing", reason: "plan_valid" }
+      : { phase: "done", reason: "failed" };
+  }
+  if (phase === "executing") {
+    if (signal?.hasFailedNode) {
+      return { phase: "done", reason: "failed" };
+    }
+    return signal?.hasCriteria
+      ? { phase: "checking_criteria", reason: "all_nodes_merged" }
+      : { phase: "reviewing", reason: "all_nodes_merged" };
+  }
+  if (phase === "checking_criteria") {
+    if (signal?.hasUnmet) {
+      if (extendRounds < RUN_LIMITS.maxExtendRounds && outer < RUN_LIMITS.maxOuterIterations) {
+        return { phase: "extending", reason: "criteria_unmet" };
+      }
+      return { phase: "done", reason: "criteria_unmet" };
+    }
+    return { phase: "reviewing", reason: "criteria_met" };
+  }
+  if (phase === "extending") {
+    return { phase: "executing", reason: "extension_planned" };
+  }
+  if (phase === "reviewing") {
+    const v = String(signal?.verdict ?? "").toUpperCase();
+    if (v === "PASS" || v === "PASS_WITH_NOTES") {
+      return { phase: "landing", reason: "review_passed" };
+    }
+    if (v === "INCONCLUSIVE" || v === "ERROR") {
+      return { phase: "done", reason: "review_rejected" };
+    }
+    if (v === "ISSUES") {
+      if (reviewRepairRounds < RUN_LIMITS.maxReviewRepairRounds && outer < RUN_LIMITS.maxOuterIterations) {
+        return { phase: "repairing", reason: "review_issues" };
+      }
+      return { phase: "done", reason: "review_rejected" };
+    }
+    return { phase: "done", reason: "review_rejected" };
+  }
+  if (phase === "repairing") {
+    return { phase: "executing", reason: "repair_planned" };
+  }
+  if (phase === "landing") {
+    return signal?.landedOk !== false
+      ? { phase: "done", reason: "completed" }
+      : { phase: "done", reason: "failed" };
+  }
+  return { phase: "done", reason: "completed" };
+}
 
 export const DEFAULT_RUNNER_CONCURRENCY = Object.freeze({
   codex: 2,
@@ -488,7 +570,18 @@ export async function runTwoStageLosslessSynthesis({
   };
 }
 
-// --- 생산자와 다른 회사 모델 교차 검수 + 최대 2라운드 근거 대조 자율 판정 ---
+function isStructuredFinding(f) {
+  return Boolean(f && typeof f === "object" && (typeof f.quote === "string" || typeof f.path === "string" || typeof f.severity === "string") && !Array.isArray(f.citations));
+}
+
+function isLegacyDisputeResult(res) {
+  if (!res || res.verdict !== "ISSUES") return false;
+  const list = Array.isArray(res.findings) ? res.findings : [];
+  if (!list.length) return false;
+  return list.every((f) => f && typeof f === "object" && typeof f.quote !== "string" && (Array.isArray(f.citations) || !f.path));
+}
+
+// --- 생산자와 다른 회사 모델 교차 검수 + 실제 변경분 기반 근거 검증·재심사·하위 호환 ---
 export async function runCrossFamilyReviewGate({
   repoRoot,
   runId,
@@ -500,26 +593,124 @@ export async function runCrossFamilyReviewGate({
   confidentialMode = false,
   env = process.env,
   reviewExecutor = null,
+  reviewWorktree = null,
+  reviewInput = null,
+  reviewRound = 1,
+  previousFindings = [],
+  reviewerSessions = null,
+  singleDeepOnly = false,
+  sessionsBaseDir = null,
+  signal = null,
+  steeringNotes = [],
 } = {}) {
   const reviewers = selectCrossFamilyReviewers(producerAssignments, { availableRunners, quotaStatus, confidentialMode });
-  const runReviewer = async (kind, assignment, prompt, round) => {
-    if (typeof reviewExecutor === "function") {
-      return await reviewExecutor({ kind, assignment, prompt, round, changedFiles, diffSummary });
+  const structuredMode = Boolean(reviewWorktree);
+  const workCwd = reviewWorktree || repoRoot;
+  const nextSessions = { ...(reviewerSessions ?? {}) };
+
+  const buildReviewerSession = (kind, assignment) => {
+    if (confidentialMode) return { mode: "none" };
+    const prev = nextSessions[kind];
+    if (prev && prev.id && prev.runner === assignment.runner && prev.model === assignment.model) {
+      return { mode: "resume", id: prev.id, dir: prev.dir ?? null };
     }
+    const dir = sessionsBaseDir && assignment.runner === "pi"
+      ? join(sessionsBaseDir, `review-${kind}`)
+      : null;
+    return { mode: "new", id: randomUUID(), dir };
+  };
+
+  const normalizeStructuredReturn = (raw, sessionRef = null) => {
+    if (typeof raw === "string") {
+      const parsed = parseReviewerOutput(raw);
+      return { ...parsed, raw, sessionRef };
+    }
+    if (!raw || typeof raw !== "object") {
+      return { verdict: "INCONCLUSIVE", findings: [], resolved: [], unresolved: [], parseError: "빈 심사 응답", sessionRef };
+    }
+    const v = String(raw.verdict ?? "").trim().toUpperCase();
+    return {
+      verdict: v || "INCONCLUSIVE",
+      findings: Array.isArray(raw.findings) ? raw.findings : [],
+      resolved: Array.isArray(raw.resolved) ? raw.resolved : [],
+      unresolved: Array.isArray(raw.unresolved) ? raw.unresolved : [],
+      ...(raw.parseError ? { parseError: raw.parseError } : {}),
+      ...(raw.raw ? { raw: raw.raw } : {}),
+      sessionRef: raw.sessionRef ?? sessionRef ?? null,
+    };
+  };
+
+  const runReviewer = async (kind, assignment, prompt, round, { useSession = false } = {}) => {
+    const sess = useSession ? buildReviewerSession(kind, assignment) : null;
+    if (typeof reviewExecutor === "function") {
+      const callArgs = structuredMode
+        ? {
+          kind,
+          assignment,
+          prompt,
+          round,
+          reviewRound,
+          cwd: workCwd,
+          worktree: workCwd,
+          reviewInput,
+          changedFiles,
+          diffSummary: diffSummary || reviewInput?.stat || "",
+          session: sess,
+        }
+        : { kind, assignment, prompt, round, changedFiles, diffSummary };
+      const raw = await reviewExecutor(callArgs);
+      const res = structuredMode ? normalizeStructuredReturn(raw, raw?.sessionRef ?? (sess && sess.mode !== "none" ? { runner: assignment.runner, model: assignment.model, id: sess.id, dir: sess.dir ?? null } : null)) : raw;
+      if (structuredMode && res.sessionRef?.id) {
+        nextSessions[kind] = { ...res.sessionRef, runner: res.sessionRef.runner || assignment.runner, model: assignment.model };
+      }
+      return res;
+    }
+
     const r = await runExternalWorker({
       runner: assignment.runner,
       model: assignment.model,
       effort: assignment.effort,
       prompt,
-      cwd: repoRoot,
+      cwd: workCwd,
       runId,
-      nodeId: `review-${kind}-r${round}`,
+      nodeId: `review-${kind}-r${reviewRound}-${round}`,
       readOnly: true,
+      session: structuredMode ? sess : null,
+      signal,
       env,
     });
     const text = r.output || r.rawStderr || "";
     if (!r.ok) {
-      return { verdict: "ERROR", findings: [{ summary: `검수자 실행 실패(${r.failureKind || "worker_failed"}): ${text.slice(0, 400)}`, evidenceVerified: false }], raw: text };
+      return { verdict: "ERROR", findings: [{ summary: `검수자 실행 실패(${r.failureKind || "worker_failed"}): ${text.slice(0, 400)}`, evidenceVerified: false }], raw: text, sessionRef: r.sessionRef ?? null };
+    }
+    if (structuredMode) {
+      let parsed = parseReviewerOutput(text);
+      let finalSessRef = r.sessionRef ?? null;
+      if (parsed.parseError) {
+        // JSON 블록이 없거나 해석 실패 시 형식만 1회 재요청
+        const retryPrompt = `${prompt}\n\n[형식 재요청] 마지막에 반드시 유효한 JSON 코드 블록({"verdict":"PASS"|"ISSUES","findings":[...],"resolved":[...],"unresolved":[...]})을 출력하라.`;
+        const retryRes = await runExternalWorker({
+          runner: assignment.runner,
+          model: assignment.model,
+          effort: assignment.effort,
+          prompt: retryPrompt,
+          cwd: workCwd,
+          runId,
+          nodeId: `review-${kind}-r${reviewRound}-${round}-fmt`,
+          readOnly: true,
+          session: finalSessRef?.id && !confidentialMode ? { mode: "resume", id: finalSessRef.id, dir: finalSessRef.dir ?? null } : null,
+          signal,
+          env,
+        });
+        if (retryRes.ok) {
+          parsed = parseReviewerOutput(retryRes.output || "");
+          finalSessRef = retryRes.sessionRef ?? finalSessRef;
+        }
+      }
+      if (finalSessRef?.id) {
+        nextSessions[kind] = { ...finalSessRef, runner: finalSessRef.runner || assignment.runner, model: assignment.model };
+      }
+      return { ...parsed, raw: text, sessionRef: finalSessRef };
     }
     const verdict = [...text.matchAll(/^\s*VERDICT:\s*(PASS|ISSUES)\b/gim)].pop()?.[1]?.toUpperCase()
       ?? text.match(/^\s*(PASS|ISSUES)\b/i)?.[1]?.toUpperCase()
@@ -527,46 +718,117 @@ export async function runCrossFamilyReviewGate({
     return { verdict, findings: verdict === "PASS" ? [] : [{ summary: text.slice(0, 400), evidenceVerified: false }], raw: text };
   };
 
-  const basePrompt = (lens) => [
-    `[교차 검수 (${lens})] 변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
-    diffSummary ? `변경 요약:\n${diffSummary.slice(0, 4000)}` : "",
-    "실제 파일과 줄 번호 근거로 입증 가능한 결함만 ISSUES로 보고하고, 없으면 PASS로 답하라.",
-    "마지막 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: ISSUES` 중 하나만 적어라.",
-  ].filter(Boolean).join("\n");
+  const basePrompt = (lens) => {
+    if (!structuredMode) {
+      return [
+        `[교차 검수 (${lens})] 변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
+        diffSummary ? `변경 요약:\n${diffSummary.slice(0, 4000)}` : "",
+        "실제 파일과 줄 번호 근거로 입증 가능한 결함만 ISSUES로 보고하고, 없으면 PASS로 답하라.",
+        "마지막 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: ISSUES` 중 하나만 적어라.",
+      ].filter(Boolean).join("\n");
+    }
+    const lines = [
+      `[교차 검수 라운드 ${reviewRound} (${lens})]`,
+      `심사 작업방: ${workCwd}`,
+      `변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
+    ];
+    if (reviewInput?.stat) lines.push(`변경 통계:\n${reviewInput.stat}`);
+    if (reviewInput?.fullDiffPath) lines.push(`전체 diff 파일: ${reviewInput.fullDiffPath}`);
+    if (reviewRound >= 2 && reviewInput?.incrementalDiffPath) lines.push(`증분 diff 파일: ${reviewInput.incrementalDiffPath}`);
+    if (reviewInput?.inlineText) lines.push(`변경 diff:\n${reviewInput.inlineText}`);
+    if (previousFindings.length) {
+      lines.push(`이전 라운드 확인 지적(해소 여부를 resolved/unresolved에 표기):\n${JSON.stringify(previousFindings)}`);
+    }
+    if (steeringNotes.length) {
+      lines.push("[사용자가 실행 중에 보낸 방향 조정]", ...steeringNotes.map((s) => `- ${s.text ?? s}`), "[/사용자가 실행 중에 보낸 방향 조정]");
+    }
+    lines.push(
+      "실제 심사 작업방 파일과 줄 번호, 원문 인용(quote)으로 입증 가능한 결함만 보고하라.",
+      '답변 마지막에 반드시 ```json\n{"verdict":"PASS"|"ISSUES","findings":[{"id":"F1","severity":"blocker"|"major"|"minor","path":"...","startLine":1,"endLine":1,"quote":"...","summary":"...","suggestedFix":"..."}],"resolved":[],"unresolved":[]}\n``` 형식으로 출력하라.',
+    );
+    return lines.join("\n");
+  };
+
+  if (structuredMode && singleDeepOnly) {
+    const deepOnly = await runReviewer("deep", reviewers.deep, basePrompt("깊은 논리·계약 검수"), 1, { useSession: true });
+    const verifiedDeep = {
+      ...deepOnly,
+      findings: verifyFindings(workCwd, deepOnly.findings ?? []),
+    };
+    const outcome = decideReviewOutcome([verifiedDeep]);
+    const ok = outcome.verdict === "PASS" || outcome.verdict === "PASS_WITH_NOTES";
+    return {
+      ok,
+      verdict: outcome.verdict,
+      reviewers,
+      rounds: [{ round: 1, deep: verifiedDeep, wide: null }],
+      adoptedFindings: outcome.verifiedFindings,
+      verifiedFindings: outcome.verifiedFindings,
+      unverifiedFindings: outcome.unverifiedFindings,
+      reviewerSessions: nextSessions,
+    };
+  }
 
   const [deepR1, wideR1] = await Promise.all([
-    runReviewer("deep", reviewers.deep, basePrompt("깊은 논리·계약 검수"), 1),
-    runReviewer("wide", reviewers.wide, basePrompt("넓은 영향·회귀 검수"), 1),
+    runReviewer("deep", reviewers.deep, basePrompt("깊은 논리·계약 검수"), 1, { useSession: structuredMode }),
+    runReviewer("wide", reviewers.wide, basePrompt("넓은 영향·회귀 검수"), 1, { useSession: structuredMode }),
   ]);
 
   const rounds = [{ round: 1, deep: deepR1, wide: wideR1 }];
-  let finalVerdict = "PASS";
-  let adoptedFindings = [];
   const reviewerError = (...rs) => {
     const failed = rs.filter((x) => x.verdict !== "PASS" && x.verdict !== "ISSUES");
     if (!failed.length) return null;
-    return { ok: false, verdict: "ERROR", reviewers, rounds, adoptedFindings: failed.flatMap((x) => x.findings ?? []) };
+    const verdict = failed.some((x) => x.verdict === "INCONCLUSIVE") ? "INCONCLUSIVE" : "ERROR";
+    return { ok: false, verdict, reviewers, rounds, adoptedFindings: failed.flatMap((x) => x.findings ?? []), verifiedFindings: [], unverifiedFindings: [], reviewerSessions: nextSessions };
   };
   const r1Error = reviewerError(deepR1, wideR1);
   if (r1Error) return r1Error;
 
+  // 신형 구조화 findings 경로: quote가 포함된 지적은 verifyFindings + decideReviewOutcome로 기계 판정
+  const hasStructuredFindings = structuredMode && (
+    (deepR1.findings ?? []).some(isStructuredFinding) || (wideR1.findings ?? []).some(isStructuredFinding)
+  );
+  const legacyDispute = structuredMode && !hasStructuredFindings && (
+    (deepR1.verdict !== wideR1.verdict) && (isLegacyDisputeResult(deepR1) || isLegacyDisputeResult(wideR1))
+  );
+
+  if (structuredMode && !legacyDispute) {
+    const verifiedDeep = { ...deepR1, findings: verifyFindings(workCwd, deepR1.findings ?? []) };
+    const verifiedWide = { ...wideR1, findings: verifyFindings(workCwd, wideR1.findings ?? []) };
+    rounds[0] = { round: 1, deep: verifiedDeep, wide: verifiedWide };
+    const outcome = decideReviewOutcome([verifiedDeep, verifiedWide]);
+    const ok = outcome.verdict === "PASS" || outcome.verdict === "PASS_WITH_NOTES";
+    return {
+      ok,
+      verdict: outcome.verdict,
+      reviewers,
+      rounds,
+      adoptedFindings: outcome.verifiedFindings,
+      verifiedFindings: outcome.verifiedFindings,
+      unverifiedFindings: outcome.unverifiedFindings,
+      reviewerSessions: nextSessions,
+    };
+  }
+
+  let finalVerdict = "PASS";
+  let adoptedFindings = [];
+
   if (deepR1.verdict === "PASS" && wideR1.verdict === "PASS") {
-    return { ok: true, verdict: "PASS", reviewers, rounds, adoptedFindings: [] };
+    return { ok: true, verdict: "PASS", reviewers, rounds, adoptedFindings: [], verifiedFindings: [], unverifiedFindings: [], reviewerSessions: nextSessions };
   }
   if (deepR1.verdict === "ISSUES" && wideR1.verdict === "ISSUES") {
     adoptedFindings = [...(deepR1.findings ?? []), ...(wideR1.findings ?? [])];
-    return { ok: false, verdict: "ISSUES", reviewers, rounds, adoptedFindings };
+    return { ok: false, verdict: "ISSUES", reviewers, rounds, adoptedFindings, verifiedFindings: adoptedFindings, unverifiedFindings: [], reviewerSessions: nextSessions };
   }
 
-  // 의견 충돌(PASS vs ISSUES) -> 최대 2라운드 근거 대조 자율 판정
+  // 의견 충돌(PASS vs ISSUES) -> 최대 2라운드 근거 대조 자율 판정(구형 호환)
   let curDeep = deepR1;
   let curWide = wideR1;
   for (let debateRound = 1; debateRound <= 2; debateRound++) {
     const challenger = curDeep.verdict === "ISSUES" ? curDeep : curWide;
     const challengerKind = curDeep.verdict === "ISSUES" ? "deep" : "wide";
-    // 제시된 인용 스팬이 실제 파일에 존재하는지 기계 검증
     const citations = (challenger.findings ?? []).flatMap((f) => f.citations ?? []);
-    const citeAudit = citations.length ? verifyCitationSpans(repoRoot, citations) : { ok: true, verified: [], forged: [] };
+    const citeAudit = citations.length ? verifyCitationSpans(workCwd, citations) : { ok: true, verified: [], forged: [] };
     const debatePrompt = [
       `[근거 대조 토론 ${debateRound}/2라운드]`,
       `상대 검수자(${challengerKind}) 지적 사항: ${JSON.stringify(challenger.findings ?? [])}`,
@@ -575,8 +837,8 @@ export async function runCrossFamilyReviewGate({
       "마지막 줄에 반드시 `VERDICT: PASS` 또는 `VERDICT: ISSUES` 중 하나만 적어라.",
     ].join("\n");
     const [dNext, wNext] = await Promise.all([
-      runReviewer("deep", reviewers.deep, debatePrompt, debateRound + 1),
-      runReviewer("wide", reviewers.wide, debatePrompt, debateRound + 1),
+      runReviewer("deep", reviewers.deep, debatePrompt, debateRound + 1, { useSession: false }),
+      runReviewer("wide", reviewers.wide, debatePrompt, debateRound + 1, { useSession: false }),
     ]);
     rounds.push({ round: debateRound + 1, debateRound, deep: dNext, wide: wNext, citeAudit });
     const debateError = reviewerError(dNext, wNext);
@@ -586,7 +848,7 @@ export async function runCrossFamilyReviewGate({
     if (curDeep.verdict === curWide.verdict) {
       finalVerdict = curDeep.verdict;
       if (finalVerdict === "ISSUES") adoptedFindings = [...(curDeep.findings ?? []), ...(curWide.findings ?? [])];
-      return { ok: finalVerdict === "PASS", verdict: finalVerdict, reviewers, rounds, adoptedFindings, resolvedByDebate: true };
+      return { ok: finalVerdict === "PASS", verdict: finalVerdict, reviewers, rounds, adoptedFindings, verifiedFindings: adoptedFindings, unverifiedFindings: [], resolvedByDebate: true, reviewerSessions: nextSessions };
     }
   }
 
@@ -595,7 +857,7 @@ export async function runCrossFamilyReviewGate({
   const verifiedFindings = allDisputed.filter((f) => {
     if (f?.reproduced === true) return true;
     const c = f?.citations ?? [];
-    return c.length > 0 && verifyCitationSpans(repoRoot, c).ok;
+    return c.length > 0 && verifyCitationSpans(workCwd, c).ok;
   });
   finalVerdict = verifiedFindings.length > 0 ? "ISSUES" : "PASS";
   return {
@@ -604,7 +866,10 @@ export async function runCrossFamilyReviewGate({
     reviewers,
     rounds,
     adoptedFindings: verifiedFindings,
+    verifiedFindings,
+    unverifiedFindings: allDisputed.filter((f) => !verifiedFindings.includes(f)),
     resolvedByDebate: true,
+    reviewerSessions: nextSessions,
   };
 }
 
@@ -728,11 +993,59 @@ export function planUlwRun({
   };
 }
 
+function normalizeExistingState(prev) {
+  if (!prev || typeof prev !== "object") return null;
+  const prevRounds = prev.rounds && typeof prev.rounds === "object" ? prev.rounds : {};
+  return {
+    ...prev,
+    schemaVersion: Number(prev.schemaVersion) || 1,
+    phase: typeof prev.phase === "string" ? prev.phase : "planning",
+    topology: typeof prev.topology === "string" ? prev.topology : (prev.mode === "direct_single" ? "direct_single" : "dag"),
+    criteria: Array.isArray(prev.criteria) ? prev.criteria : [],
+    criteriaDigest: typeof prev.criteriaDigest === "string" ? prev.criteriaDigest : null,
+    criteriaResults: Array.isArray(prev.criteriaResults) ? prev.criteriaResults : [],
+    rounds: {
+      extend: Number(prevRounds.extend) || 0,
+      reviewRepair: Number(prevRounds.reviewRepair) || 0,
+      outer: Number(prevRounds.outer) || 0,
+    },
+    review: prev.review && typeof prev.review === "object" && Array.isArray(prev.review.rounds)
+      ? { rounds: [...prev.review.rounds] }
+      : { rounds: [] },
+    steering: Array.isArray(prev.steering) ? [...prev.steering] : [],
+    sessions: Array.isArray(prev.sessions) ? [...prev.sessions] : [],
+  };
+}
+
+function buildKoreanSummary({ status, verdict, nodeCounts, criteriaSummary, reviewRoundsCount, landed }) {
+  const base = status === "completed"
+    ? (landed ? `전체 작업 ${nodeCounts.merged}/${nodeCounts.total}건을 마치고 메인 작업 폴더에 반영했습니다.` : `전체 작업 ${nodeCounts.merged}/${nodeCounts.total}건을 마쳤습니다.`)
+    : status === "cancelled"
+      ? `요청에 따라 실행을 안전하게 취소했고 메인 작업 폴더는 변경하지 않았습니다.`
+      : status === "criteria_unmet"
+        ? `기준표 미충족 항목(${criteriaSummary.unmet.join(", ") || "없음"})이 남아 반영하지 않고 종료했습니다.`
+        : status === "review_rejected"
+          ? `교차 심사(${reviewRoundsCount}라운드)에서 미해결 지적이 남아 반영하지 않고 종료했습니다.`
+          : `작업 실행 중 실패(${nodeCounts.failed}건)가 발생해 반영하지 않고 종료했습니다.`;
+  return `${base} 최종 판정은 ${verdict}입니다.`;
+}
+
+function isContractChangeSteer(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  if (payload.contractChange === true) return true;
+  if (payload.goal !== undefined && payload.goal !== null && String(payload.goal).trim() !== "") return true;
+  if (payload.criteria !== undefined && payload.criteria !== null) return true;
+  if (payload.writeScope !== undefined && payload.writeScope !== null) return true;
+  return false;
+}
+
 export async function runUlwGraph({
   repoRoot = process.cwd(),
   runId = `ulw-${Date.now().toString(36)}`,
   goal = "",
   nodes = [],
+  criteria = null,
+  extendScope = null,
   candidateFiles = [],
   isLongProseOrDoc = false,
   isTightlyCoupledSingleProblem = false,
@@ -745,15 +1058,19 @@ export async function runUlwGraph({
   runnerConcurrency = DEFAULT_RUNNER_CONCURRENCY,
   maxRepairRounds = 3,
   enableCrossReview = true,
+  review = null,
   landMode = "ff-only",
   autoLand = true,
   confidentialMode = false,
   estimatedContextTokens = 0,
   quotaGuard = true,
+  controlPollMs = 2000,
+  heartbeatMs = 5000,
   dataDir = defaultDataDir(),
   env = process.env,
   customExecutor = null,
   reviewExecutor = null,
+  criteriaExecutor = null,
   existingState = null,
   preserveCompletedNodeIds = null,
   signal = null,
@@ -761,6 +1078,21 @@ export async function runUlwGraph({
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   if (hasUnsafePathSymlink(absRepo)) {
     return { ok: false, code: "ERR_SYMLINK_FORBIDDEN", error: "심볼릭 링크 저장소 경로는 허용되지 않습니다." };
+  }
+
+  const normalizedExisting = normalizeExistingState(existingState);
+
+  // 기준표 정규화(명세에 있으면 우선, 없으면 기존 상태 유지)
+  let normCriteria = [];
+  let normCriteriaDigest = null;
+  try {
+    const rawCriteria = criteria !== null && criteria !== undefined ? criteria : (normalizedExisting?.criteria ?? []);
+    if (Array.isArray(rawCriteria) && rawCriteria.length > 0) {
+      normCriteria = normalizeCriteria(rawCriteria);
+      normCriteriaDigest = criteriaDigest(normCriteria);
+    }
+  } catch (err) {
+    return { ok: false, code: err?.code || "ERR_INVALID_CRITERIA", error: String(err?.message ?? err) };
   }
 
   // 1. 사전 계획(양방향 판단 + 배타 구역 곱 오토마타 검증 + 모델 배정)
@@ -782,64 +1114,93 @@ export async function runUlwGraph({
   // 2. 잔여 사용량 조회 연동(genius-harness quota --json)
   const quotaStatus = quotaGuard ? await probeNativeQuotaAsync({ env }) : { available: false, ok: true, exhausted: false, buckets: {} };
   const headRes = await runGitIsolated(absRepo, ["rev-parse", "HEAD"], { env });
-  const baseSha = existingState?.baseSha || headRes.stdout.trim();
+  const baseSha = normalizedExisting?.baseSha || headRes.stdout.trim();
   if (!baseSha) {
     return { ok: false, code: "ERR_NO_GIT_HEAD", error: "Git 커밋 기준선(HEAD)을 확인할 수 없습니다." };
   }
 
   // 3. 착수 전 기존 실패 기준선 기록
-  const baseline = existingState?.baseline ?? await captureBaselineFailures({ repoRoot: absRepo, baselineVerifyCmd, env });
+  const baseline = normalizedExisting?.baseline ?? await captureBaselineFailures({ repoRoot: absRepo, baselineVerifyCmd, env });
   const paths = runStorePaths(absRepo, runId, dataDir);
+  const ctrlPaths = runPaths(paths.dir);
   ensureDir(paths.dir, 0o700);
   ensureDir(paths.handoffsDir, 0o700);
+  ensureDir(ctrlPaths.inbox, 0o700);
+  ensureDir(ctrlPaths.applied, 0o700);
 
-  const preserveSet = new Set(preserveCompletedNodeIds ?? []);
-  const graphNodes = plan.nodes;
-  const byId = new Map(graphNodes.map((n) => [n.id, n]));
-  const dependents = new Map(graphNodes.map((n) => [n.id, []]));
-  const inDegree = new Map(graphNodes.map((n) => [n.id, 0]));
-  for (const n of graphNodes) {
-    for (const dep of n.dependsOn ?? []) {
-      if (!byId.has(dep)) return { ok: false, code: "ERR_DANGLING_DEP", error: `존재하지 않는 선행 노드: ${dep}` };
-      dependents.get(dep).push(n.id);
-      inDegree.set(n.id, (inDegree.get(n.id) ?? 0) + 1);
-    }
+  // retry/amend 재실행 시 이전 done.json 제거
+  if (normalizedExisting && existsSync(ctrlPaths.done)) {
+    try { rmSync(ctrlPaths.done, { force: true }); } catch {}
   }
 
-  // 임계 경로 깊이(Critical Path Weight) 계산으로 우선순위 정렬
+  const preserveSet = new Set(preserveCompletedNodeIds ?? []);
+  const graphNodes = [...plan.nodes];
+  const byId = new Map();
+  const dependents = new Map();
+  const inDegree = new Map();
   const cpWeight = new Map();
-  const calcCp = (id) => {
-    if (cpWeight.has(id)) return cpWeight.get(id);
-    const children = dependents.get(id) ?? [];
-    const w = 1 + (children.length ? Math.max(...children.map(calcCp)) : 0);
-    cpWeight.set(id, w);
-    return w;
-  };
-  for (const n of graphNodes) calcCp(n.id);
 
-  let walSeq = existingState?.walSeq ?? 0;
+  const rebuildGraphIndices = () => {
+    byId.clear();
+    dependents.clear();
+    inDegree.clear();
+    cpWeight.clear();
+    for (const n of graphNodes) {
+      byId.set(n.id, n);
+      dependents.set(n.id, []);
+      inDegree.set(n.id, 0);
+    }
+    for (const n of graphNodes) {
+      for (const dep of n.dependsOn ?? []) {
+        if (!byId.has(dep)) return { ok: false, code: "ERR_DANGLING_DEP", error: `존재하지 않는 선행 노드: ${dep}` };
+        dependents.get(dep).push(n.id);
+        inDegree.set(n.id, (inDegree.get(n.id) ?? 0) + 1);
+      }
+    }
+    const calcCp = (id) => {
+      if (cpWeight.has(id)) return cpWeight.get(id);
+      const children = dependents.get(id) ?? [];
+      const w = 1 + (children.length ? Math.max(...children.map(calcCp)) : 0);
+      cpWeight.set(id, w);
+      return w;
+    };
+    for (const n of graphNodes) calcCp(n.id);
+    return { ok: true };
+  };
+
+  const initIdx = rebuildGraphIndices();
+  if (!initIdx.ok) return initIdx;
+
+  let walSeq = normalizedExisting?.walSeq ?? 0;
   const emit = (type, payload) => { appendWalEvent(paths.walPath, ++walSeq, type, payload); };
 
-  const nodeStates = {};
-  for (const n of graphNodes) {
-    const prev = existingState?.nodes?.[n.id];
-    if (preserveSet.has(n.id) && prev && (prev.status === "merged" || prev.status === "accepted")) {
-      nodeStates[n.id] = { ...prev, reusedFromCache: true };
+  const createInitialNodeState = (n) => {
+    const useDirectRoute = plan.mode === "direct_single" && plan.directRoute && !n.runner && (n.confidentialMode ?? confidentialMode) === confidentialMode && !n.baseAssignment;
+    let assignment;
+    if (n.baseAssignment) {
+      assignment = Number(n.escalationStep) > 0
+        ? escalateAssignment(n.baseAssignment, {
+          availableRunners: plan.availableRunners,
+          quotaStatus,
+          confidentialMode: n.confidentialMode ?? confidentialMode,
+          estimatedContextTokens: n.estimatedContextTokens ?? estimatedContextTokens,
+          prompt: n.prompt || goal,
+        })
+        : { ...n.baseAssignment };
+    } else if (useDirectRoute) {
+      assignment = quotaStatus?.available
+        ? assignModelForNode({
+          category: plan.directRoute.category || "ultrabrain",
+          role: plan.directRoute.role || "architect",
+          prompt: n.prompt || goal,
+          estimatedContextTokens: n.estimatedContextTokens ?? estimatedContextTokens,
+          confidentialMode: n.confidentialMode ?? confidentialMode,
+          availableRunners: plan.availableRunners,
+          quotaStatus,
+        })
+        : { ...plan.directRoute };
     } else {
-      const useDirectRoute = plan.mode === "direct_single" && plan.directRoute && !n.runner && (n.confidentialMode ?? confidentialMode) === confidentialMode;
-      const assignment = useDirectRoute
-        ? (quotaStatus?.available
-          ? assignModelForNode({
-            category: plan.directRoute.category || "ultrabrain",
-            role: plan.directRoute.role || "architect",
-            prompt: n.prompt || goal,
-            estimatedContextTokens: n.estimatedContextTokens ?? estimatedContextTokens,
-            confidentialMode: n.confidentialMode ?? confidentialMode,
-            availableRunners: plan.availableRunners,
-            quotaStatus,
-          })
-          : { ...plan.directRoute })
-        : assignModelForNode({
+      assignment = assignModelForNode({
         category: n.category || "unspecified-high",
         role: n.role || "build",
         prompt: n.prompt || goal,
@@ -848,42 +1209,58 @@ export async function runUlwGraph({
         preferredRunner: n.runner ?? null,
         availableRunners: plan.availableRunners,
         quotaStatus,
+        escalationStep: Number(n.escalationStep) || 0,
       });
-      nodeStates[n.id] = {
-        id: n.id,
-        role: n.role || "build",
-        category: n.category || "unspecified-high",
-        writeScope: [...(n.writeScope ?? [])],
-        status: "pending",
-        assignment,
-        attempts: 0,
-        repairRound: 0,
-        escalationStep: 0,
-        sigCounts: {},
-        treeHistory: [],
-        changedFiles: [],
-        outputDigest: null,
-        sealedCommit: null,
-        handoffPath: join(paths.handoffsDir, `${safeNodeDirSlug(n.id)}.md`),
-        merkleKey: null,
-        reusedFromCache: false,
-        timeline: {},
-      };
+    }
+    return {
+      id: n.id,
+      role: n.role || "build",
+      category: n.category || "unspecified-high",
+      writeScope: [...(n.writeScope ?? [])],
+      status: "pending",
+      assignment,
+      attempts: 0,
+      repairRound: 0,
+      escalationStep: Number(n.escalationStep) || 0,
+      sigCounts: {},
+      treeHistory: [],
+      changedFiles: [],
+      outputDigest: null,
+      sealedCommit: null,
+      handoffPath: join(paths.handoffsDir, `${safeNodeDirSlug(n.id)}.md`),
+      merkleKey: null,
+      reusedFromCache: false,
+      lastSessionRef: null,
+      timeline: {},
+    };
+  };
+
+  const nodeStates = {};
+  for (const n of graphNodes) {
+    const prev = normalizedExisting?.nodes?.[n.id];
+    if (preserveSet.has(n.id) && prev && (prev.status === "merged" || prev.status === "accepted")) {
+      nodeStates[n.id] = { ...prev, reusedFromCache: true };
+    } else {
+      nodeStates[n.id] = createInitialNodeState(n);
     }
   }
 
   const mergeQueue = new SingleMergeQueue({
     repoRoot: absRepo,
     runId,
-    baseSha: existingState?.acceptedTip || baseSha,
+    baseSha: normalizedExisting?.acceptedTip || baseSha,
     dataDir,
     integrationVerifyCmd,
     env,
   });
   await mergeQueue.initializeRef();
 
+  const engineMeta = { pid: process.pid, startTicks: readProcessStartTicks(process.pid) };
   const state = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    phase: "planning",
+    topology: plan.mode === "direct_single" ? "direct_single" : "dag",
+    engine: engineMeta,
     runId,
     repoRoot: absRepo,
     goal,
@@ -892,564 +1269,1207 @@ export async function runUlwGraph({
     acceptedTip: mergeQueue.acceptedTip,
     baseline,
     quotaStatus,
+    criteria: normCriteria,
+    criteriaDigest: normCriteriaDigest,
+    criteriaResults: [...(normalizedExisting?.criteriaResults ?? [])],
+    rounds: {
+      extend: normalizedExisting?.rounds?.extend ?? 0,
+      reviewRepair: normalizedExisting?.rounds?.reviewRepair ?? 0,
+      outer: normalizedExisting?.rounds?.outer ?? 0,
+    },
+    review: { rounds: [...(normalizedExisting?.review?.rounds ?? [])] },
+    steering: [...(normalizedExisting?.steering ?? [])],
+    sessions: [...(normalizedExisting?.sessions ?? [])],
     definitionNodes: graphNodes,
     options: {
       candidateFiles, isLongProseOrDoc, isTightlyCoupledSingleProblem, importCouplingRatio, fanoutJustification,
       baselineVerifyCmd, integrationVerifyCmd, protectedTests, globalConcurrency, runnerConcurrency,
-      maxRepairRounds, landMode, confidentialMode, estimatedContextTokens,
+      maxRepairRounds, landMode, confidentialMode, estimatedContextTokens, extendScope, review,
     },
     nodes: nodeStates,
     eventsCount: 0,
-    startedAt: existingState?.startedAt ?? new Date().toISOString(),
+    startedAt: normalizedExisting?.startedAt ?? new Date().toISOString(),
     finishedAt: null,
     status: "running",
     walSeq,
   };
-  const persistState = () => { state.walSeq = walSeq; state.acceptedTip = mergeQueue.acceptedTip; writeJsonAtomic(paths.statePath, state, 0o600); };
-  emit("RunStarted", { runId, mode: plan.mode, nodeCount: graphNodes.length, baseSha });
-  persistState();
 
-  // 기완료(보존) 노드의 후행 inDegree 즉시 차감
-  for (const n of graphNodes) {
-    const st = nodeStates[n.id];
-    if (st.status === "merged" || st.status === "accepted") {
-      for (const childId of dependents.get(n.id) ?? []) {
-        inDegree.set(childId, Math.max(0, (inDegree.get(childId) ?? 1) - 1));
-      }
-    }
-  }
-
-  const readyQueue = [];
-  const pushReady = (id) => {
-    if (nodeStates[id].status !== "pending") return;
-    nodeStates[id].status = "ready";
-    readyQueue.push(id);
-    readyQueue.sort((a, b) => (cpWeight.get(b) - cpWeight.get(a)) || a.localeCompare(b));
-  };
-  for (const n of graphNodes) {
-    if (nodeStates[n.id].status === "pending" && (inDegree.get(n.id) ?? 0) === 0) pushReady(n.id);
-  }
-
-  const pool = new ConcurrencyPool(globalConcurrency, runnerConcurrency);
-  const runningPromises = new Set();
-
-  const markDescendantsSkipped = (failedId) => {
-    const stack = [...(dependents.get(failedId) ?? [])];
-    while (stack.length) {
-      const cid = stack.pop();
-      const cst = nodeStates[cid];
-      if (!cst || cst.status === "skipped" || cst.status === "merged" || cst.status === "accepted") continue;
-      cst.status = "skipped";
-      cst.skipReason = `upstream_failed:${failedId}`;
-      emit("NodeSkipped", { nodeId: cid, upstream: failedId });
-      for (const nxt of dependents.get(cid) ?? []) stack.push(nxt);
-    }
+  const persistState = () => {
+    state.walSeq = walSeq;
+    state.eventsCount = walSeq;
+    state.acceptedTip = mergeQueue.acceptedTip;
+    writeJsonAtomic(paths.statePath, state, 0o600);
   };
 
-  const executeSingleNode = async (nodeId) => {
-    const node = byId.get(nodeId);
-    const st = nodeStates[nodeId];
-    const hasWrite = (node.writeScope?.length ?? 0) > 0;
-    const upstreamDigests = {};
-    const handoffReadPaths = [];
-    for (const dep of node.dependsOn ?? []) {
-      upstreamDigests[dep] = nodeStates[dep]?.outputDigest ?? "";
-      if (nodeStates[dep]?.handoffPath && existsSync(nodeStates[dep].handoffPath)) {
-        handoffReadPaths.push(nodeStates[dep].handoffPath);
-      }
-    }
-    st.merkleKey = computeNodeMerkleKey(node, upstreamDigests);
-    st.status = "running";
-    st.timeline.startedAtMs = Date.now();
-    emit("NodeStarted", { nodeId, model: st.assignment.model, effort: st.assignment.effort, runner: st.assignment.runner });
+  const emitHeartbeat = () => {
+    const vals = Object.values(nodeStates);
+    writeHeartbeat(paths.dir, {
+      pid: engineMeta.pid,
+      startTicks: engineMeta.startTicks,
+      phase: state.phase,
+      eventSeq: walSeq,
+      running: vals.filter((n) => n.status === "running").map((n) => n.id),
+      merged: vals.filter((n) => n.status === "merged" || n.status === "accepted").length,
+      total: vals.length,
+    });
+  };
+
+  const transitionPhase = (nextPh, reason) => {
+    const from = state.phase;
+    if (from === nextPh) return;
+    state.phase = nextPh;
+    emit("PhaseChanged", { from, to: nextPh, reason });
     persistState();
+    emitHeartbeat();
+  };
 
-    let repairBrief = null;
-    let currentWorktree = null;
-    let nodeBaseSha = mergeQueue.acceptedTip;
-    const cancelNode = () => {
-      st.status = "cancelled";
-      st.timeline.finishedAtMs = Date.now();
-      emit("NodeCancelled", { nodeId });
-      persistState();
-      return { ok: false, nodeId, cancelled: true };
+  const recordSession = (nodeId, sessionRef) => {
+    if (!sessionRef || !sessionRef.id) return;
+    const exists = state.sessions.some((s) => s.nodeId === nodeId && s.runner === sessionRef.runner && s.id === sessionRef.id);
+    if (!exists) {
+      state.sessions.push({
+        nodeId,
+        runner: sessionRef.runner,
+        id: sessionRef.id,
+        dir: sessionRef.dir ?? null,
+      });
+    }
+  };
+
+  // 내부 중단 제어기(외부 signal + inbox cancel 통합)
+  const internalAbort = new AbortController();
+  const effectiveSignal = internalAbort.signal;
+  let cancelRequested = Boolean(signal?.aborted);
+  let landingActive = false;
+  if (cancelRequested) internalAbort.abort();
+  const onExternalAbort = () => {
+    cancelRequested = true;
+    if (!landingActive && !internalAbort.signal.aborted) internalAbort.abort();
+  };
+  if (signal) {
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const nodeRestartControllers = new Map();
+  let steerSeq = state.steering.length;
+
+  const drainControls = () => {
+    const { commands, rejected } = drainControlWithRejected(paths.dir);
+    for (const item of rejected) {
+      emit("SteerRejected", { commandId: item.id, nodeId: null, reason: item.rejectReason || "invalid_control" });
+    }
+    for (const cmd of commands) {
+      if (cmd.type === "cancel") {
+        cancelRequested = true;
+        emit("CancelRequested", { commandId: cmd.id, reason: String(cmd.payload?.reason ?? "user_cancel") });
+        if (!landingActive && !internalAbort.signal.aborted) {
+          internalAbort.abort();
+        }
+        continue;
+      }
+      if (cmd.type === "steer") {
+        const p = cmd.payload ?? {};
+        const targetNodeId = typeof p.nodeId === "string" && p.nodeId.trim() ? p.nodeId.trim() : null;
+        if (isContractChangeSteer(p)) {
+          emit("SteerRejected", { commandId: cmd.id, nodeId: targetNodeId, reason: "contract_change_requires_amend" });
+          continue;
+        }
+        if (targetNodeId) {
+          const targetSt = nodeStates[targetNodeId];
+          if (targetSt && (targetSt.status === "merged" || targetSt.status === "accepted")) {
+            emit("SteerRejected", { commandId: cmd.id, nodeId: targetNodeId, reason: "already_merged" });
+            continue;
+          }
+        }
+        const text = String(p.text ?? "").trim();
+        if (!text) {
+          emit("SteerRejected", { commandId: cmd.id, nodeId: targetNodeId, reason: "empty_steer_text" });
+          continue;
+        }
+        const restart = Boolean(p.restart);
+        const entry = {
+          seq: ++steerSeq,
+          commandId: cmd.id,
+          text,
+          nodeId: targetNodeId,
+          restart,
+          appliedAt: new Date().toISOString(),
+        };
+        state.steering.push(entry);
+        emit("SteerApplied", { commandId: cmd.id, nodeId: targetNodeId, restart });
+        if (restart && targetNodeId && nodeRestartControllers.has(targetNodeId)) {
+          const rc = nodeRestartControllers.get(targetNodeId);
+          rc.restartRequested = true;
+          rc.controller.abort();
+        }
+      }
+    }
+    if (commands.length || rejected.length) persistState();
+  };
+
+  const steeringNotesForNode = (nodeId) => state.steering
+    .filter((s) => !s.nodeId || s.nodeId === nodeId)
+    .map((s) => s.text);
+
+  emit("RunStarted", { runId, mode: plan.mode, nodeCount: graphNodes.length, baseSha });
+  const initPhase = nextPhase(state, { planValid: true, cancelled: cancelRequested });
+  transitionPhase(initPhase.phase, initPhase.reason);
+
+  const hbInterval = setInterval(emitHeartbeat, Math.max(200, Number(heartbeatMs) || 5000));
+  hbInterval.unref?.();
+  const ctrlInterval = setInterval(drainControls, Math.max(20, Number(controlPollMs) || 2000));
+  ctrlInterval.unref?.();
+
+  let crossReview = null;
+  let lastCriteriaSummary = { met: [], unmet: [], unchecked: [] };
+  let stalledReason = null;
+  let landing = { ok: true, landed: false, reason: "skipped" };
+  let reviewerSessions = {};
+  let prevReviewFindings = [];
+  let prevReviewFingerprints = new Set();
+  let lastReviewTip = null;
+  let reviewRoundCounter = 0;
+
+  try {
+    const markDescendantsSkipped = (failedId) => {
+      const stack = [...(dependents.get(failedId) ?? [])];
+      while (stack.length) {
+        const cid = stack.pop();
+        const cst = nodeStates[cid];
+        if (!cst || cst.status === "skipped" || cst.status === "merged" || cst.status === "accepted") continue;
+        cst.status = "skipped";
+        cst.skipReason = `upstream_failed:${failedId}`;
+        emit("NodeSkipped", { nodeId: cid, upstream: failedId });
+        for (const nxt of dependents.get(cid) ?? []) stack.push(nxt);
+      }
     };
 
-    try {
-      while (true) {
-        if (signal?.aborted) return cancelNode();
-        st.attempts++;
-        if (!currentWorktree) {
-          nodeBaseSha = mergeQueue.acceptedTip;
-          currentWorktree = await provisionSiblingWorktree({
-            repoRoot: absRepo,
-            runId,
-            nodeId,
-            baseSha: nodeBaseSha,
-            attempt: st.attempts,
-            dataDir,
-            env,
-          });
-          st.worktreePath = currentWorktree.worktreePath;
+    const executeSingleNode = async (nodeId) => {
+      const node = byId.get(nodeId);
+      const st = nodeStates[nodeId];
+      const hasWrite = (node.writeScope?.length ?? 0) > 0;
+      const upstreamDigests = {};
+      const handoffReadPaths = [];
+      for (const dep of node.dependsOn ?? []) {
+        upstreamDigests[dep] = nodeStates[dep]?.outputDigest ?? "";
+        if (nodeStates[dep]?.handoffPath && existsSync(nodeStates[dep].handoffPath)) {
+          handoffReadPaths.push(nodeStates[dep].handoffPath);
         }
-        const execDir = currentWorktree.worktreePath;
-        const directive = buildWorkerDirectivePrompt({
-          node,
-          assignment: st.assignment,
-          runGoal: goal,
-          worktreeDir: execDir,
-          handoffReadPaths,
-          handoffWritePath: st.handoffPath,
-          repairBrief,
-          env,
-        });
+      }
+      st.merkleKey = computeNodeMerkleKey(node, upstreamDigests);
+      st.status = "running";
+      st.timeline.startedAtMs = Date.now();
+      emit("NodeStarted", { nodeId, model: st.assignment.model, effort: st.assignment.effort, runner: st.assignment.runner });
+      persistState();
+      emitHeartbeat();
 
-        const nodeTmpDir = currentWorktree?.tmpDir || join(paths.dir, "tmp", safeNodeDirSlug(nodeId));
-        const roSnapBefore = hasWrite ? null : await snapshotLiveRepo(execDir, env);
-        // 작업원 실행(보안 필터 오탐 시 Claude Mythos 5.2로 즉시 우회)
-        let workerRes = await runExternalWorker({
-          runner: st.assignment.runner,
-          model: st.assignment.model,
-          effort: st.assignment.effort,
-          prompt: directive,
-          cwd: execDir,
-          runId,
-          nodeId,
-          tmpDir: nodeTmpDir,
-          readOnly: !hasWrite,
-          signal,
-          env,
-          customExecutor,
-        });
+      let repairBrief = null;
+      let currentWorktree = null;
+      let nodeBaseSha = mergeQueue.acceptedTip;
+      let nextAttemptMode = "new"; // "new" | "resume"
+      let lastAttemptModel = null;
+      let lastAttemptRunner = null;
+      const nodeSessionDir = join(ctrlPaths.sessions, safeNodeDirSlug(nodeId));
 
-        if (!workerRes.ok && workerRes.failureKind === "safety_filter_false_positive" && st.assignment.model === "gpt-6.3-astra") {
-          const bypass = assignModelForNode({
-            category: node.category || "ultrabrain",
-            role: node.role || "build",
-            prompt: node.prompt,
-            estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
-            confidentialMode: node.confidentialMode ?? confidentialMode,
-            securityFilterBypass: true,
-            availableRunners: plan.availableRunners,
-            quotaStatus,
-          });
-          st.assignment = bypass;
-          emit("ModelFallback", { nodeId, reason: "safety_filter_false_positive", nextModel: bypass.model, nextEffort: bypass.effort });
-          const bypassDirective = buildWorkerDirectivePrompt({
-            node, assignment: bypass, runGoal: goal, worktreeDir: execDir, handoffReadPaths, handoffWritePath: st.handoffPath, repairBrief, env,
-          });
-          workerRes = await runExternalWorker({
-            runner: bypass.runner,
-            model: bypass.model,
-            effort: bypass.effort,
-            prompt: bypassDirective,
-            cwd: execDir,
-            runId,
-            nodeId,
-            tmpDir: nodeTmpDir,
-            readOnly: !hasWrite,
-            signal,
-            env,
-            customExecutor,
-          });
-        }
+      const cancelNode = () => {
+        st.status = "cancelled";
+        st.timeline.finishedAtMs = Date.now();
+        emit("NodeCancelled", { nodeId });
+        persistState();
+        return { ok: false, nodeId, cancelled: true };
+      };
 
-        // 일시적 공급자 오류(429/503/실행기 미설치) -> 예비 체인 다음 후보로 노드 경계 전환
-        if (!workerRes.ok && ["provider_rate_limit", "provider_transient", "runner_unavailable"].includes(workerRes.failureKind)) {
-          for (const fb of st.assignment.fallbacks ?? []) {
-            if (st.assignment.nodeBoundaryImmutable && currentWorktree) {
-              // Gemini 4 계열은 노드 경계 전환을 위해 작업방을 새로 초기화
-              await cleanupSiblingWorktree({ repoRoot: absRepo, runId, nodeId, worktreePath: currentWorktree.worktreePath, dataDir, env });
-              st.attempts++;
-              currentWorktree = await provisionSiblingWorktree({ repoRoot: absRepo, runId, nodeId, baseSha: nodeBaseSha, attempt: st.attempts, dataDir, env });
+      try {
+        while (true) {
+          drainControls();
+          if (effectiveSignal.aborted) return cancelNode();
+          const restartEntry = { controller: new AbortController(), restartRequested: false };
+          nodeRestartControllers.set(nodeId, restartEntry);
+          const onRunAbort = () => { if (!restartEntry.controller.signal.aborted) restartEntry.controller.abort(); };
+          effectiveSignal.addEventListener("abort", onRunAbort, { once: true });
+
+          let workerRes;
+          let nodeTmpDir;
+          let roSnapBefore;
+          try {
+            st.attempts++;
+            if (!currentWorktree) {
+              nodeBaseSha = mergeQueue.acceptedTip;
+              currentWorktree = await provisionSiblingWorktree({
+                repoRoot: absRepo,
+                runId,
+                nodeId,
+                baseSha: nodeBaseSha,
+                attempt: st.attempts,
+                dataDir,
+                env,
+              });
               st.worktreePath = currentWorktree.worktreePath;
-              emit("NodeBoundaryFallback", { nodeId, from: `${st.assignment.model}:${st.assignment.effort}`, to: `${fb.model}:${fb.effort}` });
             }
-            st.assignment = { ...fb, fallbacks: [] };
-            const fbDir = currentWorktree.worktreePath;
-            const fbDirective = buildWorkerDirectivePrompt({
-              node, assignment: st.assignment, runGoal: goal, worktreeDir: fbDir, handoffReadPaths, handoffWritePath: st.handoffPath, repairBrief, env,
+            const execDir = currentWorktree.worktreePath;
+            const directive = buildWorkerDirectivePrompt({
+              node,
+              assignment: st.assignment,
+              runGoal: goal,
+              worktreeDir: execDir,
+              handoffReadPaths,
+              handoffWritePath: st.handoffPath,
+              repairBrief,
+              steeringNotes: steeringNotesForNode(nodeId),
+              env,
             });
+
+            // 세션 이어받기 결정(기밀 모드 -> none, in_place + 동일 모델/실행기 -> resume, 그 외 -> new)
+            let sessionOpt;
+            const isConf = Boolean(node.confidentialMode ?? confidentialMode);
+            if (isConf) {
+              sessionOpt = { mode: "none" };
+            } else if (
+              nextAttemptMode === "resume"
+              && st.lastSessionRef?.id
+              && st.lastSessionRef.runner === st.assignment.runner
+              && lastAttemptModel === st.assignment.model
+              && lastAttemptRunner === st.assignment.runner
+            ) {
+              sessionOpt = {
+                mode: "resume",
+                id: st.lastSessionRef.id,
+                dir: st.lastSessionRef.dir ?? (st.assignment.runner === "pi" ? nodeSessionDir : null),
+              };
+              emit("SessionResumed", { nodeId, runner: st.assignment.runner });
+            } else {
+              sessionOpt = {
+                mode: "new",
+                id: randomUUID(),
+                dir: st.assignment.runner === "pi" ? nodeSessionDir : null,
+              };
+            }
+            lastAttemptModel = st.assignment.model;
+            lastAttemptRunner = st.assignment.runner;
+
+            nodeTmpDir = currentWorktree?.tmpDir || join(paths.dir, "tmp", safeNodeDirSlug(nodeId));
+            roSnapBefore = hasWrite ? null : await snapshotLiveRepo(execDir, env);
+            const nodeSignal = restartEntry.controller.signal;
+
+            // 작업원 실행(보안 필터 오탐 시 Claude Mythos 5.2로 즉시 우회)
             workerRes = await runExternalWorker({
-              runner: fb.runner,
-              model: fb.model,
-              effort: fb.effort,
-              prompt: fbDirective,
-              cwd: fbDir,
+              runner: st.assignment.runner,
+              model: st.assignment.model,
+              effort: st.assignment.effort,
+              prompt: directive,
+              cwd: execDir,
               runId,
               nodeId,
-              tmpDir: currentWorktree?.tmpDir || nodeTmpDir,
+              tmpDir: nodeTmpDir,
               readOnly: !hasWrite,
-              signal,
+              session: sessionOpt,
+              signal: nodeSignal,
               env,
               customExecutor,
             });
-            if (workerRes.ok) break;
-          }
-        }
 
-        if (!hasWrite && await snapshotLiveRepo(currentWorktree.worktreePath, env) !== roSnapBefore) {
-          workerRes = { ok: false, failureKind: "read_only_write_detected", rawStderr: "읽기 전용 노드 실행 중 격리 작업방(추적 파일·새 파일·HEAD) 변경 감지" };
-        }
-        if (signal?.aborted) return cancelNode();
-        // 워커 완료 주장은 무조건 불신(reported_done) -> 실물 검문소 진입
-        st.status = "reported_done";
-        let verifyFailure = null;
-        let currentTree = "";
+            if (workerRes.resumedFallback) {
+              emit("SessionResumeFallback", { nodeId, runner: st.assignment.runner, reason: workerRes.fallbackReason || "resume_failed" });
+            }
+            if (workerRes.sessionRef?.id) {
+              st.lastSessionRef = workerRes.sessionRef;
+              recordSession(nodeId, workerRes.sessionRef);
+            }
 
-        if (!workerRes.ok) {
-          verifyFailure = { failureKind: workerRes.failureKind || "worker_failed", error: workerRes.rawStderr || workerRes.output || "작업원 실행 실패" };
-        } else if (hasWrite) {
-          // 1. 쓰기 범위 밖 수정 폐기·적발 및 보호 점검 파일 차단
-          const scopeAudit = await inspectAndScrubWorktreeScope({
-            worktreePath: currentWorktree.worktreePath,
-            baseSha: nodeBaseSha,
-            writeScope: node.writeScope,
-            protectedTests,
-            allowTestMutation: Boolean(node.allowTestMutation),
-            discardOutOfScope: true,
-            env,
-          });
-          st.discardedOutOfScope = [...(st.discardedOutOfScope ?? []), ...scopeAudit.discarded];
-          if (scopeAudit.hasProtectedViolation) {
-            verifyFailure = { failureKind: "reward_hacking_detected", error: `보호 점검 파일 무단 수정 적발: ${scopeAudit.protectedTouched.join(", ")}` };
-          } else if (scopeAudit.hasScopeViolation && node.strictScopeReject !== false) {
-            verifyFailure = { failureKind: "scope_violation", error: `허용 쓰기 범위 밖 파일 수정 폐기됨: ${scopeAudit.outOfScope.join(", ")}` };
-          }
+            if (restartEntry.restartRequested && !effectiveSignal.aborted) {
+              // 방향 전환으로 인한 재시작: 시도 횟수 차감하지 않고 초기 상태로 재실행
+              st.attempts = Math.max(0, st.attempts - 1);
+              nextAttemptMode = "new";
+              continue;
+            }
 
-          // 2. genius-harness verify 실물 검문 (tree_pre==tree_post, 눈속임 탐지, RevertProof, 오염 시 즉시 원복)
-          if (!verifyFailure && node.verifyCmd) {
-            const cleanBaseTreeRes = await runGitIsolated(currentWorktree.worktreePath, ["rev-parse", `${nodeBaseSha}^{tree}`], { env });
-            const cleanBaseTree = cleanBaseTreeRes.ok ? cleanBaseTreeRes.stdout.trim() : "";
-            const nBin = resolveNativeHarnessBinary(env);
-            if (nBin.available) {
-              const nv = await runNativeVerifyAsync({
-                cwd: currentWorktree.worktreePath,
-                commands: [node.verifyCmd],
-                baseRef: nodeBaseSha,
-                writeScope: node.writeScope,
-                protectedTests,
-                allowTestMutation: Boolean(node.allowTestMutation),
-                allowUnstructured: true,
-                restoreOnContaminate: cleanBaseTree,
-                dataDir,
-                env,
-                signal,
+            if (!workerRes.ok && workerRes.failureKind === "safety_filter_false_positive" && st.assignment.model === "gpt-6.3-astra") {
+              const bypass = assignModelForNode({
+                category: node.category || "ultrabrain",
+                role: node.role || "build",
+                prompt: node.prompt,
+                estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
+                confidentialMode: node.confidentialMode ?? confidentialMode,
+                securityFilterBypass: true,
+                availableRunners: plan.availableRunners,
+                quotaStatus,
               });
-              st.nativeReceipt = nv.nativeReceipt ?? null;
-              if (!nv.skipped && !nv.passed) {
-                // 기준선에 이미 있던 동일 실패 시그니처인지 확인(보안·눈속임·Exit 86은 절대 면제 불가)
-                const isExemptBaseline = nv.failureKind === "verify_command_failed" && isBaselineFailure(nv.error, baseline.signatures);
-                if (!isExemptBaseline) {
-                  verifyFailure = { failureKind: nv.failureKind || "verify_command_failed", error: nv.error || "네이티브 실물 검증 실패" };
+              st.assignment = bypass;
+              emit("ModelFallback", { nodeId, reason: "safety_filter_false_positive", nextModel: bypass.model, nextEffort: bypass.effort });
+              const bypassDirective = buildWorkerDirectivePrompt({
+                node, assignment: bypass, runGoal: goal, worktreeDir: execDir, handoffReadPaths, handoffWritePath: st.handoffPath, repairBrief, steeringNotes: steeringNotesForNode(nodeId), env,
+              });
+              const bypassSession = isConf ? { mode: "none" } : { mode: "new", id: randomUUID(), dir: bypass.runner === "pi" ? nodeSessionDir : null };
+              lastAttemptModel = bypass.model;
+              lastAttemptRunner = bypass.runner;
+              workerRes = await runExternalWorker({
+                runner: bypass.runner,
+                model: bypass.model,
+                effort: bypass.effort,
+                prompt: bypassDirective,
+                cwd: execDir,
+                runId,
+                nodeId,
+                tmpDir: nodeTmpDir,
+                readOnly: !hasWrite,
+                session: bypassSession,
+                signal: nodeSignal,
+                env,
+                customExecutor,
+              });
+              if (workerRes.sessionRef?.id) {
+                st.lastSessionRef = workerRes.sessionRef;
+                recordSession(nodeId, workerRes.sessionRef);
+              }
+            }
+
+            // 일시적 공급자 오류(429/503/실행기 미설치) -> 예비 체인 다음 후보로 노드 경계 전환
+            if (!workerRes.ok && ["provider_rate_limit", "provider_transient", "runner_unavailable"].includes(workerRes.failureKind)) {
+              for (const fb of st.assignment.fallbacks ?? []) {
+                if (st.assignment.nodeBoundaryImmutable && currentWorktree) {
+                  await cleanupSiblingWorktree({ repoRoot: absRepo, runId, nodeId, worktreePath: currentWorktree.worktreePath, dataDir, env });
+                  st.attempts++;
+                  currentWorktree = await provisionSiblingWorktree({ repoRoot: absRepo, runId, nodeId, baseSha: nodeBaseSha, attempt: st.attempts, dataDir, env });
+                  st.worktreePath = currentWorktree.worktreePath;
+                  emit("NodeBoundaryFallback", { nodeId, from: `${st.assignment.model}:${st.assignment.effort}`, to: `${fb.model}:${fb.effort}` });
+                }
+                st.assignment = { ...fb, fallbacks: [] };
+                const fbDir = currentWorktree.worktreePath;
+                const fbDirective = buildWorkerDirectivePrompt({
+                  node, assignment: st.assignment, runGoal: goal, worktreeDir: fbDir, handoffReadPaths, handoffWritePath: st.handoffPath, repairBrief, steeringNotes: steeringNotesForNode(nodeId), env,
+                });
+                const fbSession = isConf ? { mode: "none" } : { mode: "new", id: randomUUID(), dir: fb.runner === "pi" ? nodeSessionDir : null };
+                lastAttemptModel = fb.model;
+                lastAttemptRunner = fb.runner;
+                workerRes = await runExternalWorker({
+                  runner: fb.runner,
+                  model: fb.model,
+                  effort: fb.effort,
+                  prompt: fbDirective,
+                  cwd: fbDir,
+                  runId,
+                  nodeId,
+                  tmpDir: currentWorktree?.tmpDir || nodeTmpDir,
+                  readOnly: !hasWrite,
+                  session: fbSession,
+                  signal: nodeSignal,
+                  env,
+                  customExecutor,
+                });
+                if (workerRes.sessionRef?.id) {
+                  st.lastSessionRef = workerRes.sessionRef;
+                  recordSession(nodeId, workerRes.sessionRef);
+                }
+                if (workerRes.ok) break;
+              }
+            }
+          } finally {
+            effectiveSignal.removeEventListener("abort", onRunAbort);
+            nodeRestartControllers.delete(nodeId);
+          }
+
+          if (!hasWrite && await snapshotLiveRepo(currentWorktree.worktreePath, env) !== roSnapBefore) {
+            workerRes = { ok: false, failureKind: "read_only_write_detected", rawStderr: "읽기 전용 노드 실행 중 격리 작업방(추적 파일·새 파일·HEAD) 변경 감지" };
+          }
+          drainControls();
+          if (effectiveSignal.aborted) return cancelNode();
+          // 워커 완료 주장은 무조건 불신(reported_done) -> 실물 검문소 진입
+          st.status = "reported_done";
+          let verifyFailure = null;
+          let currentTree = "";
+          let nodeGatePassed = false;
+
+          if (!workerRes.ok) {
+            verifyFailure = { failureKind: workerRes.failureKind || "worker_failed", error: workerRes.rawStderr || workerRes.output || "작업원 실행 실패" };
+          } else if (hasWrite) {
+            const scopeAudit = await inspectAndScrubWorktreeScope({
+              worktreePath: currentWorktree.worktreePath,
+              baseSha: nodeBaseSha,
+              writeScope: node.writeScope,
+              protectedTests,
+              allowTestMutation: Boolean(node.allowTestMutation),
+              discardOutOfScope: true,
+              env,
+            });
+            st.discardedOutOfScope = [...(st.discardedOutOfScope ?? []), ...scopeAudit.discarded];
+            if (scopeAudit.hasProtectedViolation) {
+              verifyFailure = { failureKind: "reward_hacking_detected", error: `보호 점검 파일 무단 수정 적발: ${scopeAudit.protectedTouched.join(", ")}` };
+            } else if (scopeAudit.hasScopeViolation && node.strictScopeReject !== false) {
+              verifyFailure = { failureKind: "scope_violation", error: `허용 쓰기 범위 밖 파일 수정 폐기됨: ${scopeAudit.outOfScope.join(", ")}` };
+            }
+
+            if (!verifyFailure && node.verifyCmd) {
+              const cleanBaseTreeRes = await runGitIsolated(currentWorktree.worktreePath, ["rev-parse", `${nodeBaseSha}^{tree}`], { env });
+              const cleanBaseTree = cleanBaseTreeRes.ok ? cleanBaseTreeRes.stdout.trim() : "";
+              const nBin = resolveNativeHarnessBinary(env);
+              if (nBin.available) {
+                const nv = await runNativeVerifyAsync({
+                  cwd: currentWorktree.worktreePath,
+                  commands: [node.verifyCmd],
+                  baseRef: nodeBaseSha,
+                  writeScope: node.writeScope,
+                  protectedTests,
+                  allowTestMutation: Boolean(node.allowTestMutation),
+                  allowUnstructured: true,
+                  restoreOnContaminate: cleanBaseTree,
+                  dataDir,
+                  env,
+                  signal: effectiveSignal,
+                });
+                st.nativeReceipt = nv.nativeReceipt ?? null;
+                if (!nv.skipped && !nv.passed) {
+                  const isExemptBaseline = nv.failureKind === "verify_command_failed" && isBaselineFailure(nv.error, baseline.signatures);
+                  if (!isExemptBaseline) {
+                    verifyFailure = { failureKind: nv.failureKind || "verify_command_failed", error: nv.error || "네이티브 실물 검증 실패" };
+                  } else {
+                    nodeGatePassed = true;
+                  }
+                } else {
+                  nodeGatePassed = true;
+                }
+              } else {
+                const fb = await runBuiltinFallbackVerifyAsync({
+                  worktreePath: currentWorktree.worktreePath,
+                  verifyCmd: node.verifyCmd,
+                  baseSha: nodeBaseSha,
+                  baselineSignatures: baseline.signatures,
+                  env,
+                  signal: effectiveSignal,
+                });
+                if (!fb.passed) {
+                  verifyFailure = { failureKind: fb.failureKind || "verify_command_failed", error: fb.error || "내장 실물 검증 실패" };
+                } else {
+                  nodeGatePassed = true;
                 }
               }
-            } else {
-              const fb = await runBuiltinFallbackVerifyAsync({
-                worktreePath: currentWorktree.worktreePath,
-                verifyCmd: node.verifyCmd,
-                baseSha: nodeBaseSha,
-                baselineSignatures: baseline.signatures,
-                env,
-                signal,
-              });
-              if (!fb.passed) {
-                verifyFailure = { failureKind: fb.failureKind || "verify_command_failed", error: fb.error || "내장 실물 검증 실패" };
-              }
+            }
+
+            if (currentWorktree?.worktreePath && existsSync(currentWorktree.worktreePath)) {
+              const stOut = (await runGitIsolated(currentWorktree.worktreePath, ["status", "--porcelain"], { env })).stdout;
+              const dfOut = (await runGitIsolated(currentWorktree.worktreePath, ["diff", nodeBaseSha], { env })).stdout;
+              currentTree = sha256(`${stOut}\n---\n${dfOut}`);
+            }
+          } else if (node.verifyCmd) {
+            const childEnv = cleanGitEnv(env);
+            delete childEnv.NODE_TEST_CONTEXT;
+            const cmdRes = await runSubprocessAsync("sh", ["-c", node.verifyCmd], { cwd: currentWorktree.worktreePath, env: childEnv, timeout: 120_000, signal: effectiveSignal });
+            if (cmdRes.error || cmdRes.signal || cmdRes.status !== 0) {
+              verifyFailure = { failureKind: "verify_command_failed", error: (cmdRes.stderr || cmdRes.stdout || `exit=${cmdRes.status}`).slice(0, 600) };
             }
           }
 
-          // 현재 작업방 트리 지문 기록(진동 탐지용)
-          if (currentWorktree?.worktreePath && existsSync(currentWorktree.worktreePath)) {
-            const stOut = (await runGitIsolated(currentWorktree.worktreePath, ["status", "--porcelain"], { env })).stdout;
-            const dfOut = (await runGitIsolated(currentWorktree.worktreePath, ["diff", nodeBaseSha], { env })).stdout;
-            currentTree = sha256(`${stOut}\n---\n${dfOut}`);
-          }
-        } else if (node.verifyCmd) {
-          // 읽기/검증 노드 자체 verifyCmd 실행
-          const childEnv = cleanGitEnv(env);
-          delete childEnv.NODE_TEST_CONTEXT;
-          const cmdRes = await runSubprocessAsync("sh", ["-c", node.verifyCmd], { cwd: execDir, env: childEnv, timeout: 120_000, signal });
-          if (cmdRes.error || cmdRes.signal || cmdRes.status !== 0) {
-            verifyFailure = { failureKind: "verify_command_failed", error: (cmdRes.stderr || cmdRes.stdout || `exit=${cmdRes.status}`).slice(0, 600) };
-          }
-        }
+          if (!verifyFailure) {
+            const handoffText = existsSync(st.handoffPath)
+              ? readFileSync(st.handoffPath, "utf8")
+              : `# Node ${nodeId} Handoff\n\n- Model: ${st.assignment.model} (${st.assignment.effort})\n- Runner: ${st.assignment.runner}\n\n${workerRes.output || "완료"}\n`;
+            writeFileAtomic(st.handoffPath, handoffText, 0o600);
+            st.outputDigest = sha256(handoffText);
+            st.output = workerRes.output;
 
-        if (!verifyFailure) {
-          // 핸드오프 요약 보존
-          const handoffText = existsSync(st.handoffPath)
-            ? readFileSync(st.handoffPath, "utf8")
-            : `# Node ${nodeId} Handoff\n\n- Model: ${st.assignment.model} (${st.assignment.effort})\n- Runner: ${st.assignment.runner}\n\n${workerRes.output || "완료"}\n`;
-          writeFileAtomic(st.handoffPath, handoffText, 0o600);
-          st.outputDigest = sha256(handoffText);
-          st.output = workerRes.output;
+            if (hasWrite) {
+              const sealed = await sealWorktreeToCommit({
+                repoRoot: absRepo,
+                worktreePath: currentWorktree.worktreePath,
+                baseSha: nodeBaseSha,
+                runId,
+                nodeId,
+                tmpDir: currentWorktree.tmpDir,
+                env,
+              });
+              st.sealedCommit = sealed.commitOid;
+              st.changedFiles = sealed.changedFiles;
 
-          if (hasWrite) {
-            // 비공개 인덱스 봉인 -> 단일 직렬 합류 창구 통과
-            const sealed = await sealWorktreeToCommit({
-              repoRoot: absRepo,
-              worktreePath: currentWorktree.worktreePath,
-              baseSha: nodeBaseSha,
-              runId,
-              nodeId,
-              tmpDir: currentWorktree.tmpDir,
-              env,
-            });
-            st.sealedCommit = sealed.commitOid;
-            st.changedFiles = sealed.changedFiles;
-
-            const merged = await mergeQueue.integrateNode({
-              nodeId,
-              nodeBaseSha,
-              nodeCommit: sealed.commitOid,
-              changedFiles: sealed.changedFiles,
-              verifyCmd: node.integrationVerifyCmd || integrationVerifyCmd,
-            });
-            if (!merged.ok) {
-              verifyFailure = { failureKind: merged.code || "merge_failed", error: merged.error || `병합 충돌: ${(merged.conflicts ?? []).join(", ")}` };
+              // 직행(direct_single)에서 출발 지점이 그대로이고 이미 노드 검문을 통과했으면 합류 창구 재검증 생략
+              const skipDirectReverify = plan.mode === "direct_single" && nodeBaseSha === mergeQueue.acceptedTip && nodeGatePassed;
+              const merged = await mergeQueue.integrateNode({
+                nodeId,
+                nodeBaseSha,
+                nodeCommit: sealed.commitOid,
+                changedFiles: sealed.changedFiles,
+                verifyCmd: skipDirectReverify ? "" : (node.integrationVerifyCmd || integrationVerifyCmd),
+              });
+              if (!merged.ok) {
+                verifyFailure = { failureKind: merged.code || "merge_failed", error: merged.error || `병합 충돌: ${(merged.conflicts ?? []).join(", ")}` };
+              } else {
+                const cleanRes = await cleanupSiblingWorktree({
+                  repoRoot: absRepo,
+                  runId,
+                  nodeId,
+                  worktreePath: currentWorktree.worktreePath,
+                  extraArtifacts: {
+                    "handoff.md": handoffText,
+                    "receipt.json": { nodeId, assignment: st.assignment, sealedCommit: sealed.commitOid, acceptedTip: merged.acceptedTip, nativeReceipt: st.nativeReceipt ?? null, discardedOutOfScope: st.discardedOutOfScope ?? [] },
+                  },
+                  dataDir,
+                  env,
+                });
+                st.archiveDir = cleanRes.archived.archiveDir;
+                currentWorktree = null;
+                st.status = "merged";
+                st.timeline.finishedAtMs = Date.now();
+                emit("NodeMerged", { nodeId, acceptedTip: merged.acceptedTip, changedFiles: sealed.changedFiles });
+                persistState();
+                emitHeartbeat();
+                return { ok: true, nodeId };
+              }
             } else {
-              // 정리 직전 중앙 보관 폴더로 아티팩트·요약 먼저 회수 후 임시 작업방 제거
-              const cleanRes = await cleanupSiblingWorktree({
+              const cleanRo = await cleanupSiblingWorktree({
                 repoRoot: absRepo,
                 runId,
                 nodeId,
                 worktreePath: currentWorktree.worktreePath,
-                extraArtifacts: {
-                  "handoff.md": handoffText,
-                  "receipt.json": { nodeId, assignment: st.assignment, sealedCommit: sealed.commitOid, acceptedTip: merged.acceptedTip, nativeReceipt: st.nativeReceipt ?? null, discardedOutOfScope: st.discardedOutOfScope ?? [] },
-                },
+                extraArtifacts: { "handoff.md": handoffText, "result.json": { nodeId, assignment: st.assignment, outputDigest: st.outputDigest } },
                 dataDir,
                 env,
               });
-              st.archiveDir = cleanRes.archived.archiveDir;
+              st.archiveDir = cleanRo.archived.archiveDir;
               currentWorktree = null;
-              st.status = "merged";
+              st.status = "accepted";
               st.timeline.finishedAtMs = Date.now();
-              emit("NodeMerged", { nodeId, acceptedTip: merged.acceptedTip, changedFiles: sealed.changedFiles });
+              emit("NodeAccepted", { nodeId, outputDigest: st.outputDigest });
               persistState();
+              emitHeartbeat();
               return { ok: true, nodeId };
             }
-          } else {
-            const cleanRo = await cleanupSiblingWorktree({
-              repoRoot: absRepo,
-              runId,
-              nodeId,
-              worktreePath: currentWorktree.worktreePath,
-              extraArtifacts: { "handoff.md": handoffText, "result.json": { nodeId, assignment: st.assignment, outputDigest: st.outputDigest } },
-              dataDir,
-              env,
-            });
-            st.archiveDir = cleanRo.archived.archiveDir;
-            currentWorktree = null;
-            st.status = "accepted";
+          }
+
+          // --- 실패 처리: 제자리 수리 대 새 출발 복구(Clean-Slate Discard) + 최대 4단 단조 모델 승격 ---
+          const decision = decideRepairStrategy({
+            failureKind: verifyFailure.failureKind,
+            errorText: verifyFailure.error,
+            currentTree,
+            treeHistory: st.treeHistory,
+            sigCounts: st.sigCounts,
+            repairRound: st.repairRound,
+            maxRepairRounds: verifyFailure.failureKind === "read_only_write_detected" ? 0 : maxRepairRounds,
+            originalGoal: node.prompt || goal,
+          });
+          st.sigCounts[decision.signature.hash] = decision.nextSigCount;
+          if (currentTree) st.treeHistory.push(currentTree);
+          st.repairHistory = [...(st.repairHistory ?? []), {
+            round: st.repairRound + 1,
+            action: decision.action,
+            reason: decision.reason,
+            failureKind: verifyFailure.failureKind,
+            rootCause: decision.rootCause,
+            modelBefore: st.assignment.model,
+          }];
+
+          if (decision.action === "escalate") {
+            st.status = "failed";
+            st.error = verifyFailure.error;
             st.timeline.finishedAtMs = Date.now();
-            emit("NodeAccepted", { nodeId, outputDigest: st.outputDigest });
+            if (currentWorktree) {
+              await cleanupSiblingWorktree({
+                repoRoot: absRepo,
+                runId,
+                nodeId,
+                worktreePath: currentWorktree.worktreePath,
+                extraArtifacts: { "failure.json": { nodeId, error: verifyFailure.error, repairHistory: st.repairHistory } },
+                dataDir,
+                env,
+              });
+              currentWorktree = null;
+            }
+            emit("NodeFailed", { nodeId, error: verifyFailure.error, repairRounds: st.repairRound });
             persistState();
-            return { ok: true, nodeId };
+            return { ok: false, nodeId, error: verifyFailure.error };
           }
-        }
 
-        // --- 실패 처리: 제자리 수리 대 새 출발 복구(Clean-Slate Discard) + 최대 4단 단조 모델 승격 ---
-        const decision = decideRepairStrategy({
-          failureKind: verifyFailure.failureKind,
-          errorText: verifyFailure.error,
-          currentTree,
-          treeHistory: st.treeHistory,
-          sigCounts: st.sigCounts,
-          repairRound: st.repairRound,
-          maxRepairRounds: verifyFailure.failureKind === "read_only_write_detected" ? 0 : maxRepairRounds,
-          originalGoal: node.prompt || goal,
-        });
-        st.sigCounts[decision.signature.hash] = decision.nextSigCount;
-        if (currentTree) st.treeHistory.push(currentTree);
-        st.repairHistory = [...(st.repairHistory ?? []), {
-          round: st.repairRound + 1,
-          action: decision.action,
-          reason: decision.reason,
-          failureKind: verifyFailure.failureKind,
-          rootCause: decision.rootCause,
-          modelBefore: st.assignment.model,
-        }];
+          st.repairRound++;
+          repairBrief = decision.prompt;
 
-        if (decision.action === "escalate") {
-          st.status = "failed";
-          st.error = verifyFailure.error;
-          st.timeline.finishedAtMs = Date.now();
-          if (currentWorktree) {
-            await cleanupSiblingWorktree({
-              repoRoot: absRepo,
-              runId,
-              nodeId,
-              worktreePath: currentWorktree.worktreePath,
-              extraArtifacts: { "failure.json": { nodeId, error: verifyFailure.error, repairHistory: st.repairHistory } },
-              dataDir,
-              env,
+          if (decision.action === "clean_slate") {
+            nextAttemptMode = "new";
+            st.lastSessionRef = null;
+            if (currentWorktree) {
+              await cleanupSiblingWorktree({
+                repoRoot: absRepo,
+                runId,
+                nodeId,
+                worktreePath: currentWorktree.worktreePath,
+                extraArtifacts: { [`discard-r${st.repairRound}.json`]: { reason: decision.reason, rootCause: decision.rootCause } },
+                dataDir,
+                env,
+              });
+              currentWorktree = null;
+            }
+            st.escalationStep = Math.min(4, (st.escalationStep ?? 0) + 1);
+            const nextAssign = escalateAssignment(st.assignment, {
+              availableRunners: plan.availableRunners,
+              quotaStatus,
+              confidentialMode,
+              estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
+              prompt: node.prompt || goal,
             });
-            currentWorktree = null;
+            st.assignment = nextAssign;
+            emit("NodeCleanSlateReset", {
+              nodeId,
+              round: st.repairRound,
+              reason: decision.reason,
+              escalatedTo: `${nextAssign.model}:${nextAssign.effort}`,
+              rootCauseLen: decision.rootCause.length,
+            });
+          } else {
+            nextAttemptMode = "resume";
+            emit("NodeInPlaceRepair", { nodeId, round: st.repairRound, reason: decision.reason });
           }
-          emit("NodeFailed", { nodeId, error: verifyFailure.error, repairRounds: st.repairRound });
           persistState();
-          return { ok: false, nodeId, error: verifyFailure.error };
         }
+      } finally {
+        if (currentWorktree) {
+          try {
+            await cleanupSiblingWorktree({ repoRoot: absRepo, runId, nodeId, worktreePath: currentWorktree.worktreePath, dataDir, env });
+          } catch {}
+        }
+      }
+    };
 
-        st.repairRound++;
-        repairBrief = decision.prompt;
+    const runExecutionWave = async () => {
+      rebuildGraphIndices();
+      for (const n of graphNodes) {
+        const st = nodeStates[n.id];
+        if (st.status === "merged" || st.status === "accepted") {
+          for (const childId of dependents.get(n.id) ?? []) {
+            inDegree.set(childId, Math.max(0, (inDegree.get(childId) ?? 1) - 1));
+          }
+        }
+      }
 
-        if (decision.action === "clean_slate") {
-          // 오염된 임시 작업방과 대화를 즉시 폐기하고 깨끗한 초기 상태에서 새 출발 복구
-          if (currentWorktree) {
-            await cleanupSiblingWorktree({
+      const readyQueue = [];
+      const pushReady = (id) => {
+        if (nodeStates[id].status !== "pending") return;
+        nodeStates[id].status = "ready";
+        readyQueue.push(id);
+        readyQueue.sort((a, b) => (cpWeight.get(b) - cpWeight.get(a)) || a.localeCompare(b));
+      };
+      for (const n of graphNodes) {
+        if (nodeStates[n.id].status === "pending" && (inDegree.get(n.id) ?? 0) === 0) pushReady(n.id);
+      }
+
+      const pool = new ConcurrencyPool(globalConcurrency, runnerConcurrency);
+      const runningPromises = new Set();
+
+      await new Promise((resolveLoop) => {
+        const pump = () => {
+          drainControls();
+          let launched = true;
+          while (launched && !effectiveSignal.aborted) {
+            launched = false;
+            for (let i = 0; i < readyQueue.length; i++) {
+              const nid = readyQueue[i];
+              const runner = nodeStates[nid].assignment.runner;
+              if (!pool.canAcquire(runner)) continue;
+              readyQueue.splice(i, 1);
+              pool.acquire(runner);
+              launched = true;
+              const p = executeSingleNode(nid).then((res) => {
+                pool.release(runner);
+                runningPromises.delete(p);
+                drainControls();
+                if (res.ok) {
+                  for (const childId of dependents.get(nid) ?? []) {
+                    const nxtDeg = Math.max(0, (inDegree.get(childId) ?? 1) - 1);
+                    inDegree.set(childId, nxtDeg);
+                    if (nxtDeg === 0 && nodeStates[childId].status === "pending") {
+                      pushReady(childId);
+                    }
+                  }
+                } else if (!res.cancelled) {
+                  markDescendantsSkipped(nid);
+                }
+                pump();
+              }).catch((err) => {
+                pool.release(runner);
+                runningPromises.delete(p);
+                nodeStates[nid].status = "failed";
+                nodeStates[nid].error = String(err?.message ?? err);
+                markDescendantsSkipped(nid);
+                pump();
+              });
+              runningPromises.add(p);
+              break;
+            }
+          }
+          if (runningPromises.size === 0 && (readyQueue.length === 0 || effectiveSignal.aborted)) {
+            resolveLoop();
+          }
+        };
+        pump();
+      });
+
+      if (effectiveSignal.aborted) {
+        for (const st of Object.values(nodeStates)) {
+          if (st.status === "pending" || st.status === "ready") st.status = "cancelled";
+        }
+      }
+    };
+
+    const appendDynamicNodes = (newNodes) => {
+      for (const n of newNodes) {
+        graphNodes.push(n);
+        nodeStates[n.id] = createInitialNodeState(n);
+      }
+      state.definitionNodes = graphNodes;
+      rebuildGraphIndices();
+      persistState();
+    };
+
+    const removeReviewWorktree = async (wtPath) => {
+      if (!wtPath) return;
+      try {
+        await runGitIsolated(absRepo, ["worktree", "unlock", wtPath], { env });
+        await runGitIsolated(absRepo, ["worktree", "remove", "--force", wtPath], { env });
+        rmSync(wtPath, { recursive: true, force: true });
+      } catch {}
+    };
+
+    const treeOidOfCommit = async (commitSha) => {
+      const r = await runGitIsolated(absRepo, ["rev-parse", `${commitSha}^{tree}`], { env });
+      return r.ok ? r.stdout.trim() : commitSha;
+    };
+
+    // --- 외부 상태 기계 루프 ---
+    let finalReason = "completed";
+    let prevWaveTip = null;
+    let prevWaveTree = null;
+    let waveKind = "initial"; // "initial" | "extend" | "repair"
+
+    while (state.phase !== "done") {
+      drainControls();
+      if (cancelRequested && state.phase !== "landing") {
+        const nxt = nextPhase(state, { cancelled: true });
+        finalReason = nxt.reason;
+        transitionPhase(nxt.phase, nxt.reason);
+        break;
+      }
+
+      if (state.phase === "executing") {
+        await runExecutionWave();
+        drainControls();
+        if (effectiveSignal.aborted || cancelRequested) {
+          const nxt = nextPhase(state, { cancelled: true });
+          finalReason = nxt.reason;
+          transitionPhase(nxt.phase, nxt.reason);
+          break;
+        }
+        const failed = Object.values(nodeStates).filter((n) => n.status === "failed");
+        if (failed.length > 0) {
+          const nxt = nextPhase(state, { hasFailedNode: true });
+          finalReason = nxt.reason;
+          transitionPhase(nxt.phase, nxt.reason);
+          break;
+        }
+        // 수리 또는 연장 한 바퀴 뒤 acceptedTip(또는 트리)이 전혀 변하지 않았으면 no_progress 중단
+        if (waveKind !== "initial" && prevWaveTip) {
+          const curTreeOid = await treeOidOfCommit(mergeQueue.acceptedTip);
+          if (mergeQueue.acceptedTip === prevWaveTip || (prevWaveTree && curTreeOid === prevWaveTree)) {
+            stalledReason = "no_progress";
+            emit("RunStalled", { reason: "no_progress", waveKind, acceptedTip: mergeQueue.acceptedTip });
+            finalReason = waveKind === "extend" ? "criteria_unmet" : "review_rejected";
+            transitionPhase("done", "no_progress");
+            break;
+          }
+        }
+        const nxt = nextPhase(state, { hasFailedNode: false, hasCriteria: normCriteria.length > 0 });
+        transitionPhase(nxt.phase, nxt.reason);
+        continue;
+      }
+
+      if (state.phase === "checking_criteria") {
+        const critRound = state.criteriaResults.length;
+        const critWt = await provisionReviewWorktree(absRepo, runId, mergeQueue.acceptedTip, `c${critRound + 1}`, { env });
+        try {
+          const cmdResults = await runCriteriaChecks({ criteria: normCriteria, worktree: critWt.path, env });
+          const needsModelCheck = normCriteria.some((c) => !c.check);
+          let parsedResults = normCriteria.map((c) => ({ id: c.id, text: c.text, status: "unchecked", evidence: null, missingWork: "" }));
+          if (needsModelCheck) {
+            const critInput = await buildReviewInput({
               repoRoot: absRepo,
-              runId,
-              nodeId,
-              worktreePath: currentWorktree.worktreePath,
-              extraArtifacts: { [`discard-r${st.repairRound}.json`]: { reason: decision.reason, rootCause: decision.rootCause } },
-              dataDir,
+              runDir: paths.dir,
+              baseSha,
+              prevTip: "",
+              acceptedTip: mergeQueue.acceptedTip,
+              round: Math.max(1, critRound + 1),
+              reviewWorktree: critWt.path,
+              inlineBytes: REVIEW_LIMITS.inlineBytesDefault,
               env,
             });
-            currentWorktree = null;
+            const prompt = renderCriteriaPrompt({ goal, criteria: normCriteria, commandResults: cmdResults, reviewInput: critInput });
+            if (typeof criteriaExecutor === "function") {
+              const raw = await criteriaExecutor({ criteria: normCriteria, commandResults: cmdResults, cwd: critWt.path, worktree: critWt.path, prompt, round: critRound, reviewInput: critInput });
+              parsedResults = typeof raw === "string"
+                ? parseCriteriaOutput(raw, normCriteria)
+                : (Array.isArray(raw?.results) ? raw.results : parseCriteriaOutput(JSON.stringify(raw ?? {}), normCriteria));
+            } else if (customExecutor === null) {
+              const producers = Object.values(nodeStates).filter((n) => (n.changedFiles?.length ?? 0) > 0).map((n) => n.assignment);
+              const revPick = selectCrossFamilyReviewers(producers, { availableRunners: plan.availableRunners, quotaStatus, confidentialMode });
+              const r = await runExternalWorker({
+                runner: revPick.deep.runner,
+                model: revPick.deep.model,
+                effort: revPick.deep.effort,
+                prompt,
+                cwd: critWt.path,
+                runId,
+                nodeId: `criteria-r${critRound}`,
+                readOnly: true,
+                signal: effectiveSignal,
+                env,
+              });
+              if (r.ok) parsedResults = parseCriteriaOutput(r.output || "", normCriteria);
+            }
           }
-          // 최대 4단계 단조 모델 승격
-          st.escalationStep = Math.min(4, (st.escalationStep ?? 0) + 1);
-          const nextAssign = escalateAssignment(st.assignment, {
+          const verifyCitation = (ev) => {
+            if (!ev || typeof ev !== "object" || !ev.path) return false;
+            const checked = verifyFindings(critWt.path, [{
+              path: ev.path,
+              startLine: ev.startLine,
+              endLine: ev.endLine ?? ev.startLine,
+              quote: ev.quote,
+            }]);
+            return checked[0]?.evidenceVerified === true;
+          };
+          const settled = settleCriteria(parsedResults, verifyCitation, cmdResults);
+          lastCriteriaSummary = {
+            met: settled.met.map((x) => x.id),
+            unmet: settled.unmet.map((x) => x.id),
+            unchecked: settled.unchecked.map((x) => x.id),
+            unmetItems: settled.unmet,
+          };
+          state.criteriaResults.push({
+            round: critRound,
+            tip: mergeQueue.acceptedTip,
+            results: settled.all,
+          });
+          emit("CriteriaChecked", {
+            round: critRound,
+            met: lastCriteriaSummary.met,
+            unmet: lastCriteriaSummary.unmet,
+            unchecked: lastCriteriaSummary.unchecked,
+          });
+          persistState();
+          const nxt = nextPhase(state, { hasUnmet: settled.unmet.length > 0 });
+          if (nxt.phase === "done") finalReason = nxt.reason;
+          transitionPhase(nxt.phase, nxt.reason);
+        } finally {
+          await removeReviewWorktree(critWt.path);
+        }
+        continue;
+      }
+
+      if (state.phase === "extending") {
+        const nextRound = state.rounds.extend + 1;
+        const extPlan = planExtension({
+          unmet: lastCriteriaSummary.unmetItems ?? [],
+          nodes: graphNodes,
+          round: nextRound,
+          extendScope,
+          goal,
+        });
+        if (!extPlan.nodes.length) {
+          finalReason = "criteria_unmet";
+          transitionPhase("done", "criteria_unmet");
+          break;
+        }
+        prevWaveTip = mergeQueue.acceptedTip;
+        prevWaveTree = await treeOidOfCommit(prevWaveTip);
+        waveKind = "extend";
+        state.rounds.extend++;
+        state.rounds.outer++;
+        appendDynamicNodes(extPlan.nodes);
+        emit("RunExtended", {
+          round: nextRound,
+          nodeIds: extPlan.nodes.map((n) => n.id),
+          criteriaIds: [...new Set(extPlan.nodes.flatMap((n) => n.criteriaIds ?? []))],
+        });
+        const nxt = nextPhase(state, {});
+        transitionPhase(nxt.phase, nxt.reason);
+        continue;
+      }
+
+      if (state.phase === "reviewing") {
+        const allNodesArr = Object.values(nodeStates);
+        const allChangedFiles = [...new Set(allNodesArr.flatMap((n) => n.changedFiles ?? []))];
+        const isDirectAuto = plan.mode === "direct_single" && review === "auto" && !reviewExecutor;
+        const touchesSensitive = allChangedFiles.some((f) => isSensitivePath(f));
+        const shouldSkipReview = !enableCrossReview
+          || allChangedFiles.length === 0
+          || (!reviewExecutor && customExecutor !== null)
+          || (isDirectAuto && !touchesSensitive);
+
+        if (shouldSkipReview) {
+          const nxt = nextPhase(state, { verdict: "PASS" });
+          transitionPhase(nxt.phase, nxt.reason);
+          continue;
+        }
+
+        reviewRoundCounter++;
+        const reviewWt = await provisionReviewWorktree(absRepo, runId, mergeQueue.acceptedTip, reviewRoundCounter, { env });
+        try {
+          const producerAssignments = allNodesArr.filter((n) => (n.changedFiles?.length ?? 0) > 0).map((n) => n.assignment);
+          const rInput = await buildReviewInput({
+            repoRoot: absRepo,
+            runDir: paths.dir,
+            baseSha,
+            prevTip: reviewRoundCounter >= 2 ? (lastReviewTip || "") : "",
+            acceptedTip: mergeQueue.acceptedTip,
+            round: reviewRoundCounter,
+            reviewWorktree: reviewWt.path,
+            inlineBytes: REVIEW_LIMITS.inlineBytesDefault,
+            env,
+          });
+          const fullBytes = existsSync(rInput.fullDiffPath) ? Buffer.byteLength(readFileSync(rInput.fullDiffPath, "utf8"), "utf8") : 0;
+          emit("ReviewInputPrepared", {
+            round: reviewRoundCounter,
+            fullBytes,
+            inlineBytes: Buffer.byteLength(rInput.inlineText || "", "utf8"),
+            files: rInput.files.length,
+            truncatedFiles: rInput.files.filter((f) => f.truncated).length,
+          });
+
+          crossReview = await runCrossFamilyReviewGate({
+            repoRoot: absRepo,
+            runId,
+            producerAssignments,
+            diffSummary: rInput.stat,
+            changedFiles: allChangedFiles,
             availableRunners: plan.availableRunners,
             quotaStatus,
             confidentialMode,
-            estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
-            prompt: node.prompt || goal,
+            env,
+            reviewExecutor,
+            reviewWorktree: reviewWt.path,
+            reviewInput: rInput,
+            reviewRound: reviewRoundCounter,
+            previousFindings: prevReviewFindings,
+            reviewerSessions,
+            singleDeepOnly: isDirectAuto && touchesSensitive,
+            sessionsBaseDir: ctrlPaths.sessions,
+            signal: effectiveSignal,
+            steeringNotes: state.steering,
           });
-          st.assignment = nextAssign;
-          emit("NodeCleanSlateReset", {
-            nodeId,
-            round: st.repairRound,
-            reason: decision.reason,
-            escalatedTo: `${nextAssign.model}:${nextAssign.effort}`,
-            rootCauseLen: decision.rootCause.length,
-          });
-        } else {
-          // 단순 1회 실패: 제자리 수리 (Gemini 4 계열은 노드 내부 강도·모델 고정)
-          emit("NodeInPlaceRepair", { nodeId, round: st.repairRound, reason: decision.reason });
-        }
-        persistState();
-      }
-    } finally {
-      if (currentWorktree) {
-        try {
-          await cleanupSiblingWorktree({ repoRoot: absRepo, runId, nodeId, worktreePath: currentWorktree.worktreePath, dataDir, env });
-        } catch {}
-      }
-    }
-  };
-
-  // --- 동적 출발선 스케줄러 루프 (정적 웨이브 장벽 없음!) ---
-  await new Promise((resolveLoop) => {
-    const pump = () => {
-      let launched = true;
-      while (launched && !signal?.aborted) {
-        launched = false;
-        for (let i = 0; i < readyQueue.length; i++) {
-          const nid = readyQueue[i];
-          const runner = nodeStates[nid].assignment.runner;
-          if (!pool.canAcquire(runner)) continue;
-          readyQueue.splice(i, 1);
-          pool.acquire(runner);
-          launched = true;
-          const p = executeSingleNode(nid).then((res) => {
-            pool.release(runner);
-            runningPromises.delete(p);
-            if (res.ok) {
-              // 선행 노드가 합류하는 즉시 직계 후행 노드들의 inDegree 차감 -> 같은 틱에 즉시 출발!
-              for (const childId of dependents.get(nid) ?? []) {
-                const nxtDeg = Math.max(0, (inDegree.get(childId) ?? 1) - 1);
-                inDegree.set(childId, nxtDeg);
-                if (nxtDeg === 0 && nodeStates[childId].status === "pending") {
-                  pushReady(childId);
-                }
-              }
-            } else if (!res.cancelled) {
-              markDescendantsSkipped(nid);
+          if (crossReview.reviewerSessions) {
+            reviewerSessions = crossReview.reviewerSessions;
+            for (const [k, sref] of Object.entries(reviewerSessions)) {
+              recordSession(`review-${k}`, sref);
             }
-            pump();
-          }).catch((err) => {
-            pool.release(runner);
-            runningPromises.delete(p);
-            nodeStates[nid].status = "failed";
-            nodeStates[nid].error = String(err?.message ?? err);
-            markDescendantsSkipped(nid);
-            pump();
+          }
+          lastReviewTip = mergeQueue.acceptedTip;
+          const verifiedFindings = crossReview.verifiedFindings ?? (crossReview.verdict === "ISSUES" ? (crossReview.adoptedFindings ?? []) : []);
+          const unverifiedFindings = crossReview.unverifiedFindings ?? [];
+
+          state.review.rounds.push({
+            round: reviewRoundCounter - 1,
+            baseSha,
+            tip: mergeQueue.acceptedTip,
+            reviewers: [
+              crossReview.reviewers?.deep ? { model: crossReview.reviewers.deep.model, runner: crossReview.reviewers.deep.runner, verdict: crossReview.rounds?.at(-1)?.deep?.verdict ?? crossReview.verdict, sessionRef: reviewerSessions.deep ?? null } : null,
+              crossReview.reviewers?.wide && !(isDirectAuto && touchesSensitive) ? { model: crossReview.reviewers.wide.model, runner: crossReview.reviewers.wide.runner, verdict: crossReview.rounds?.at(-1)?.wide?.verdict ?? crossReview.verdict, sessionRef: reviewerSessions.wide ?? null } : null,
+            ].filter(Boolean),
+            verdict: crossReview.verdict,
+            verifiedFindings: verifiedFindings.map((f) => ({
+              id: f.id,
+              fingerprint: findingFingerprint(f),
+              path: f.path,
+              startLine: f.startLine,
+              endLine: f.endLine,
+              severity: f.severity,
+              summary: f.summary,
+            })),
+            unverifiedFindings,
           });
-          runningPromises.add(p);
+          emit("CrossFamilyReviewFinished", { verdict: crossReview.verdict, rounds: crossReview.rounds?.length ?? 1, reviewRound: reviewRoundCounter });
+          persistState();
+
+          const nxt = nextPhase(state, { verdict: crossReview.verdict });
+          if (nxt.phase === "done") finalReason = nxt.reason;
+          transitionPhase(nxt.phase, nxt.reason);
+        } finally {
+          await removeReviewWorktree(reviewWt.path);
+        }
+        continue;
+      }
+
+      if (state.phase === "repairing") {
+        const verifiedFindings = crossReview?.verifiedFindings ?? crossReview?.adoptedFindings ?? [];
+        const curFingerprints = new Set(verifiedFindings.map((f) => findingFingerprint(f)));
+        const hasRepeatedFinding = [...curFingerprints].some((fp) => prevReviewFingerprints.has(fp));
+        prevReviewFingerprints = curFingerprints;
+        prevReviewFindings = verifiedFindings;
+
+        const nextRepairRound = state.rounds.reviewRepair + 1;
+        const nodeSnapshots = Object.values(nodeStates).map((st) => ({
+          id: st.id,
+          category: st.category,
+          writeScope: st.writeScope,
+          changedFiles: st.changedFiles,
+          assignment: st.assignment,
+        }));
+        const repairNodes = planReviewRepairs({
+          verifiedFindings,
+          nodes: nodeSnapshots,
+          round: nextRepairRound,
+          protectedTests,
+        }).map((rn) => ({
+          ...rn,
+          // 같은 지적 지문이 2라운드 연속 확인되면 모델 승격 강제
+          escalationStep: hasRepeatedFinding ? Math.max(1, Number(rn.escalationStep) || 0) : rn.escalationStep,
+        }));
+
+        if (!repairNodes.length) {
+          finalReason = "review_rejected";
+          transitionPhase("done", "review_rejected");
           break;
         }
+        prevWaveTip = mergeQueue.acceptedTip;
+        prevWaveTree = await treeOidOfCommit(prevWaveTip);
+        waveKind = "repair";
+        state.rounds.reviewRepair++;
+        state.rounds.outer++;
+        appendDynamicNodes(repairNodes);
+        emit("ReviewRepairPlanned", {
+          round: nextRepairRound,
+          nodeIds: repairNodes.map((n) => n.id),
+          findingIds: [...new Set(repairNodes.flatMap((n) => n.findingIds ?? []))],
+        });
+        const nxt = nextPhase(state, {});
+        transitionPhase(nxt.phase, nxt.reason);
+        continue;
       }
-      if (runningPromises.size === 0 && (readyQueue.length === 0 || signal?.aborted)) {
-        resolveLoop();
-      }
-    };
-    pump();
-  });
 
-  const aborted = Boolean(signal?.aborted);
-  if (aborted) {
-    for (const st of Object.values(nodeStates)) {
-      if (st.status === "pending" || st.status === "ready") st.status = "cancelled";
+      if (state.phase === "landing") {
+        const allChangedFiles = [...new Set(Object.values(nodeStates).flatMap((n) => n.changedFiles ?? []))];
+        if (autoLand && allChangedFiles.length > 0) {
+          landingActive = true;
+          try {
+            landing = await mergeQueue.landToWorkspace({ mode: landMode });
+          } finally {
+            landingActive = false;
+          }
+          emit("RunLanded", landing);
+        }
+        const nxt = nextPhase(state, { landedOk: landing.ok });
+        finalReason = nxt.reason;
+        transitionPhase(nxt.phase, nxt.reason);
+        break;
+      }
     }
-  }
 
-  // 4. 생산자 변경이 있으면 타사 모델 교차 검수 게이트 실행
-  const allNodesArr = Object.values(nodeStates);
-  const failedNodes = allNodesArr.filter((n) => n.status === "failed");
-  const allChangedFiles = [...new Set(allNodesArr.flatMap((n) => n.changedFiles ?? []))];
-  let crossReview = null;
-  if (!aborted && failedNodes.length === 0 && enableCrossReview && allChangedFiles.length > 0 && (reviewExecutor || customExecutor === null)) {
-    const producerAssignments = allNodesArr.filter((n) => (n.changedFiles?.length ?? 0) > 0).map((n) => n.assignment);
-    const diffRes = await runGitIsolated(absRepo, ["diff", "--stat", baseSha, mergeQueue.acceptedTip], { env });
-    crossReview = await runCrossFamilyReviewGate({
+    // 최종 상태/판정 정리
+    const allNodesArr = Object.values(nodeStates);
+    const failedNodes = allNodesArr.filter((n) => n.status === "failed");
+    const cancelledNodes = allNodesArr.filter((n) => n.status === "cancelled");
+    const mergedNodes = allNodesArr.filter((n) => n.status === "merged" || n.status === "accepted");
+    const allChangedFiles = [...new Set(allNodesArr.flatMap((n) => n.changedFiles ?? []))];
+
+    let finalStatus;
+    if (finalReason === "cancelled" || (cancelRequested && !landing.landed)) finalStatus = "cancelled";
+    else if (finalReason === "criteria_unmet") finalStatus = "criteria_unmet";
+    else if (finalReason === "review_rejected") finalStatus = "review_rejected";
+    else if (finalReason === "failed" || failedNodes.length > 0 || !landing.ok) finalStatus = "failed";
+    else finalStatus = "completed";
+
+    let finalVerdict;
+    if (finalStatus === "cancelled") finalVerdict = "cancelled";
+    else if (finalStatus === "criteria_unmet") finalVerdict = "criteria_unmet";
+    else if (finalStatus === "review_rejected") finalVerdict = "needs_repair";
+    else if (finalStatus === "failed") finalVerdict = "failed";
+    else if ((lastCriteriaSummary.unchecked?.length ?? 0) > 0) finalVerdict = "unverified";
+    else finalVerdict = "verified";
+
+    await cleanupRunGitState({
       repoRoot: absRepo,
       runId,
-      producerAssignments,
-      diffSummary: diffRes.stdout,
-      changedFiles: allChangedFiles,
-      availableRunners: plan.availableRunners,
-      quotaStatus,
-      confidentialMode,
+      keepAcceptedRef: !landing.landed && mergeQueue.acceptedTip !== baseSha,
       env,
-      reviewExecutor,
     });
-    emit("CrossFamilyReviewFinished", { verdict: crossReview.verdict, rounds: crossReview.rounds.length });
+
+    const allOk = finalStatus === "completed";
+    state.status = finalStatus;
+    state.verdict = finalVerdict;
+    state.crossReview = crossReview;
+    state.landing = landing;
+    state.stalledReason = stalledReason;
+    state.finishedAt = new Date().toISOString();
+    emit("RunFinished", { status: state.status, verdict: finalVerdict, acceptedTip: mergeQueue.acceptedTip, changedFiles: allChangedFiles });
+    persistState();
+
+    const nodeCounts = {
+      total: allNodesArr.length,
+      merged: mergedNodes.length,
+      failed: failedNodes.length,
+      cancelled: cancelledNodes.length,
+    };
+    const openFindings = finalStatus === "review_rejected"
+      ? (crossReview?.verifiedFindings ?? crossReview?.adoptedFindings ?? [])
+      : [];
+    const doneObj = {
+      schemaVersion: 1,
+      runId,
+      status: finalStatus,
+      verdict: finalVerdict,
+      finishedAt: state.finishedAt,
+      baseSha,
+      acceptedTip: mergeQueue.acceptedTip,
+      landed: Boolean(landing.landed),
+      nodes: nodeCounts,
+      criteria: {
+        met: lastCriteriaSummary.met ?? [],
+        unmet: lastCriteriaSummary.unmet ?? [],
+        unchecked: lastCriteriaSummary.unchecked ?? [],
+      },
+      review: {
+        verdict: crossReview?.verdict ?? "PASS",
+        rounds: state.review.rounds.length,
+        openFindings,
+      },
+      rounds: { ...state.rounds },
+      summary: buildKoreanSummary({
+        status: finalStatus,
+        verdict: finalVerdict,
+        nodeCounts,
+        criteriaSummary: lastCriteriaSummary,
+        reviewRoundsCount: state.review.rounds.length,
+        landed: Boolean(landing.landed),
+      }),
+    };
+    writeDone(paths.dir, doneObj);
+
+    return {
+      ok: allOk,
+      runId,
+      status: state.status,
+      verdict: finalVerdict,
+      phase: state.phase,
+      mode: plan.mode,
+      topology: state.topology,
+      baseSha,
+      acceptedTip: mergeQueue.acceptedTip,
+      baseline,
+      changedFiles: allChangedFiles,
+      nodes: nodeStates,
+      criteria: doneObj.criteria,
+      rounds: { ...state.rounds },
+      crossReview,
+      landing,
+      stalledReason,
+      runDir: paths.dir,
+      statePath: paths.statePath,
+      walPath: paths.walPath,
+    };
+  } finally {
+    clearInterval(hbInterval);
+    clearInterval(ctrlInterval);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+    try {
+      await cleanupRunGitState({
+        repoRoot: absRepo,
+        runId,
+        keepAcceptedRef: !landing.landed && mergeQueue.acceptedTip !== baseSha,
+        env,
+      });
+    } catch {}
   }
-
-  // 5. 최종 안전 착륙(메인 작업 폴더 반영)
-  let landing = { ok: true, landed: false, reason: "skipped" };
-  if (!aborted && failedNodes.length === 0 && (!crossReview || crossReview.ok) && autoLand && allChangedFiles.length > 0) {
-    landing = await mergeQueue.landToWorkspace({ mode: landMode });
-    emit("RunLanded", landing);
-  }
-  await cleanupRunGitState({ repoRoot: absRepo, runId, keepAcceptedRef: !landing.landed && mergeQueue.acceptedTip !== baseSha, env });
-
-  const allOk = !aborted && failedNodes.length === 0 && (!crossReview || crossReview.ok) && landing.ok;
-  state.status = allOk ? "completed" : aborted ? "cancelled" : (crossReview && !crossReview.ok ? "review_rejected" : "failed");
-  state.crossReview = crossReview;
-  state.landing = landing;
-  state.finishedAt = new Date().toISOString();
-  emit("RunFinished", { status: state.status, acceptedTip: mergeQueue.acceptedTip, changedFiles: allChangedFiles });
-  persistState();
-
-  return {
-    ok: allOk,
-    runId,
-    status: state.status,
-    mode: plan.mode,
-    baseSha,
-    acceptedTip: mergeQueue.acceptedTip,
-    baseline,
-    changedFiles: allChangedFiles,
-    nodes: nodeStates,
-    crossReview,
-    landing,
-    statePath: paths.statePath,
-    walPath: paths.walPath,
-  };
 }
 
 // --- 지문 대조 기반 부분 재실행: retry & amend ---
@@ -1462,16 +2482,18 @@ export async function retryUlwRun({
   env = process.env,
   customExecutor = null,
   reviewExecutor = null,
+  criteriaExecutor = null,
   enableCrossReview = true,
   autoLand = true,
 } = {}) {
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
-  const prev = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
-  if (!prev) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  if (prev.status === "running") return { ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry할 수 있습니다." };
+  const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
+  if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
+  if (prevRaw.status === "running") return { ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry할 수 있습니다." };
+  const prev = normalizeExistingState(prevRaw);
 
   const targetSet = nodeIds?.length ? new Set(nodeIds) : null;
-  const completedIds = Object.values(prev.nodes)
+  const completedIds = Object.values(prev.nodes ?? {})
     .filter((n) => n.status === "merged" || n.status === "accepted")
     .map((n) => n.id);
   if (targetSet) {
@@ -1481,7 +2503,7 @@ export async function retryUlwRun({
       }
     }
   }
-  const patchedNodes = prev.definitionNodes.map((n) => {
+  const patchedNodes = (prev.definitionNodes ?? []).map((n) => {
     if (promptPatch && targetSet?.size === 1 && targetSet.has(n.id)) {
       return { ...n, prompt: promptPatch };
     }
@@ -1493,10 +2515,12 @@ export async function retryUlwRun({
     runId,
     goal: prev.goal,
     nodes: patchedNodes,
+    criteria: prev.criteria?.length ? prev.criteria : null,
     dataDir,
     env,
     customExecutor,
     reviewExecutor,
+    criteriaExecutor,
     enableCrossReview,
     autoLand,
     existingState: prev,
@@ -1509,19 +2533,21 @@ export async function amendUlwRun({
   runId,
   nodes = [],
   goal = null,
+  criteria = null,
   dataDir = defaultDataDir(),
   env = process.env,
   customExecutor = null,
   reviewExecutor = null,
+  criteriaExecutor = null,
   enableCrossReview = true,
   autoLand = true,
 } = {}) {
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
-  const prev = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
-  if (!prev) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  if (prev.status === "running") return { ok: false, code: "ERR_AMEND_RUNNING_NODE", error: "실행 중인 작업은 정착 후 amend할 수 있습니다." };
+  const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
+  if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
+  if (prevRaw.status === "running") return { ok: false, code: "ERR_AMEND_RUNNING_NODE", error: "실행 중인 작업은 정착 후 amend할 수 있습니다." };
+  const prev = normalizeExistingState(prevRaw);
 
-  // 위상 순서대로 머클 지문을 비교해 변경되지 않은 기완료 노드만 보존, 변경·추가 노드와 그 전이적 후손만 재실행
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const dirty = new Set();
   const preserved = new Set();
@@ -1556,10 +2582,12 @@ export async function amendUlwRun({
     runId,
     goal: goal ?? prev.goal,
     nodes,
+    criteria: criteria !== null ? criteria : (prev.criteria?.length ? prev.criteria : null),
     dataDir,
     env,
     customExecutor,
     reviewExecutor,
+    criteriaExecutor,
     enableCrossReview,
     autoLand,
     existingState: prev,
@@ -1622,7 +2650,18 @@ export function spawnDetachedUlwRun({
     stdio: "ignore",
   });
   child.unref();
-  return { ok: true, detached: true, runId, pid: child.pid ?? null, specPath, statePath: paths.statePath };
+  return {
+    ok: true,
+    detached: true,
+    runId,
+    pid: child.pid ?? null,
+    runDir: paths.dir,
+    specPath,
+    statePath: paths.statePath,
+    notify: {
+      command: `node ${serverPath} --cli squad wait --cwd ${absRepo} --run-id ${runId} --until-done`,
+    },
+  };
 }
 
 function readJsonArg(rawOrPath) {
@@ -1640,7 +2679,9 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     if (!silent) process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
     return { code, payload };
   };
-  let cwd = process.cwd(), dataDir = defaultDataDir(), runId = "", specArg = "", name = "", scope = "project", suffix, detach = false, noLand = false, noReview = false, noQuota = false;
+  let cwd = process.cwd(), dataDir = defaultDataDir(), runId = "", specArg = "", name = "", scope = "project", suffix;
+  let detach = false, noLand = false, noReview = false, noQuota = false, untilDone = false, restart = false;
+  let timeoutMs = null, sinceSeq = 0, limit = 100, text = "", nodeId = null, reason = "";
   const vars = {};
   const sub2 = sub === "library" ? (argv[1] || "list") : null;
   const startIdx = sub === "library" ? 2 : 1;
@@ -1650,6 +2691,8 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     if (k === "--no-land") { noLand = true; continue; }
     if (k === "--no-review") { noReview = true; continue; }
     if (k === "--no-quota-guard") { noQuota = true; continue; }
+    if (k === "--until-done") { untilDone = true; continue; }
+    if (k === "--restart") { restart = true; continue; }
     const v = argv[i + 1];
     if (v === undefined) return emit({ ok: false, error: `옵션 값 누락: ${k}` }, 1);
     if (k === "--cwd") cwd = v;
@@ -1659,6 +2702,12 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     else if (k === "--name") name = v;
     else if (k === "--scope") scope = v;
     else if (k === "--suffix") suffix = v;
+    else if (k === "--timeout-ms") timeoutMs = Number(v);
+    else if (k === "--since-seq") sinceSeq = Number(v) || 0;
+    else if (k === "--limit") limit = Number(v) || 100;
+    else if (k === "--text") text = v;
+    else if (k === "--node-id") nodeId = v;
+    else if (k === "--reason") reason = v;
     else if (k === "--var") {
       const eq = v.indexOf("=");
       if (eq > 0) vars[v.slice(0, eq)] = v.slice(eq + 1);
@@ -1676,8 +2725,44 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     }
     if (sub === "status") {
       if (!runId) return emit({ ok: false, error: "--run-id가 필요합니다." }, 1);
-      const st = loadUlwRunState({ repoRoot: root, runId, dataDir: dDir });
-      return emit(st ? { ok: true, state: st } : { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록 없음: ${runId}` }, st ? 0 : 1);
+      const absRepo = resolveGitRootFast(root) || root;
+      const paths = runStorePaths(absRepo, runId, dDir);
+      const st = loadUlwRunState({ repoRoot: absRepo, runId, dataDir: dDir });
+      const liveness = readLiveness(paths.dir);
+      return emit(st ? { ok: true, state: st, liveness } : { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록 없음: ${runId}`, liveness }, st ? 0 : 1);
+    }
+    if (sub === "wait") {
+      if (!runId) return emit({ ok: false, error: "--run-id가 필요합니다." }, 1);
+      const absRepo = resolveGitRootFast(root) || root;
+      const paths = runStorePaths(absRepo, runId, dDir);
+      const res = await waitForRun(paths.dir, {
+        ...(timeoutMs !== null && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        untilDone,
+        sinceSeq,
+      });
+      return emit({ ok: true, runId, ...res }, 0);
+    }
+    if (sub === "events") {
+      if (!runId) return emit({ ok: false, error: "--run-id가 필요합니다." }, 1);
+      const absRepo = resolveGitRootFast(root) || root;
+      const paths = runStorePaths(absRepo, runId, dDir);
+      const res = readEventsSince(paths.dir, sinceSeq, limit);
+      return emit({ ok: true, runId, ...res }, 0);
+    }
+    if (sub === "cancel") {
+      if (!runId) return emit({ ok: false, error: "--run-id가 필요합니다." }, 1);
+      const absRepo = resolveGitRootFast(root) || root;
+      const paths = runStorePaths(absRepo, runId, dDir);
+      const enq = enqueueControl(paths.dir, { type: "cancel", payload: { reason: reason || "cli_cancel" }, by: { host: env.HSTACK_HOST || "cli" } });
+      return emit({ ok: true, accepted: true, runId, commandId: enq.commandId }, 0);
+    }
+    if (sub === "steer") {
+      if (!runId) return emit({ ok: false, error: "--run-id가 필요합니다." }, 1);
+      if (!text.trim()) return emit({ ok: false, error: "--text가 필요합니다." }, 1);
+      const absRepo = resolveGitRootFast(root) || root;
+      const paths = runStorePaths(absRepo, runId, dDir);
+      const enq = enqueueControl(paths.dir, { type: "steer", payload: { text, nodeId, restart }, by: { host: env.HSTACK_HOST || "cli" } });
+      return emit({ ok: true, accepted: true, runId, commandId: enq.commandId }, 0);
     }
     if (sub === "plan") {
       const spec = readJsonArg(specArg);
@@ -1729,6 +2814,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
         runId,
         nodes: spec.nodes,
         goal: spec.goal ?? null,
+        criteria: spec.criteria ?? null,
         dataDir: dDir,
         autoLand: !noLand,
         enableCrossReview: !noReview,

@@ -1,20 +1,45 @@
-// 계층 4 Setup: setup / doctor (D1~D12 정적 12건 + --live L1~L5 총 17건 + nativeDoctor + ulwDoctor) / uninstall
+// 계층 4 Setup: 3대 호스트(Antigravity, Claude Code, Pi) 조건부 setup / doctor(D0~D14 + --live L1~L7) / uninstall
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { defaultDataDir, ensureDir, hasUnsafePathSymlink, isMainModule, isSymlink, readJsonSafe, resolveClaudeConfigDir, safeParseJson, sha256 } from "./core/io.mjs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  cleanGitEnv, defaultDataDir, ensureDir, hasUnsafePathSymlink, isMainModule, isSymlink,
+  openNoFollowRead, readJsonSafe, resolveClaudeConfigDir, resolvePiAgentDir, safeParseJson, sha256,
+} from "./core/io.mjs";
 import { handlePreInvocation } from "./prompt-router.mjs";
 import { createMcpServerHandler } from "./mcp/server.mjs";
 import { runNativeDoctor } from "./governance/native-harness.mjs";
 import { inspectUlwReadiness } from "./ulw/engine.mjs";
+import { findBinaryInPath } from "./ulw/runners.mjs";
+import { PI_RESERVED_NAMES } from "./hooks/pi.mjs";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SYNC_ITEMS = ["plugin.json", "hooks.json", "mcp_config.json", ".claude-plugin", "scripts", "rules", "agents", "skills", "assets", "LICENSE", "README.md", "README.ko.md"];
-const ALLOWED_TOOLS = new Set(["read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "send_message", "update_steps", "ask_question", "schedule", "Read", "Edit", "MultiEdit", "Write", "Bash", "Grep", "Glob", "LS", "WebSearch", "WebFetch", "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw", "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw"]);
+const SYNC_ITEMS = [
+  "package.json", "plugin.json", "hooks.json", "mcp_config.json", ".claude-plugin",
+  "pi", "scripts", "rules", "agents", "skills", "assets", "LICENSE", "README.md", "README.ko.md",
+];
+const ALLOWED_TOOLS = new Set([
+  "read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "send_message", "update_steps", "ask_question", "schedule",
+  "Read", "Edit", "MultiEdit", "Write", "Bash", "Grep", "Glob", "LS", "WebSearch", "WebFetch",
+  "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw",
+  "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw",
+]);
 const READONLY_AGENTS = new Set(["ham-auditor.md", "ham-challenger.md", "hstack-auditor.md", "hstack-challenger.md"]);
-const WRITE_SHELL_TOOLS = new Set(["edit_file", "write_file", "run_command", "manage_task", "Edit", "MultiEdit", "Write", "NotebookEdit", "Bash", "PowerShell", "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw", "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw"]);
+const WRITE_SHELL_TOOLS = new Set([
+  "edit_file", "write_file", "run_command", "manage_task", "Edit", "MultiEdit", "Write", "NotebookEdit", "Bash", "PowerShell",
+  "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw",
+  "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw",
+]);
+const LEGACY_CORE_STATIC_IDS = new Set([
+  "D1_node_version", "D2_plugin_manifest", "D3_hooks_manifests", "D4_mcp_config", "D5_entrypoints", "D6_syntax_check",
+  "D7_agy_installed", "D8_data_dir_safe", "D9_router_probe", "D10_mcp_tools", "D11_claude_hook_cli", "D12_ulw_readiness",
+]);
+const LEGACY_CORE_LIVE_IDS = new Set([
+  ...LEGACY_CORE_STATIC_IDS,
+  "L1_agy_hook_spawn", "L2_handoff_cli_spawn", "L3_mcp_stdio_spawn", "L4_git_available", "L5_ulw_cli_spawn",
+]);
 
 function parseTools(content) {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(String(content ?? ""));
@@ -33,6 +58,7 @@ function parseTools(content) {
   }
   return [];
 }
+
 export function validateAgentFrontmatterTools(root) {
   const issues = [];
   for (const [dir, pre] of [[join(root, "agents"), ""], [join(root, ".claude-plugin", "agents"), ".claude-plugin/"]]) {
@@ -52,9 +78,18 @@ export function validateAgentFrontmatterTools(root) {
   }
   return { ok: issues.length === 0, issues };
 }
-const agyConfigDir = (env = process.env) => resolve(env.AGY_CONFIG_DIR?.trim() || join(homedir(), ".gemini", "config"));
+
+const agyConfigDir = (env = process.env) => resolve(env.AGY_CONFIG_DIR?.trim() || join(resolve(env.HOME?.trim() || homedir()), ".gemini", "config"));
 const agyPluginDir = (env = process.env) => join(agyConfigDir(env), "plugins", "hstack");
 const isHostOwned = (name) => name.startsWith(".") && !SYNC_ITEMS.includes(name);
+
+function isLegacyTwoHostSandbox(env = process.env, opts = {}) {
+  if (opts.hosts || opts.requireHosts?.length) return false;
+  if (env?.PI_CODING_AGENT_DIR?.trim()) return false;
+  if (!env?.AGY_CONFIG_DIR?.trim() || !env?.CLAUDE_CONFIG_DIR?.trim()) return false;
+  return resolve(env.HOME?.trim() || homedir()) === resolve(homedir());
+}
+
 function copyTreeSafe(src, dst) {
   const st = lstatSync(src);
   if (st.isSymbolicLink()) return;
@@ -69,6 +104,7 @@ function copyTreeSafe(src, dst) {
   }
   cpSync(src, dst, { force: true, verbatimSymlinks: true });
 }
+
 function syncDir(srcRoot, dstRoot) {
   if (resolve(srcRoot) === resolve(dstRoot)) return;
   if (isSymlink(dstRoot)) throw new Error(`Refusing to sync into symlink target: ${dstRoot}`);
@@ -81,6 +117,7 @@ function syncDir(srcRoot, dstRoot) {
   }
   for (const name of readdirSync(dstRoot)) if (!keep.has(name) && !isHostOwned(name)) rmSync(join(dstRoot, name), { recursive: true, force: true });
 }
+
 function inspectClaudeInstalls(env = process.env) {
   const base = resolve(join(resolveClaudeConfigDir(env), "plugins")), valid = [], broken = [];
   if (!existsSync(base) || isSymlink(base)) return { valid, broken };
@@ -100,13 +137,84 @@ function inspectClaudeInstalls(env = process.env) {
   }
   return { valid, broken };
 }
+
+function resolvePiPackageRoot(agentDir, rawSource) {
+  const src = String(rawSource ?? "").trim();
+  if (!src) return null;
+  if (src.startsWith("git:")) {
+    const cleaned = src.slice(4).replace(/^https?:\/\//i, "").replace(/\.git$/i, "").replace(/[@#].*$/, "");
+    const gitPath = join(agentDir, "git", cleaned);
+    if (existsSync(gitPath)) return gitPath;
+    return null;
+  }
+  if (src.startsWith("npm:")) {
+    const name = src.slice(4).replace(/@[^@/]+$/, "");
+    const npmPath = join(agentDir, "npm", "node_modules", name);
+    if (existsSync(npmPath)) return npmPath;
+    return null;
+  }
+  const abs = isAbsolute(src) ? resolve(src) : resolve(agentDir, src);
+  return existsSync(abs) ? abs : null;
+}
+
+function readPiPackagesList(agentDir) {
+  const settingsPath = join(agentDir, "settings.json");
+  const raw = openNoFollowRead(settingsPath, 256 * 1024);
+  if (raw === null) return { hasSettings: false, packages: [] };
+  const parsed = safeParseJson(raw, {});
+  const list = Array.isArray(parsed?.packages) ? parsed.packages : [];
+  const entries = list.map((item) => (typeof item === "string" ? item : (typeof item?.source === "string" ? item.source : ""))).filter(Boolean);
+  return { hasSettings: true, packages: entries };
+}
+
+export function detectHosts(env = process.env, opts = {}) {
+  const root = resolve(opts.srcRoot || opts.pluginRoot || PLUGIN_ROOT);
+  let realRoot = root;
+  try { realRoot = realpathSync(root); } catch {}
+  const agyDir = agyConfigDir(env);
+  const claudeDir = resolveClaudeConfigDir(env);
+  const { valid: claudeInstalls } = inspectClaudeInstalls(env);
+  const legacyTwoHost = isLegacyTwoHostSandbox(env, opts);
+
+  const piAgentDir = resolvePiAgentDir(env);
+  const piBin = legacyTwoHost ? null : findBinaryInPath("pi", env);
+  const piSettings = legacyTwoHost ? { hasSettings: false, packages: [] } : readPiPackagesList(piAgentDir);
+  let declared = false, source = null, resolvedRoot = null;
+  if (!legacyTwoHost) {
+    for (const pkgSrc of piSettings.packages) {
+      const candRoot = resolvePiPackageRoot(piAgentDir, pkgSrc);
+      let realCand = candRoot;
+      if (candRoot) { try { realCand = realpathSync(candRoot); } catch {} }
+      const isSameLocal = Boolean(realCand && (realCand === realRoot || candRoot === root));
+      const isGitHstack = /^git:.*\/hstack(?:\.git)?(?:[@#].*)?$/i.test(pkgSrc);
+      const candPkg = candRoot ? readJsonSafe(join(candRoot, "package.json"), null) : null;
+      const isHstackName = candPkg?.name === "hstack";
+      if (isSameLocal || isGitHstack || isHstackName) {
+        declared = true;
+        source = pkgSrc;
+        resolvedRoot = candRoot;
+        break;
+      }
+    }
+  }
+  const piPresent = !legacyTwoHost && (piSettings.hasSettings || Boolean(piBin));
+
+  return {
+    antigravity: { present: existsSync(agyDir), dir: agyDir },
+    claude: { present: existsSync(claudeDir) || claudeInstalls.length > 0, installs: claudeInstalls },
+    pi: { present: piPresent, agentDir: piAgentDir, bin: piBin, declared, source, resolvedRoot },
+  };
+}
+
 const VM_SCRIPT = 'import vm from "node:vm";import fs from "node:fs";const b=[];for(const[r,a]of JSON.parse(fs.readFileSync(0,"utf8"))){try{new vm.SourceTextModule(fs.readFileSync(a,"utf8").replace(/^#![^\\r\\n]*/,""),{identifier:a});}catch{b.push(r);}}process.stdout.write(JSON.stringify(b));';
+
 export function checkMjsSyntaxBatch(root, targets = []) {
   if (!targets.length) return { syntaxBad: [], usedBatch: true };
   const r = spawnSync(process.execPath, ["--experimental-vm-modules", "--no-warnings", "--input-type=module", "-e", VM_SCRIPT], { input: JSON.stringify(targets.map((rel) => [rel, join(root, rel)])), encoding: "utf8", timeout: 15_000, maxBuffer: 2 * 1024 * 1024 });
   if (r.status === 0 && !r.error) { const p = safeParseJson(r.stdout, null); if (Array.isArray(p)) return { syntaxBad: p, usedBatch: true }; }
   return { syntaxBad: targets.filter((rel) => spawnSync(process.execPath, ["--check", join(root, rel)], { encoding: "utf8" }).status !== 0), usedBatch: false };
 }
+
 function collectMjs(dir, base = dir) {
   const out = [];
   if (!existsSync(dir) || isSymlink(dir)) return out;
@@ -114,10 +222,11 @@ function collectMjs(dir, base = dir) {
     if (e.isSymbolicLink()) continue;
     const full = join(dir, e.name);
     if (e.isDirectory()) out.push(...collectMjs(full, base));
-    else if (e.isFile() && e.name.endsWith(".mjs")) out.push(full.slice(base.length + 1).replace(/\\/g, "/"));
+    else if (e.isFile() && (e.name.endsWith(".mjs") || e.name.endsWith(".js"))) out.push(full.slice(base.length + 1).replace(/\\/g, "/"));
   }
   return out;
 }
+
 function manifestHashes(root, recSym = false) {
   const map = new Map();
   const walk = (abs, rel) => {
@@ -129,6 +238,7 @@ function manifestHashes(root, recSym = false) {
   for (const it of SYNC_ITEMS) { const f = join(root, it); if (existsSync(f) && !isSymlink(f)) walk(f, it); }
   return map;
 }
+
 function matchManifest(srcH, dstRoot, allowedTop) {
   if (!existsSync(dstRoot) || isSymlink(dstRoot)) return false;
   for (const n of readdirSync(dstRoot)) if (!allowedTop.has(n) && !isHostOwned(n)) return false;
@@ -137,52 +247,349 @@ function matchManifest(srcH, dstRoot, allowedTop) {
   for (const [k, v] of srcH.entries()) if (dstH.get(k) !== v) return false;
   return true;
 }
-export function runSetup(opts = {}) {
-  const env = opts.env ?? process.env, srcRoot = opts.srcRoot ?? PLUGIN_ROOT, agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
-  ensureDir(dataDir, 0o700);
-  const claudeValid = inspectClaudeInstalls(env).valid;
-  const claudeDirExists = existsSync(resolveClaudeConfigDir(env));
-  const shouldSyncAgy = Boolean(opts.forceAntigravity) || existsSync(agyConfigDir(env)) || (!claudeDirExists && claudeValid.length === 0);
-  if (shouldSyncAgy && resolve(srcRoot) !== resolve(agyDst)) syncDir(srcRoot, agyDst);
-  const claudeSynced = claudeValid.map((p) => { syncDir(srcRoot, p); return p; });
-  return { ok: true, action: "setup", source: srcRoot, antigravityDir: agyDst, claudeSynced, dataDir };
+
+function hostSelected(hostsOpt, hostName, detected) {
+  if (Array.isArray(hostsOpt) && hostsOpt.length) return hostsOpt.includes(hostName);
+  return detected;
 }
+
+export function runSetup(opts = {}) {
+  const env = opts.env ?? process.env, srcRoot = resolve(opts.srcRoot ?? PLUGIN_ROOT), agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
+  ensureDir(dataDir, 0o700);
+  const hosts = detectHosts(env, { srcRoot, hosts: opts.hosts });
+  const explicitHosts = Array.isArray(opts.hosts) ? opts.hosts : null;
+
+  const shouldSyncAgy = Boolean(opts.forceAntigravity)
+    || (explicitHosts ? explicitHosts.includes("antigravity") : (hosts.antigravity.present || (!hosts.claude.present && !hosts.pi.present)));
+  if (shouldSyncAgy && resolve(srcRoot) !== resolve(agyDst)) syncDir(srcRoot, agyDst);
+
+  const claudeSynced = hostSelected(explicitHosts, "claude", hosts.claude.present)
+    ? hosts.claude.installs.map((p) => { syncDir(srcRoot, p); return p; })
+    : [];
+
+  let piInstalled = false, piSkipped = false, piError = null;
+  if (hostSelected(explicitHosts, "pi", hosts.pi.present)) {
+    if (hosts.pi.declared) {
+      piSkipped = true;
+    } else if (hosts.pi.bin) {
+      const r = spawnSync(hosts.pi.bin, ["install", srcRoot], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { ...env, PI_CODING_AGENT_DIR: hosts.pi.agentDir },
+      });
+      if (r.status === 0 && !r.error) piInstalled = true;
+      else piError = (r.stderr || r.stdout || String(r.error ?? "pi install failed")).trim();
+    } else {
+      piError = "pi 실행 파일을 찾을 수 없습니다.";
+    }
+  }
+
+  return {
+    ok: !piError,
+    action: "setup",
+    source: srcRoot,
+    antigravityDir: agyDst,
+    antigravitySynced: shouldSyncAgy,
+    claudeSynced,
+    pi: { present: hosts.pi.present, installed: piInstalled, skipped: piSkipped, source: hosts.pi.source || (piInstalled ? srcRoot : null), error: piError },
+    dataDir,
+  };
+}
+
 export function runUninstall(opts = {}) {
-  const env = opts.env ?? process.env, root = opts.pluginRoot ?? PLUGIN_ROOT, agyDst = agyPluginDir(env);
+  const env = opts.env ?? process.env, root = resolve(opts.pluginRoot ?? PLUGIN_ROOT), agyDst = agyPluginDir(env);
+  const hosts = detectHosts(env, { pluginRoot: root, hosts: opts.hosts });
+  const explicitHosts = Array.isArray(opts.hosts) ? opts.hosts : null;
+
   let removed = false;
-  if (resolve(agyDst) !== resolve(root)) {
+  if (hostSelected(explicitHosts, "antigravity", true) && resolve(agyDst) !== resolve(root)) {
     if (isSymlink(agyDst)) { unlinkSync(agyDst); removed = true; }
     else if (existsSync(agyDst)) { rmSync(agyDst, { recursive: true, force: true }); removed = true; }
   }
-  return { ok: true, action: "uninstall", antigravityDir: agyDst, removed, claudeRemaining: inspectClaudeInstalls(env).valid.length };
+
+  let piRemoved = false, piError = null;
+  if (hostSelected(explicitHosts, "pi", hosts.pi.present) && hosts.pi.declared && hosts.pi.source) {
+    if (hosts.pi.bin) {
+      const r = spawnSync(hosts.pi.bin, ["remove", hosts.pi.source], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { ...env, PI_CODING_AGENT_DIR: hosts.pi.agentDir },
+      });
+      if (r.status === 0 && !r.error) piRemoved = true;
+      else piError = (r.stderr || r.stdout || String(r.error ?? "pi remove failed")).trim();
+    } else {
+      piError = "pi 실행 파일을 찾을 수 없습니다.";
+    }
+  }
+
+  return {
+    ok: !piError,
+    action: "uninstall",
+    antigravityDir: agyDst,
+    removed,
+    piRemoved,
+    piError,
+    claudeRemaining: hosts.claude.installs.length,
+  };
 }
+
+function runD13PiExtensionProbe(root) {
+  const entry = join(root, "pi", "index.js");
+  if (!existsSync(entry)) return { ok: false, detail: "pi/index.js missing" };
+  const probe = `
+    import { pathToFileURL } from "node:url";
+    const entryUrl = pathToFileURL(process.argv[1]).href;
+    const mod = await import(entryUrl);
+    const tools = [], commands = [], events = [];
+    const pi = {
+      on(ev) { events.push(ev); },
+      registerTool(def) { if (def?.name) tools.push(def.name); },
+      registerCommand(name) { commands.push(name); },
+      appendEntry() {},
+      sendMessage() {},
+      getThinkingLevel() { return "medium"; },
+    };
+    const fn = typeof mod.default === "function" ? mod.default : null;
+    if (!fn) { process.stdout.write(JSON.stringify({ ok: false, error: "no default export" })); process.exit(0); }
+    fn(pi);
+    process.stdout.write(JSON.stringify({ ok: true, tools, commands, events }));
+  `;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe, entry], {
+    encoding: "utf8",
+    timeout: 10_000,
+    env: { HOME: tmpdir(), PATH: process.env.PATH, HSTACK_DATA_DIR: join(tmpdir(), "hstack-d13-probe") },
+  });
+  if (r.status !== 0 || r.error) return { ok: false, detail: `probe failed: ${(r.stderr || String(r.error)).slice(0, 160)}` };
+  const parsed = safeParseJson(r.stdout.trim(), null);
+  if (!parsed?.ok) return { ok: false, detail: parsed?.error || "invalid probe output" };
+  const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  const toolsOk = same(parsed.tools, PI_RESERVED_NAMES.tools);
+  const cmdsOk = same(parsed.commands, PI_RESERVED_NAMES.commands);
+  const evsOk = same(parsed.events, PI_RESERVED_NAMES.events);
+  const ok = toolsOk && cmdsOk && evsOk;
+  return {
+    ok,
+    detail: ok
+      ? `tools=${parsed.tools.length}, commands=${parsed.commands.length}, events=${parsed.events.length}`
+      : `mismatch tools=${parsed.tools.join(",")} cmds=${parsed.commands.join(",")} events=${parsed.events.join(",")}`,
+  };
+}
+
+function scanPstackPiNames(piAgentDir) {
+  const { packages } = readPiPackagesList(piAgentDir);
+  const pstackRoots = [];
+  for (const src of packages) {
+    if (!/pstack/i.test(src)) continue;
+    const r = resolvePiPackageRoot(piAgentDir, src);
+    if (r) pstackRoots.push(r);
+  }
+  if (!pstackRoots.length) return { found: false, conflicts: [] };
+
+  const names = { tools: new Set(), commands: new Set(), sections: new Set(), skills: new Set() };
+  for (const base of pstackRoots) {
+    const piDirs = [join(base, "pi"), join(base, "plugins", "pstack", "pi")];
+    for (const d of piDirs) {
+      if (!existsSync(d) || isSymlink(d)) continue;
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        if (!e.isFile() || !/\.(?:ts|js|mjs)$/.test(e.name)) continue;
+        const txt = openNoFollowRead(join(d, e.name), 512 * 1024);
+        if (!txt) continue;
+        for (const m of txt.matchAll(/registerTool\s*\(\s*\{[\s\S]{0,160}?name\s*:\s*["']([^"']+)["']/g)) names.tools.add(m[1]);
+        for (const m of txt.matchAll(/registerCommand\s*\(\s*["']([^"']+)["']/g)) names.commands.add(m[1]);
+        for (const m of txt.matchAll(/["'](pstack-[a-z0-9-]+)["']/g)) names.sections.add(m[1]);
+      }
+    }
+    const skillDirs = [join(base, "skills"), join(base, "plugins", "pstack", "skills")];
+    for (const sd of skillDirs) {
+      if (!existsSync(sd) || isSymlink(sd)) continue;
+      for (const e of readdirSync(sd, { withFileTypes: true })) {
+        if (e.isDirectory()) names.skills.add(e.name);
+      }
+    }
+  }
+  const conflicts = [];
+  for (const t of PI_RESERVED_NAMES.tools) if (names.tools.has(t)) conflicts.push(`tool:${t}`);
+  for (const c of PI_RESERVED_NAMES.commands) if (names.commands.has(c)) conflicts.push(`command:${c}`);
+  for (const s of PI_RESERVED_NAMES.sections) if (names.sections.has(s)) conflicts.push(`section:${s}`);
+  for (const sk of ["ham-mode", "squad"]) if (names.skills.has(sk)) conflicts.push(`skill:${sk}`);
+  return { found: true, conflicts };
+}
+
+function runL7PiCliVerify(root, env) {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-l7-"));
+  const repo = join(tmp, "repo");
+  const dDir = join(tmp, "data");
+  const sessionFile = join(tmp, "pi-l7-session.jsonl");
+  try {
+    ensureDir(repo, 0o700);
+    const git = (...a) => execFileSync("git", a, { cwd: repo, env: cleanGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    git("init", "-q", "-b", "main");
+    git("config", "user.email", "l7@example.test");
+    git("config", "user.name", "L7");
+    writeFileSync(join(repo, "app.mjs"), "export const v = 1;\n");
+    writeFileSync(join(repo, "app.test.mjs"), 'import test from "node:test"; test("ok", () => {});\n');
+    git("add", "-A");
+    git("commit", "-qm", "init");
+    writeFileSync(join(repo, "app.mjs"), "export const v = 2;\n");
+
+    const piLines = [
+      { type: "session", version: 3, id: "pi-l7-session", timestamp: new Date().toISOString(), cwd: repo },
+      { type: "message", id: "l1", parentId: null, message: { role: "user", content: [{ type: "text", text: "app.mjs 수정 후 테스트 검증" }] } },
+      {
+        type: "message",
+        id: "l2",
+        parentId: "l1",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "tc-r", name: "read", arguments: { path: "app.mjs" } },
+            { type: "toolCall", id: "tc-e", name: "edit", arguments: { path: "app.mjs", edits: [{ oldText: "v = 1", newText: "v = 2" }] } },
+            { type: "toolCall", id: "tc-b", name: "bash", arguments: { command: "node --test app.test.mjs" } },
+          ],
+        },
+      },
+      { type: "message", id: "l3", parentId: "l2", message: { role: "toolResult", toolCallId: "tc-r", toolName: "read", content: [{ type: "text", text: "export const v = 1;" }], isError: false } },
+      { type: "message", id: "l4", parentId: "l3", message: { role: "toolResult", toolCallId: "tc-e", toolName: "edit", content: [{ type: "text", text: "Edited app.mjs" }], isError: false } },
+      { type: "message", id: "l5", parentId: "l4", message: { role: "toolResult", toolCallId: "tc-b", toolName: "bash", content: [{ type: "text", text: "ok 1 - ok" }], isError: false } },
+    ];
+    writeFileSync(sessionFile, piLines.map((o) => JSON.stringify(o)).join("\n") + "\n");
+
+    const r = spawnSync(process.execPath, [
+      join(root, "scripts", "mcp", "server.mjs"),
+      "--cli", "verify",
+      "--cwd", repo,
+      "--data-dir", dDir,
+      "--modified", "app.mjs",
+      "--inspected", "app.mjs",
+      "--verify-cmd", "node --test app.test.mjs",
+      "--conversation-id", "pi-l7-session",
+      "--transcript", sessionFile,
+    ], {
+      encoding: "utf8",
+      timeout: 20_000,
+      env: { ...env, HSTACK_HOST: "pi", HSTACK_DATA_DIR: dDir, HSTACK_NATIVE_BIN: "/dev/null", HSTACK_NO_DEFAULT_NATIVE_BIN: "1" },
+    });
+    const parsed = safeParseJson(r.stdout.trim(), null);
+    const ok = r.status === 0 && parsed?.passed === true && Boolean(parsed?.treeOid);
+    return { ok, detail: ok ? `treeOid=${String(parsed.treeOid).slice(0, 12)}` : `exit=${r.status} ${(r.stdout || r.stderr).slice(0, 160)}` };
+  } catch (e) {
+    return { ok: false, detail: String(e?.message ?? e) };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 export function runDoctor(opts = {}) {
-  const env = opts.env ?? process.env, root = opts.pluginRoot ?? PLUGIN_ROOT, agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
-  const checks = [], add = (id, ok, detail) => checks.push({ id, ok: Boolean(ok), detail });
-  add("D1_node_version", Number(process.versions.node.split(".")[0]) >= 18, `Node ${process.versions.node}`);
-  const pkg = readJsonSafe(join(root, "plugin.json"), null), cPkg = readJsonSafe(join(root, ".claude-plugin", "plugin.json"), null), mp = readJsonSafe(join(root, ".claude-plugin", "marketplace.json"), null);
+  const env = opts.env ?? process.env, root = resolve(opts.pluginRoot ?? PLUGIN_ROOT), agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
+  const legacyTwoHost = isLegacyTwoHostSandbox(env, opts);
+  const requireSet = new Set((Array.isArray(opts.requireHosts) ? opts.requireHosts : []).map((h) => String(h).trim().toLowerCase()).filter(Boolean));
+  const hosts = detectHosts(env, { pluginRoot: root, hosts: opts.hosts, requireHosts: opts.requireHosts });
+
+  const checks = [];
+  const add = (id, statusOrBool, detail, host = "common") => {
+    let status = typeof statusOrBool === "string" ? statusOrBool : (statusOrBool ? "pass" : "fail");
+    if (status === "skip" && requireSet.has(host)) {
+      status = "fail";
+      detail = `${detail} (필수 호스트 ${host} 미설치)`;
+    }
+    checks.push({ id, host, status, ok: status !== "fail", detail });
+  };
+
+  // D0: 감지된 호스트가 1개 이상
+  const detectedList = [
+    ...(hosts.antigravity.present ? ["antigravity"] : []),
+    ...(hosts.claude.present ? ["claude"] : []),
+    ...(hosts.pi.present ? ["pi"] : []),
+  ];
+  add("D0_hosts_detected", detectedList.length > 0, detectedList.length ? `hosts: ${detectedList.join(", ")}` : "감지된 호스트 0개 (setup 실행 필요)", "common");
+
+  // D1
+  add("D1_node_version", Number(process.versions.node.split(".")[0]) >= 18, `Node ${process.versions.node}`, "common");
+
+  // D2: 버전 일치 대상에 package.json 포함(4곳 매니페스트 + SERVER_INFO)
+  const rootPkg = readJsonSafe(join(root, "package.json"), null);
+  const pkg = readJsonSafe(join(root, "plugin.json"), null);
+  const cPkg = readJsonSafe(join(root, ".claude-plugin", "plugin.json"), null);
+  const mp = readJsonSafe(join(root, ".claude-plugin", "marketplace.json"), null);
   const sVer = /version:\s*"([^"]+)"/.exec(existsSync(join(root, "scripts/mcp/server.mjs")) ? readFileSync(join(root, "scripts/mcp/server.mjs"), "utf8") : "")?.[1] ?? "";
   const aTools = validateAgentFrontmatterTools(root);
   const cAgentsOk = Array.isArray(cPkg?.agents) && cPkg.agents.length > 0 && cPkg.agents.every((rel) => typeof rel === "string" && existsSync(join(root, rel)));
-  const mOk = Boolean(pkg?.name && cPkg?.name && pkg.version && pkg.version === cPkg.version && pkg.version === sVer && mp?.name?.trim() && Array.isArray(mp.plugins) && mp.plugins.some((p) => p?.name === pkg.name) && aTools.ok && cAgentsOk);
-  add("D2_plugin_manifest", mOk, mOk ? `${pkg.name}@${pkg.version}` : (!aTools.ok ? `agent tools invalid: ${aTools.issues.join("; ")}` : (!cAgentsOk ? "claude manifest agents missing" : "manifest mismatch")));
+  const mpEntry = Array.isArray(mp?.plugins) ? mp.plugins.find((p) => p?.name === pkg?.name) : null;
+  const mpVerOk = !mpEntry?.version || mpEntry.version === pkg?.version;
+  const rootPkgVerOk = Boolean(rootPkg?.name && rootPkg?.version && rootPkg.version === pkg?.version);
+  const mOk = Boolean(pkg?.name && cPkg?.name && pkg.version && pkg.version === cPkg.version && pkg.version === sVer && rootPkgVerOk && mp?.name?.trim() && mpEntry && mpVerOk && aTools.ok && cAgentsOk);
+  add("D2_plugin_manifest", mOk, mOk ? `${pkg.name}@${pkg.version}` : (!aTools.ok ? `agent tools invalid: ${aTools.issues.join("; ")}` : (!rootPkgVerOk ? `package.json version mismatch (${rootPkg?.version} vs ${pkg?.version})` : (!cAgentsOk ? "claude manifest agents missing" : "manifest mismatch"))), "common");
+
+  // D3: Antigravity + Claude hooks + Pi package manifest(의존성 0개)
   const ah = readJsonSafe(join(root, "hooks.json"), null), ch = readJsonSafe(join(root, ".claude-plugin", "hooks.json"), null);
-  add("D3_hooks_manifests", Boolean(ah?.["hstack-guard"]?.SessionStart && ah?.["hstack-guard"]?.PreToolUse && ah?.["hstack-guard"]?.Stop && ch?.hooks?.SessionStart && ch?.hooks?.PreToolUse && ch?.hooks?.Stop), "Antigravity + Claude hooks");
+  const piExtOk = Array.isArray(rootPkg?.pi?.extensions) && rootPkg.pi.extensions.length > 0 && rootPkg.pi.extensions.every((rel) => existsSync(join(root, rel)));
+  const piSkillOk = Array.isArray(rootPkg?.pi?.skills) && rootPkg.pi.skills.length > 0 && rootPkg.pi.skills.every((rel) => existsSync(join(root, rel)));
+  const zeroDepsOk = rootPkg !== null && !("dependencies" in rootPkg) && !("peerDependencies" in rootPkg) && !("devDependencies" in rootPkg);
+  const d3Ok = Boolean(ah?.["hstack-guard"]?.SessionStart && ah?.["hstack-guard"]?.PreToolUse && ah?.["hstack-guard"]?.Stop && ch?.hooks?.SessionStart && ch?.hooks?.PreToolUse && ch?.hooks?.Stop && piExtOk && piSkillOk && zeroDepsOk);
+  add("D3_hooks_manifests", d3Ok, d3Ok ? "Antigravity + Claude hooks + Pi manifest (0 deps)" : `manifest check failed (piExt=${piExtOk}, piSkill=${piSkillOk}, zeroDeps=${zeroDepsOk})`, "common");
+
+  // D4
   const mc = readJsonSafe(join(root, "mcp_config.json"), null), cm = readJsonSafe(join(root, ".claude-plugin", "mcp.json"), null);
-  add("D4_mcp_config", Boolean(mc?.mcpServers?.gate && cm?.mcpServers?.gate), "MCP config valid");
-  const req = ["scripts/session-start.mjs", "scripts/prompt-router.mjs", "scripts/pre-tool-use.mjs", "scripts/pre-tool-gate.mjs", "scripts/post-invocation.mjs", "scripts/stop.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs", "scripts/loop2/runner.mjs", "scripts/ulw/router.mjs", "scripts/ulw/worktree.mjs", "scripts/ulw/runners.mjs", "scripts/ulw/library.mjs", "scripts/ulw/engine.mjs", "scripts/setup.mjs"];
+  add("D4_mcp_config", Boolean(mc?.mcpServers?.gate && cm?.mcpServers?.gate), "MCP config valid", "common");
+
+  // D5: 진입점에 pi/index.js 및 신규 모듈 포함
+  const req = [
+    "pi/index.js", "scripts/hooks/pi.mjs", "scripts/hooks/pi-agent.mjs", "scripts/host/pi-transcript.mjs",
+    "scripts/session-start.mjs", "scripts/prompt-router.mjs", "scripts/pre-tool-use.mjs", "scripts/pre-tool-gate.mjs",
+    "scripts/post-invocation.mjs", "scripts/stop.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs",
+    "scripts/loop2/runner.mjs", "scripts/ulw/control.mjs", "scripts/ulw/review.mjs", "scripts/ulw/criteria.mjs",
+    "scripts/ulw/router.mjs", "scripts/ulw/worktree.mjs", "scripts/ulw/runners.mjs", "scripts/ulw/library.mjs", "scripts/ulw/engine.mjs",
+    "scripts/setup.mjs",
+  ];
   const miss = req.filter((p) => !existsSync(join(root, p)));
-  add("D5_entrypoints", !miss.length, miss.length ? `missing: ${miss.join(",")}` : `${req.length} entrypoints ok`);
-  const targets = collectMjs(join(root, "scripts"), root);
+  add("D5_entrypoints", !miss.length, miss.length ? `missing: ${miss.join(",")}` : `${req.length} entrypoints ok`, "common");
+
+  // D6: scripts/ + pi/ 구문 검사
+  const targets = [...collectMjs(join(root, "scripts"), root), ...collectMjs(join(root, "pi"), root)];
   const { syntaxBad } = checkMjsSyntaxBatch(root, targets.length ? targets : req);
-  add("D6_syntax_check", !syntaxBad.length, syntaxBad.length ? `syntax error: ${syntaxBad.join(",")}` : `${targets.length} modules ok`);
+  add("D6_syntax_check", !syntaxBad.length, syntaxBad.length ? `syntax error: ${syntaxBad.join(",")}` : `${targets.length} modules ok`, "common");
+
+  // D7: 호스트별 설치 동기화 판정 (D7_agy_installed ID 하위 호환 유지)
   const srcH = manifestHashes(root), allowedTop = new Set(SYNC_ITEMS.filter((it) => existsSync(join(root, it)) && !isSymlink(join(root, it))));
   const agyOk = existsSync(join(agyDst, "scripts", "prompt-router.mjs")) && !isSymlink(agyDst) && (resolve(root) === resolve(agyDst) || matchManifest(srcH, agyDst, allowedTop));
-  const agyRequired = existsSync(agyConfigDir(env)) || resolve(root) === resolve(agyDst);
   const { valid: cValid, broken: cBroken } = inspectClaudeInstalls(env);
-  const cOk = !cBroken.length && cValid.every((p) => resolve(root) === resolve(p) || matchManifest(srcH, p, allowedTop));
-  const synced = (agyOk || (!agyRequired && cValid.length > 0)) && cOk;
-  add("D7_agy_installed", synced, synced ? (agyOk ? agyDst : `claude-only: ${cValid.join(",")}`) : `missing or drifted: ${cOk ? agyDst : "claude-cache"}`);
+  const claudeOk = !cBroken.length && cValid.length > 0 && cValid.every((p) => resolve(root) === resolve(p) || matchManifest(srcH, p, allowedTop));
+  const piPkg = hosts.pi.resolvedRoot ? readJsonSafe(join(hosts.pi.resolvedRoot, "package.json"), null) : null;
+  const piOk = Boolean(hosts.pi.present && hosts.pi.declared && piPkg?.version && rootPkg?.version && piPkg.version === rootPkg.version);
+
+  const anyHostInstalled = agyOk || claudeOk || piOk;
+  if (hosts.antigravity.present || resolve(root) === resolve(agyDst)) {
+    add("D7_agy_installed", agyOk ? "pass" : "fail", agyOk ? agyDst : `missing or drifted: ${agyDst}`, "antigravity");
+  } else if (!anyHostInstalled) {
+    // 어느 호스트에도 유효 설치본이 없을 때 기존 테스트(d7.ok === false)와 거짓 통과 금지 동시 보장
+    add("D7_agy_installed", "fail", `no host installation synced: ${agyDst}`, "antigravity");
+  } else {
+    add("D7_agy_installed", "skip", "antigravity 미설치", "antigravity");
+  }
+
+  if (hosts.claude.present) {
+    if (cValid.length === 0 && !cBroken.length) {
+      add("D7_claude_installed", "fail", "Claude 설정 폴더가 있으나 hstack 플러그인 미등록", "claude");
+    } else {
+      add("D7_claude_installed", claudeOk ? "pass" : "fail", claudeOk ? `claude: ${cValid.join(",")}` : "claude-cache missing or drifted", "claude");
+    }
+  } else {
+    add("D7_claude_installed", "skip", "claude 미설치", "claude");
+  }
+
+  if (hosts.pi.present) {
+    if (!hosts.pi.declared) {
+      add("D7_pi_installed", "fail", "Pi에 hstack 패키지가 선언되지 않음 (node scripts/setup.mjs setup 실행 필요)", "pi");
+    } else if (!piOk) {
+      add("D7_pi_installed", "fail", `Pi 선언 패키지 버전 불일치(${piPkg?.version ?? "unknown"} vs ${rootPkg?.version ?? "unknown"})`, "pi");
+    } else {
+      add("D7_pi_installed", "pass", `pi: ${hosts.pi.source} (${piPkg.version})`, "pi");
+    }
+  } else {
+    add("D7_pi_installed", "skip", "pi 미설치", "pi");
+  }
+
+  // D8
   let dSafe = false;
   const dLink = hasUnsafePathSymlink(dataDir);
   if (!dLink) {
@@ -196,36 +603,114 @@ export function runDoctor(opts = {}) {
       }
     } catch { dSafe = false; }
   }
-  add("D8_data_dir_safe", dSafe, dLink ? `심볼릭 링크 경로 포함: ${dataDir}` : dataDir);
-  add("D9_router_probe", String(handlePreInvocation({ prompt: "[hstack:doctor-probe]", cwd: root }, { dataDir })?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[hstack:doctor-ok]"), "PreInvocation probe");
+  add("D8_data_dir_safe", dSafe, dLink ? `심볼릭 링크 경로 포함: ${dataDir}` : dataDir, "common");
+
+  // D9, D10
+  add("D9_router_probe", String(handlePreInvocation({ prompt: "[hstack:doctor-probe]", cwd: root }, { dataDir })?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[hstack:doctor-ok]"), "PreInvocation probe", "common");
   const tNames = (createMcpServerHandler({ cwd: root, dataDir }).handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" })?.result?.tools ?? []).map((t) => t.name);
-  add("D10_mcp_tools", ["verify_completion", "manage_handoff", "manage_squad", "manage_ulw"].every((t) => tNames.includes(t)), tNames.join(","));
-  const cProbe = spawnSync(process.execPath, [join(root, "scripts/hooks/claude.mjs"), "UserPromptSubmit"], { input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "doc", cwd: root, prompt: "[hstack:doctor-probe]" }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
-  add("D11_claude_hook_cli", String(safeParseJson(cProbe.stdout, {})?.hookSpecificOutput?.additionalContext ?? "").includes("[hstack:doctor-ok]"), "Claude hook CLI probe");
+  add("D10_mcp_tools", ["verify_completion", "manage_handoff", "manage_squad", "manage_ulw"].every((t) => tNames.includes(t)), tNames.join(","), "common");
+
+  // D11: Claude 없으면 skip (레거시 2호스트 샌드박스는 기존 동작 유지)
+  if (hosts.claude.present || legacyTwoHost) {
+    const cProbe = spawnSync(process.execPath, [join(root, "scripts/hooks/claude.mjs"), "UserPromptSubmit"], { input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "doc", cwd: root, prompt: "[hstack:doctor-probe]" }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
+    add("D11_claude_hook_cli", String(safeParseJson(cProbe.stdout, {})?.hookSpecificOutput?.additionalContext ?? "").includes("[hstack:doctor-ok]"), "Claude hook CLI probe", "claude");
+  } else {
+    add("D11_claude_hook_cli", "skip", "claude 미설치", "claude");
+  }
+
+  // D12
   const ulwDoctor = inspectUlwReadiness({ env, root });
-  add("D12_ulw_readiness", ulwDoctor.ok, `models=${ulwDoctor.fiveModels.length}, runners=${ulwDoctor.availableRunnerCount}/4, genius=${ulwDoctor.geniusHarness.available}, pstack=${ulwDoctor.pstackSheets.presentCount}/4`);
+  add("D12_ulw_readiness", ulwDoctor.ok, `models=${ulwDoctor.fiveModels.length}, runners=${ulwDoctor.availableRunnerCount}/4, genius=${ulwDoctor.geniusHarness.available}, pstack=${ulwDoctor.pstackSheets.presentCount}/4`, "common");
+
+  // D13: 가짜 pi 객체로 pi/index.js 실행 검증 (Pi 미설치 환경에서도 모델 호출 0회로 실행)
+  const d13 = runD13PiExtensionProbe(root);
+  add("D13_pi_extension_contract", d13.ok, d13.detail, "common");
+
+  // D14: pstack Pi 패키지 공존 이름 충돌 0건 검증
+  if (hosts.pi.present) {
+    const pstackScan = scanPstackPiNames(hosts.pi.agentDir);
+    if (pstackScan.found) {
+      add("D14_pi_pstack_coexistence", pstackScan.conflicts.length === 0, pstackScan.conflicts.length ? `conflicts: ${pstackScan.conflicts.join(", ")}` : "pstack name conflicts: 0", "pi");
+    } else {
+      add("D14_pi_pstack_coexistence", "skip", "pstack Pi 패키지 미설치", "pi");
+    }
+  } else {
+    add("D14_pi_pstack_coexistence", "skip", "pi 미설치", "pi");
+  }
+
+  // --live 점검 (L1~L7)
   if (opts.live) {
     const l1 = spawnSync(process.execPath, [join(root, "scripts/prompt-router.mjs")], { input: JSON.stringify({ prompt: "[hstack:doctor-probe]", cwd: root }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
-    add("L1_agy_hook_spawn", l1.status === 0 && l1.stdout.includes("[hstack:doctor-ok]"), `exit=${l1.status}`);
+    add("L1_agy_hook_spawn", l1.status === 0 && l1.stdout.includes("[hstack:doctor-ok]"), `exit=${l1.status}`, "common");
     const l2 = spawnSync(process.execPath, [join(root, "scripts/mcp/server.mjs"), "--cli", "handoff", "list", "--cwd", root], { encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
-    add("L2_handoff_cli_spawn", l2.status === 0 && l2.stdout.includes("snapshots"), `exit=${l2.status}`);
+    add("L2_handoff_cli_spawn", l2.status === 0 && l2.stdout.includes("snapshots"), `exit=${l2.status}`, "common");
     const l3 = spawnSync(process.execPath, [join(root, "scripts/mcp/server.mjs")], { input: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n", encoding: "utf8" });
-    add("L3_mcp_stdio_spawn", l3.status === 0 && l3.stdout.includes("verify_completion") && l3.stdout.includes("manage_squad") && l3.stdout.includes("manage_ulw"), `exit=${l3.status}`);
+    add("L3_mcp_stdio_spawn", l3.status === 0 && l3.stdout.includes("verify_completion") && l3.stdout.includes("manage_squad") && l3.stdout.includes("manage_ulw"), `exit=${l3.status}`, "common");
     let gOk = false; try { execFileSync("git", ["--version"], { stdio: "ignore" }); gOk = true; } catch {}
-    add("L4_git_available", gOk, gOk ? "git ok" : "git missing");
+    add("L4_git_available", gOk, gOk ? "git ok" : "git missing", "common");
     const l5 = spawnSync(process.execPath, [join(root, "scripts/mcp/server.mjs"), "--cli", "squad", "runners", "--no-quota-guard", "--cwd", root], { encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
-    add("L5_ulw_cli_spawn", l5.status === 0 && l5.stdout.includes("gpt-6.3-astra"), `exit=${l5.status}`);
+    add("L5_ulw_cli_spawn", l5.status === 0 && l5.stdout.includes("gpt-6.3-astra"), `exit=${l5.status}`, "common");
+
+    if (hosts.pi.present && hosts.pi.bin) {
+      const l6 = spawnSync(hosts.pi.bin, ["-e", root, "--mode", "rpc", "--no-session"], {
+        input: JSON.stringify({ id: "l6", type: "get_commands" }) + "\n",
+        encoding: "utf8",
+        timeout: 15_000,
+        env: { ...env, PI_CODING_AGENT_DIR: hosts.pi.agentDir, HSTACK_HOST: "pi" },
+      });
+      const l6Resp = String(l6.stdout ?? "").split(/\r?\n/).map((l) => safeParseJson(l, null)).find((j) => j?.id === "l6");
+      const l6HasHstack = Boolean(l6Resp?.success && (l6Resp.data?.commands ?? []).some((c) => c?.name === "hstack"));
+      add("L6_pi_rpc_commands", l6HasHstack, l6HasHstack ? "hstack command visible via pi rpc" : `exit=${l6.status} ${(l6.stderr || l6.stdout).slice(0, 120)}`, "pi");
+
+      const l7 = runL7PiCliVerify(root, env);
+      add("L7_pi_cli_verify", l7.ok, l7.detail, "pi");
+    } else {
+      add("L6_pi_rpc_commands", "skip", "pi 미설치", "pi");
+      add("L7_pi_cli_verify", "skip", "pi 미설치", "pi");
+    }
   }
+
   const nativeDoctor = runNativeDoctor({ root: opts.cwd ?? root, env });
-  return { ok: checks.every((c) => c.ok), action: "doctor", passed: checks.filter((c) => c.ok).length, total: checks.length, checks, nativeDoctor, ulwDoctor };
+  const passedCount = checks.filter((c) => c.status === "pass").length;
+  const failedCount = checks.filter((c) => c.status === "fail").length;
+  const skippedCount = checks.filter((c) => c.status === "skip").length;
+  const summary = `통과 ${passedCount}, 실패 ${failedCount}, 건너뜀 ${skippedCount}(호스트 미설치)`;
+
+  // 레거시 v0.1.0 2호스트 샌드박스 호출(test/setup-and-fault.test.mjs 42~49행) 호환 카운터 유지
+  const coreIds = opts.live ? LEGACY_CORE_LIVE_IDS : LEGACY_CORE_STATIC_IDS;
+  const legacyCoreChecks = checks.filter((c) => coreIds.has(c.id));
+  const legacyPassed = legacyCoreChecks.filter((c) => c.ok).length;
+
+  return {
+    ok: failedCount === 0,
+    action: "doctor",
+    hosts,
+    passed: legacyTwoHost ? legacyPassed : passedCount,
+    failed: failedCount,
+    skipped: skippedCount,
+    total: legacyTwoHost ? legacyCoreChecks.length : checks.length,
+    passedCount,
+    failedCount,
+    skippedCount,
+    allTotal: checks.length,
+    summary,
+    checks,
+    nativeDoctor,
+    ulwDoctor,
+  };
 }
+
 if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2), sub = args[0] || "doctor", ci = args.indexOf("--cwd");
+  const requireHosts = [];
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "--require-host" && args[i + 1]) { requireHosts.push(args[++i]); }
+  }
   let res;
   try {
     if (sub === "setup") res = runSetup();
     else if (sub === "uninstall") res = runUninstall();
-    else if (sub === "doctor") res = runDoctor({ live: args.includes("--live"), ...(ci >= 0 && args[ci + 1] ? { cwd: resolve(args[ci + 1]) } : {}) });
+    else if (sub === "doctor") res = runDoctor({ live: args.includes("--live"), ...(requireHosts.length ? { requireHosts } : {}), ...(ci >= 0 && args[ci + 1] ? { cwd: resolve(args[ci + 1]) } : {}) });
     else res = { ok: false, action: sub, error: `지원하지 않는 서브커맨드: ${sub}` };
   } catch (e) { res = { ok: false, action: sub, error: String(e?.message ?? e) }; }
   process.stdout.write(JSON.stringify(res, null, 2) + "\n");

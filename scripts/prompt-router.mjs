@@ -1,6 +1,6 @@
 // 계층 3 훅: PreInvocation / UserPromptSubmit 라우터 (한국어 사고 규칙, 고위험 사전 검토 지시, Doctor 탐침)
 import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
-import { agyContext, claudeContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
+import { agyContext, claudeContext, HOSTS, normalizeHookInput, translateHostToolNames } from "./host/host.mjs";
 import { ANCHOR_KO_THINKING, HAM_MODE_TURN_REMINDER, resolveEffectiveHamMode } from "./governance/constants.mjs";
 import { buildDiscourseBlueprintHint } from "./core/guard.mjs";
 import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
@@ -18,6 +18,10 @@ export function handlePreInvocation(rawInput, opts = {}) {
   const dataDir = opts.dataDir ?? defaultDataDir();
   const env = opts.env ?? process.env;
   const isWorker = Boolean(input.rootConversationId && input.conversationId && input.conversationId !== input.rootConversationId);
+  const isPiSub = input.host === HOSTS.PI && (
+    String(env.HSTACK_ULW_WORKER ?? "").trim() === "1"
+    || Boolean(String(env.PI_SUBAGENT_PARENT_SESSION ?? "").trim())
+  );
   const cfg = loadProjectConfig(input.cwd);
   const prompt = input.prompt ?? "";
   // Doctor 라이브 탐침 응답
@@ -55,12 +59,14 @@ export function handlePreInvocation(rawInput, opts = {}) {
       parts.push(buildDiscourseBlueprintHint(prompt, ctxHint));
     }
   }
-  if (!isWorker && resolveEffectiveHamMode(cfg, env) !== "off") {
+  if (!isWorker && !isPiSub && resolveEffectiveHamMode(cfg, env) !== "off") {
     parts.push(HAM_MODE_TURN_REMINDER);
   }
-  const challengerRef = input.host === HOSTS.CLAUDE
-    ? "`Agent`(`ham-challenger`)"
-    : "`invoke_subagent`(`TypeName: \"research\"`, 프롬프트에 `agents/ham-challenger.md` 포인터 명시 또는 `ham-challenger`)";
+  const challengerRef = input.host === HOSTS.PI
+    ? "`ham_agent`(`role: \"ham-challenger\"`)"
+    : (input.host === HOSTS.CLAUDE
+      ? "`Agent`(`ham-challenger`)"
+      : "`invoke_subagent`(`TypeName: \"research\"`, 프롬프트에 `agents/ham-challenger.md` 포인터 명시 또는 `ham-challenger`)");
   if (EXPLICIT_PREFLIGHT_SLASH_RE.test(prompt)) {
     parts.push(`사전 반론 검토 요청(\`ham-mode\` 내장 구 \`/preflight\` 호환)이다. 코드를 고치기 전에 ${challengerRef} 반론 검토를 받는다. 재설계 권고 판정이 나오면 사용자에게 묻지 말고 반론의 \`파일:줄\` 결함을 반영해 더 안전한 최소 변경안으로 재설계한 뒤 2라운드 재검토로 수렴해 구현한다.`);
   } else if (HIGH_RISK_PREFLIGHT_RE.test(prompt)) {
@@ -93,7 +99,9 @@ export function handlePreInvocation(rawInput, opts = {}) {
     } catch {}
   }
   const combined = parts.join("\n");
-  return input.host === HOSTS.CLAUDE ? claudeContext("UserPromptSubmit", combined) : agyContext(combined);
+  if (input.host === HOSTS.CLAUDE) return claudeContext("UserPromptSubmit", combined);
+  if (input.host === HOSTS.PI) return agyContext(translateHostToolNames(combined, HOSTS.PI));
+  return agyContext(combined);
 }
 if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePreInvocation(raw));

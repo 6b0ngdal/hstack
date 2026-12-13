@@ -5,8 +5,9 @@ import { loadProjectConfig } from "./governance/fact-ledger.mjs";
 import { formatNativeDoctorDriftNotice } from "./governance/native-harness.mjs";
 import { maybeRunThrottledStorageGc } from "./governance/tree-receipt.mjs";
 import { inspectTreeSealStatus } from "./loop2/scope.mjs";
+const PI_SESSION_AUTONOMOUS_CONTRACT = "무조작 자율 실행 계약: 고위험 변경은 `ham_agent`(`role: \"ham-auditor\"` 또는 `\"ham-challenger\"`) 또는 `ham_agent`(`role: \"ham-agent\"`)로 검증하고, 변경 없는 봉인 트리는 재감사하지 않는다.";
 export function buildSessionStartText(rawInput, opts = {}) {
-  const input = normalizeHookInput(rawInput, opts.host ?? HOSTS.ANTIGRAVITY);
+  const input = normalizeHookInput(rawInput, opts.host ?? null);
   try {
     maybeRunThrottledStorageGc({
       ...(opts.dataDir ? { dataDir: opts.dataDir } : {}),
@@ -15,11 +16,15 @@ export function buildSessionStartText(rawInput, opts = {}) {
   } catch {}
   const env = opts.env ?? process.env;
   const isWorker = Boolean(input.rootConversationId && input.conversationId && input.conversationId !== input.rootConversationId);
+  const isPiSub = input.host === HOSTS.PI && (
+    String(env.HSTACK_ULW_WORKER ?? "").trim() === "1"
+    || Boolean(String(env.PI_SUBAGENT_PARENT_SESSION ?? "").trim())
+  );
   const cfg = loadProjectConfig(input.cwd);
   const parts = [];
   if (cfg.language === "ko") parts.push(ANCHOR_KO_THINKING);
-  parts.push(SESSION_AUTONOMOUS_CONTRACT);
-  if (!isWorker && resolveEffectiveHamMode(cfg, env) !== "off") parts.push(HAM_MODE_SESSION_CONTEXT);
+  parts.push(input.host === HOSTS.PI ? PI_SESSION_AUTONOMOUS_CONTRACT : SESSION_AUTONOMOUS_CONTRACT);
+  if (!isWorker && !isPiSub && resolveEffectiveHamMode(cfg, env) !== "off") parts.push(HAM_MODE_SESSION_CONTEXT);
   try {
     const driftNotice = formatNativeDoctorDriftNotice({
       root: input.cwd,

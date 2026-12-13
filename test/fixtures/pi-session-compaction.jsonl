@@ -1,0 +1,19 @@
+{"type":"session","version":3,"id":"sess-compact-003","timestamp":"2026-12-13T00:00:00.000Z","cwd":"/tmp/demo"}
+{"type":"model_change","id":"mc1","parentId":null,"provider":"anthropic","modelId":"claude-sonnet"}
+{"type":"thinking_level_change","id":"tl1","parentId":"mc1","thinkingLevel":"medium"}
+{"type":"message","id":"c1","parentId":"tl1","message":{"role":"user","content":[{"type":"text","text":"압축 전 첫 요청"}]}}
+{"type":"message","id":"c2","parentId":"c1","message":{"role":"assistant","content":[{"type":"text","text":"압축 전 답변"}]}}
+{"type":"compaction","id":"cmp1","parentId":"c2","summary":"이전 작업 요약","tokensAfter":12345}
+{"type":"custom_message","id":"cm1","parentId":"cmp1","customType":"hstack-gate","content":"게이트 안내문: 검증을 먼저 실행하세요."}
+{"type":"custom_message","id":"cm2","parentId":"cm1","customType":"hstack-turn","content":"턴 안내문"}
+{"type":"custom_message","id":"cm3","parentId":"cm2","customType":"hstack-squad-done","content":"분업 작업이 완료되었습니다."}
+{"type":"message","id":"sys1","parentId":"cm3","message":{"role":"system","content":"내부 시스템 안내"}}
+{"type":"custom","id":"cu1","parentId":"sys1","customType":"hstack-meta","data":{"ok":true}}
+{"type":"usage","id":"us1","parentId":"cu1","tokens":100}
+{"type":"label","id":"lb1","parentId":"us1","targetId":"c1","label":"checkpoint"}
+{"type":"session_info","id":"si1","parentId":"lb1","name":"demo"}
+{"type":"context_edit","id":"ce1","parentId":"si1","action":"trim"}
+{"type":"branch_summary","id":"bs1","parentId":"ce1","summary":"가지 요약"}
+{"type":"message","id":"c3","parentId":"bs1","message":{"role":"user","content":[{"type":"text","text":"압축 뒤 실제 사용자 요청"}]}}
+{"type":"message","id":"c4","parentId":"c3","message":{"role":"assistant","content":[{"type":"text","text":"압축 뒤 답변"}]}}
+{"type":"custom_message","id":"cm4","parentId":"c4","customType":"hstack-gate","content":"완료 직전 게이트 차단 안내"}

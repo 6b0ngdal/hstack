@@ -35,11 +35,11 @@ description: 새 대화 시작부터 항상 기본으로 켜져 요청의 위험
 
 ## 전담 요원 3종 및 내장 CLI 빠른 참조
 
-| 요원 | 역할 | Antigravity 기본 호출 | Claude Code 호출 |
-| --- | --- | --- | --- |
-| `ham-challenger` | 착수 전 적대적 사전 반론 (읽기 전용) | `research` + `agents/ham-challenger.md` 포인터 | `Agent` (`ham-challenger`) |
-| `ham-agent` | `squad` 단위 실행 및 핸드오프 격리 작업 | `self` (`Workspace: "share"`) + `agents/ham-agent.md` 또는 `ham-agent` | `Agent` (`ham-agent`) |
-| `ham-auditor` | 완료 전 보안·정확성 독립 감사 (읽기 전용) | `research` + `agents/ham-auditor.md` 포인터 | `Agent` (`ham-auditor`) |
+| 요원 | 역할 | Antigravity 기본 호출 | Claude Code 호출 | Pi |
+| --- | --- | --- | --- | --- |
+| `ham-challenger` | 착수 전 적대적 사전 반론 (읽기 전용) | `research` + `agents/ham-challenger.md` 포인터 | `Agent` (`ham-challenger`) | `ham_agent`(`role: "ham-challenger"`) |
+| `ham-agent` | `squad` 단위 실행 및 핸드오프 격리 작업 | `self` (`Workspace: "share"`) + `agents/ham-agent.md` 또는 `ham-agent` | `Agent` (`ham-agent`) | `ham_agent`(`role: "ham-agent"`), 길거나 병렬이면 `manage_squad` |
+| `ham-auditor` | 완료 전 보안·정확성 독립 감사 (읽기 전용) | `research` + `agents/ham-auditor.md` 포인터 | `Agent` (`ham-auditor`) | `ham_agent`(`role: "ham-auditor"`) |
 
 ```sh
 # 5대 모델 정예 분업(squad) CLI는 skills/squad/SKILL.md 6절 참조

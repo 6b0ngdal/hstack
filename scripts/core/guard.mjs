@@ -96,6 +96,8 @@ const MAX_PROSE_SCAN_CHARS = 65_536;
 const INVISIBLE_ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 const SPECIAL_SPACE_RE = /[\u00A0\u202F]/g;
 const TECH_REQ_RE = /(?:코드(?:를|도)?\s*(?:보여|알려|작성|출력|적어|제공|짜|설명)|명령어(?:를|도)?\s*(?:보여|알려|출력|적어|제공|실행)|터미널\s*명령어|개발자\s*용어(?:로)?|기술적(?:으로)?\s*(?:설명|알려|상세)|정규식(?:을)?\s*(?:보여|알려)|함수\s*이름|변수\s*이름|에러\s*(?:원문|로그\s*원문)|(?:show|give|print|output|write)\s+(?:me\s+)?(?:the\s+)?(?:code|command|commands|snippet|regex|stack\s*trace))/i;
+const COPY_PROMPT_TARGET_RE = /(?:시스템\s*프롬프트|프롬프트|지시문|명령문|요청문|인계문)/;
+const COPY_PROMPT_ACTION_RE = /(?:작성|만들|정리|다듬|뽑아|복사|붙여\s*넣|(?:^|[\s"'.,!?])(?:써|짜)(?:\s*(?:줘|주|달|서|봐|보)|(?=$|[\s"'.,!?])))/;
 const STRICT_PROSE_REQ_RE = /(?:AI\s*(?:티|냄새|문체|슬롭|slop)\s*(?:없이|없애|제거|지워)|(?:사람|인간)(?:이|처럼)\s*(?:쓴\s*것처럼|자연스럽게)\s*(?:다듬|고쳐|써|윤문|작성)|완전\s*사람처럼|엄격(?:하게)?\s*(?:윤문|교정|문체)|\[hstack:strict-prose\])/i;
 const SYCOPHANTIC_OPEN_RE = /^(?:좋은\s*질문입니다|아주\s*좋은\s*(?:질문|지적|의견)입니다|핵심을\s*정확히\s*짚으셨습니다|정확히\s*핵심을\s*짚으셨습니다|네,\s*기꺼이\s*도와드리겠습니다|물론이죠[!.]?\s*(?:바로|기꺼이)|탁월한\s*(?:선택|질문|지적)입니다|정말\s*훌륭한\s*질문입니다)/;
 const CALLCENTER_CLOSE_RE = /(?:도움이\s*되셨기를\s*바랍니다|추가로\s*궁금하신\s*점이\s*(?:있으시면|있다면)\s*언제든|더\s*(?:궁금하신|필요한)\s*(?:점|것)이\s*있(?:으시면|다면)\s*언제든|언제든(?:지)?\s*편하게\s*(?:말씀해|질문해)\s*주세요|언제든\s*말씀해\s*주세요)[.!~\s]*$/;
@@ -117,6 +119,10 @@ export function sanitizeInvisibleChars(raw) {
 }
 export function isExplicitTechnicalRequest(prompt) {
   return typeof prompt === "string" && prompt.trim().length > 0 && TECH_REQ_RE.test(prompt);
+}
+export function isExplicitCopyablePromptRequest(prompt) {
+  if (typeof prompt !== "string" || !prompt.trim()) return false;
+  return COPY_PROMPT_TARGET_RE.test(prompt) && COPY_PROMPT_ACTION_RE.test(prompt);
 }
 export function isExplicitStrictProseRequest(prompt) {
   return typeof prompt === "string" && prompt.trim().length > 0 && STRICT_PROSE_REQ_RE.test(prompt);
@@ -143,7 +149,7 @@ function extractProseRegions(text) {
   }
   return { proseText: proseLines.join("\n"), proseLines, codeBlockCount };
 }
-export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false } = {}) {
+export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false, allowCopyBlock = false } = {}) {
   const empty = { status: "clean", severity: "none", score: 0, findings: [], summary: "" };
   if (typeof rawText !== "string" || !rawText.trim()) return empty;
   if (isExplicitForeignRequest(prompt)) return empty;
@@ -153,6 +159,7 @@ export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false
   SPECIAL_SPACE_RE.lastIndex = 0;
   const cleanedRaw = sanitizeInvisibleChars(clipped);
   const techAllowed = Boolean(allowTechnical || isExplicitTechnicalRequest(prompt));
+  const copyAllowed = Boolean(allowCopyBlock || isExplicitCopyablePromptRequest(prompt));
   const { proseText, proseLines, codeBlockCount } = extractProseRegions(cleanedRaw);
   const proseNoLinks = proseText.replace(/\[([^\[\]\n]{1,300})\]\([^()\s]{1,500}\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "");
   const proseNoCode = proseNoLinks.replace(/`[^`\n]{1,200}`/g, " ");
@@ -171,7 +178,7 @@ export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false
   const negM = NEG_CONTRAST_RE.exec(proseNoCode);
   if (negM) add("negative_contrast_frame", "S1", 3, "부정 대조 상투 구문", negM[0]);
   if (!techAllowed) {
-    if (codeBlockCount > 0) add("unrequested_code_block", "S1", 3, "요청 없는 코드 블록 노출", "```");
+    if (codeBlockCount > 0 && !copyAllowed) add("unrequested_code_block", "S1", 3, "요청 없는 코드 블록 노출", "```");
     const jargonM = HARD_JARGON_RE.exec(proseNoCode);
     if (jargonM) add("unrequested_jargon", "S1", 3, "요청 없는 개발자 전문 용어 노출", jargonM[0]);
     const cmdM = INLINE_CMD_RE.exec(proseNoLinks);
