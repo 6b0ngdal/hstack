@@ -234,14 +234,14 @@ test("T6: 안전 필터 우회 시 기밀 모드 유지, 읽기 전용 노드 �
   chmodSync(mockCli, 0o755);
   const synEnv = { ...BARE_ENV, PATH: `${binDir}:/usr/bin:/bin`, HOME: tmp("fake-home") };
   const shards = [
-    { shardId: "s1", claims: [{ text: "claim 1", citations: [{ file: "src/a.mjs", startLine: 1, endLine: 1 }] }] },
-    { shardId: "s2", claims: [{ text: "claim 2", citations: [{ file: "src/b.mjs", startLine: 1, endLine: 1 }] }] },
+    { shardId: "s1", claims: [{ text: "claim 1", citations: [{ path: "src/a.mjs", startLine: 1, endLine: 1 }] }] },
+    { shardId: "s2", claims: [{ text: "claim 2", citations: [{ path: "src/b.mjs", startLine: 1, endLine: 1 }] }] },
   ];
   const synWithCli = await runTwoStageLosslessSynthesis({ repoRoot: repo, shards, clusterSize: 2, confidentialMode: true, env: synEnv });
   assert.equal(synWithCli.ok, true);
   assert.equal(synWithCli.finalReport, "모의 요약 완료");
 
-  const synBare = await runTwoStageLosslessSynthesis({ repoRoot: repo, shards, clusterSize: 2, env: BARE_ENV });
+  const synBare = await runTwoStageLosslessSynthesis({ repoRoot: repo, shards, clusterSize: 2, env: { ...BARE_ENV, HOME: tmp("bare-home") } });
   assert.equal(synBare.ok, true);
   assert.match(synBare.finalReport, /무손실 종합 완료/);
 });

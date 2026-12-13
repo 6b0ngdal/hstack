@@ -99,7 +99,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
     if (ledger?.available) {
       const lastFail = Number.isFinite(Number(ledger.lastFailedVerifyStepIndex)) ? Number(ledger.lastFailedVerifyStepIndex) : -1;
       if (hasPass && lastFail >= 0 && lastFail >= (ledger.lastVerifyStepIndex ?? -1)) add("R6", "마지막 검증 명령 실행이 실패했습니다. 실패 원인을 수정하고 검증을 다시 통과시키세요.");
-      if (ledger.lastWriteStepIndex >= 0 && hasPass && ledger.lastVerifyStepIndex >= 0 && ledger.lastVerifyStepIndex < ledger.lastWriteStepIndex) add("R6", "마지막 파일 수정 이후 검증 명령을 재실행하지 않았습니다. 최종 수정 뒤 검증을 다시 실행하세요.");
+      if (ledger.lastWriteStepIndex >= 0 && hasPass && ledger.lastVerifyStepIndex >= 0 && ledger.lastVerifyStepIndex <= ledger.lastWriteStepIndex) add("R6", "마지막 파일 수정 이후 검증 명령을 재실행하지 않았습니다. 최종 수정 뒤 검증을 다시 실행하세요.");
     }
   }
   if (runs.some((r) => r?.outcome === "fail" && !isRedRun(r))) add("R7", "실패(fail) 상태인 검증 항목이 남아 있습니다.");

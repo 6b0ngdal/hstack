@@ -246,8 +246,10 @@ function expandBraces(s, n = 0) {
   }
   return [s];
 }
-const globRe = (abs) => new RegExp(`^${abs.split(/(\*\*\/|\*\*|\*|\?|\[!?[^\]]*\])/).map((p, i) => (i % 2 ? (p === "**/" ? "(?:.*/)?" : p === "**" ? ".*" : p === "*" ? "[^/]*" : p === "?" ? "[^/]" : p.replace(/^\[!/, "[^")) : p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("")}$`);
-const nameRe = (p, ci) => new RegExp(`^${p.split(/(\*|\?|\[!?[^\]]*\])/).map((x, i) => (i % 2 ? (x === "*" ? ".*" : x === "?" ? "." : x.replace(/^\[!/, "[^")) : x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("")}$`, ci ? "i" : "");
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const safeCharClass = (p) => { const cls = p.replace(/^\[!/, "[^"); try { new RegExp(cls); return cls; } catch { return escapeRegex(p); } };
+const globRe = (abs) => new RegExp(`^${abs.split(/(\*\*\/|\*\*|\*|\?|\[!?[^\]]*\])/).map((p, i) => (i % 2 ? (p === "**/" ? "(?:.*/)?" : p === "**" ? ".*" : p === "*" ? "[^/]*" : p === "?" ? "[^/]" : safeCharClass(p)) : escapeRegex(p))).join("")}$`);
+const nameRe = (p, ci) => new RegExp(`^${p.split(/(\*|\?|\[!?[^\]]*\])/).map((x, i) => (i % 2 ? (x === "*" ? ".*" : x === "?" ? "." : safeCharClass(x)) : escapeRegex(x))).join("")}$`, ci ? "i" : "");
 function readSmall(abs) { try { return openNoFollowRead(abs, 4 * 1024 * 1024) ?? ""; } catch { return ""; } }
 function findParse(args) {
   let k = 0;
@@ -292,15 +294,16 @@ function shellWriteTargets(cmd, base) {
   };
   const addPath = (abs, o) => {
     const g = abs.search(/[*?[]/);
-    if (g < 0) {
+    const tryLiteral = () => {
       const res = resolvePathRealOrMissing(abs, 64);
       if (res.unresolvable || !res.realAbs) return;
       let dir = false;
       try { dir = statSync(res.realAbs).isDirectory(); } catch { return; }
       if (!dir) addFile(res.realAbs, o.filter);
       else if (o.tree) under(res.realAbs, o);
-      return;
-    }
+    };
+    if (g < 0) { tryLiteral(); return; }
+    tryLiteral();
     const dirPart = abs.slice(0, abs.lastIndexOf("/", g) + 1), realDir = resolvePathRealOrMissing(dirPart, 64).realAbs;
     if (!realDir || !existsSync(realDir)) return;
     const gr = resolveGitRootFast(realDir) || topRoot;
@@ -358,10 +361,19 @@ function shellWriteTargets(cmd, base) {
   };
   const inline = (code, cwd) => {
     if (!code || !INLINE_WRITE_RE.test(code)) return false;
-    for (const m of code.replace(/(['"`])\s*\+\s*(['"`])/g, "").matchAll(/'([^'\n]*)'|"([^"\n]*)"|`([^`\n]*)`/g)) {
-      const lit = (m[1] ?? m[2] ?? m[3]).replace(/^\s*(?:\+?[<>]{1,2}|\+<)\s*/, "");
-      if (lit && !/\s/.test(lit)) addTarget(lit, cwd);
+    const folded = code.replace(/(['"`])\s*\+\s*(['"`])/g, "");
+    const addLit = (raw, o = {}) => { const lit = String(raw ?? "").trim(); if (lit && !/\s/.test(lit)) addTarget(lit, cwd, o); };
+    for (const m of folded.matchAll(/\b(?:(?:fs|fsp|promises|os|shutil|File)\s*\.\s*)?(writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream|unlink(?:Sync)?|rm(?:Sync|dirSync|tree|dirs)?|remove|truncate(?:Sync)?|chmod(?:Sync)?|sysopen|write|delete)\s*\(\s*(['"`])([^'"`\n]+)\2/g)) {
+      addLit(m[3], /rm|tree|dir/i.test(m[1]) ? TREE : {});
     }
+    for (const m of folded.matchAll(/\b(?:(?:fs|fsp|promises|os|shutil)\s*\.\s*)?(copyFile(?:Sync)?|cp(?:Sync)?|copy2?|copytree|move|rename(?:Sync)?|replace|symlink(?:Sync)?)\s*\(\s*(['"`])([^'"`\n]+)\2\s*,\s*(['"`])([^'"`\n]+)\4/g)) {
+      if (/^(?:move|rename|replace)/i.test(m[1])) addLit(m[3], TREE);
+      addLit(m[5], TREE);
+    }
+    for (const m of folded.matchAll(/\bopen(?:Sync)?\s*\(\s*(['"`])([^'"`\n]+)\1\s*,\s*(['"`])([^'"`\n]*[wax+][^'"`\n]*)\3/g)) addLit(m[2]);
+    for (const m of folded.matchAll(/\bopen\s*\(\s*[^,]+,\s*['"`]\s*(?:\+?>|\+<)\s*['"`]\s*,\s*(['"`])([^'"`\n]+)\1/g)) addLit(m[2]);
+    for (const m of folded.matchAll(/\bopen\s*\(\s*[^,]+,\s*(['"`])\s*(?:\+?>|\+<)\s*([^'"`\n]+)\1/g)) addLit(m[2]);
+    for (const m of folded.matchAll(/\bPath\s*\(\s*(['"`])([^'"`\n]+)\1\s*\)\s*\.\s*(?:write_text|write_bytes|touch|unlink|rmdir)\s*\(/g)) addLit(m[2]);
     return true;
   };
   const gitOp = (args, cwd, depth, pipe) => {

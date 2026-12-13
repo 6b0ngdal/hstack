@@ -190,7 +190,7 @@ export function selectNextScope({ repoRoot, allowSelfEdit = false, maxSliceFiles
     else if (sealedHash !== curHash) stale.push(rel);
   }
   for (const rel of Object.keys(seal.files)) {
-    if (!auditable.includes(rel) && (isGovernancePath(rel) || !existsSync(join(root, rel)))) stale.push(rel);
+    if (!auditable.includes(rel) && (!existsSync(join(root, rel)) || hashFileSha256(join(root, rel)) !== seal.files[rel])) stale.push(rel);
   }
   const drifted = [...stale, ...unaudited];
   if (!drifted.length) {
@@ -208,6 +208,7 @@ export function selectNextScope({ repoRoot, allowSelfEdit = false, maxSliceFiles
   const picked = [];
   const pickedSet = new Set();
   for (const f of drifted) {
+    if (!allowSelfEdit && SELF_LOOP2_RE.test(f)) continue;
     if (picked.length >= cap) break;
     picked.push(f);
     pickedSet.add(f);

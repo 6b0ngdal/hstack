@@ -76,6 +76,9 @@ export async function runLoop2({
     if (scope.allCoveredAndClean) {
       return { ok: true, status: "converged", roundsExecuted: rounds.length, scope, rules: rulesRes, rounds };
     }
+    if (!allowSelfEdit && scope.targetFiles.length === 0 && scope.driftedFiles.length > 0) {
+      return { ok: false, status: "drifted_unsealed", roundsExecuted: rounds.length, scope, message: "보호된 loop2 자체 모듈이 봉인과 다릅니다. 검증 후 `loop2 seal`로 재봉인하거나 `--allow-self-edit`를 지정하세요." };
+    }
     if (quotaGuard) {
       const q = await probeNativeQuotaAsync({ env });
       if (!q.ok && q.exhausted) return { ok: true, status: "quota_paused", roundsExecuted: rounds.length, scope, quota: q, rounds };

@@ -52,7 +52,8 @@ export function findBinaryInPath(binName, env = process.env) {
     const cand = join(d, binName);
     if (isExecutableFile(cand)) return cand;
   }
-  const localBin = join(homedir(), ".local", "bin", binName);
+  const home = env?.HOME?.trim() || homedir();
+  const localBin = join(home, ".local", "bin", binName);
   if (isExecutableFile(localBin)) return localBin;
   return null;
 }

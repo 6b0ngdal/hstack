@@ -20,6 +20,9 @@
 ## 실행 방법
 
 ```sh
+# Claude Code 마켓플레이스 설치
+/plugin install hstack --marketplace 6b0ngdal/hstack
+
 # 양 호스트(Antigravity + Claude Code 캐시) 동기화 설치
 node scripts/setup.mjs setup
 

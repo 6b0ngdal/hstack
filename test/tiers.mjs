@@ -10,7 +10,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TEST_DIR, "..");
 const REGRESS = [
   "regress-fix-docs.test.mjs", "regress-fix-gov.test.mjs", "regress-fix-hooks.test.mjs", "regress-fix-loop2.test.mjs",
-  "regress-fix-ulw-engine.test.mjs", "regress-fix-ulw-router.test.mjs", "regress-integrate.test.mjs",
+  "regress-fix-ulw-engine.test.mjs", "regress-fix-ulw-router.test.mjs", "regress-integrate.test.mjs", "regress-release-v01.test.mjs",
 ];
 export const TIERS = Object.freeze({
   fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS],

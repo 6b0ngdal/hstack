@@ -342,6 +342,7 @@ export async function runTwoStageLosslessSynthesis({
   repoRoot,
   shards = [],
   clusterSize = 12,
+  confidentialMode = false,
   env = process.env,
   customExecutor = null,
 } = {}) {
@@ -385,8 +386,20 @@ export async function runTwoStageLosslessSynthesis({
     };
   }
 
-  // 2. 1단계 중간 묶음 요약 (Gemini 4 Neon @high 병렬 실행)
-  const neonRoute = assignModelForNode({ category: "review-wide", role: "synthesize", estimatedContextTokens: 300_000 });
+  // 2. 1단계 중간 묶음 요약 (Gemini 4 Neon @high 또는 기밀/가용 실행기 병렬 실행)
+  const availableRunners = detectAvailableRunners(env);
+  const readOnlyRunners = Object.fromEntries(
+    Object.entries(availableRunners).map(([k, v]) => [k, k === "agy" ? { ...v, available: false } : v]),
+  );
+  const hasReadOnlyRunner = Object.values(readOnlyRunners).some((r) => r?.available);
+  const neonRoute = assignModelForNode({
+    category: "review-wide",
+    role: "review-wide",
+    estimatedContextTokens: 300_000,
+    confidentialMode: Boolean(confidentialMode),
+    availableRunners: readOnlyRunners,
+  });
+  const canInvokeStage1 = typeof customExecutor === "function" || (hasReadOnlyRunner && neonRoute.runner !== "agy" && Boolean(readOnlyRunners[neonRoute.runner]?.available));
   const clusters = [];
   for (let i = 0; i < list.length; i += cap) clusters.push(list.slice(i, i + cap));
 
@@ -396,11 +409,11 @@ export async function runTwoStageLosslessSynthesis({
     const memberClaims = allClaims.filter((c) => memberIds.includes(c.shardId));
     const memberFailures = allFailures.filter((f) => memberIds.includes(f.shardId));
     let summaryText = `묶음 ${idx + 1}(${memberIds.length}개 샤드): 핵심 주장 ${memberClaims.length}건, 보존 실패/예외 ${memberFailures.length}건.`;
-    if (typeof customExecutor === "function") {
+    if (canInvokeStage1) {
       const r = await runExternalWorker({
         runner: neonRoute.runner,
-        model: "gemini-4-neon",
-        effort: "high",
+        model: neonRoute.model,
+        effort: neonRoute.effort,
         prompt: `중간 묶음 요약(${clusterId}): 샤드 ${memberIds.join(", ")}의 주장 ${memberClaims.length}건과 실패 ${memberFailures.length}건을 누락 없이 압축하라.`,
         cwd: repoRoot,
         readOnly: true,
@@ -411,8 +424,8 @@ export async function runTwoStageLosslessSynthesis({
     }
     return {
       clusterId,
-      model: "gemini-4-neon",
-      effort: "high",
+      model: neonRoute.model,
+      effort: neonRoute.effort,
       memberShardIds: memberIds,
       claims: memberClaims,
       failures: memberFailures,
@@ -420,8 +433,15 @@ export async function runTwoStageLosslessSynthesis({
     };
   }));
 
-  // 3. 2단계 최종 종합 (Gemini 4 Carbon @high) + 무손실 명단 대조
-  const carbonRoute = assignModelForNode({ category: "synthesize", role: "synthesize", estimatedContextTokens: 400_000 });
+  // 3. 2단계 최종 종합 (Gemini 4 Carbon @high 또는 기밀/가용 실행기) + 무손실 명단 대조
+  const carbonRoute = assignModelForNode({
+    category: "synthesize",
+    role: "synthesize",
+    estimatedContextTokens: 400_000,
+    confidentialMode: Boolean(confidentialMode),
+    availableRunners: readOnlyRunners,
+  });
+  const canInvokeStage2 = typeof customExecutor === "function" || (hasReadOnlyRunner && carbonRoute.runner !== "agy" && Boolean(readOnlyRunners[carbonRoute.runner]?.available));
   const coveredShards = new Set(clusterSummaries.flatMap((c) => c.memberShardIds));
   const missingShardIds = expectedRoster.filter((id) => !coveredShards.has(id));
 
@@ -439,11 +459,11 @@ export async function runTwoStageLosslessSynthesis({
   }
 
   let finalReport = `총 ${expectedRoster.length}개 샤드(${clusterSummaries.length}개 중간 묶음) 무손실 종합 완료. 주장 ${dispositions.length}건(유지 ${dispositions.filter((d) => d.disposition === "retained").length}건, 중복 연결 ${dispositions.filter((d) => d.disposition === "duplicateOf").length}건), 실패·예외 보존 ${allFailures.length}건.`;
-  if (typeof customExecutor === "function") {
+  if (canInvokeStage2) {
     const r = await runExternalWorker({
       runner: carbonRoute.runner,
-      model: "gemini-4-carbon",
-      effort: "high",
+      model: carbonRoute.model,
+      effort: carbonRoute.effort,
       prompt: `최종 종합: ${clusterSummaries.length}개 중간 묶음 요약을 근거 누락 없이 통합 보고서로 작성하라.`,
       cwd: repoRoot,
       readOnly: true,
@@ -458,8 +478,8 @@ export async function runTwoStageLosslessSynthesis({
     status: missingShardIds.length === 0 ? "complete" : "partial",
     totalShards: expectedRoster.length,
     clusterCount: clusterSummaries.length,
-    stage1Model: "gemini-4-neon",
-    stage2Model: "gemini-4-carbon",
+    stage1Model: neonRoute.model,
+    stage2Model: carbonRoute.model,
     missingShardIds,
     retainedClaims: dispositions,
     preservedFailures: allFailures,
@@ -807,7 +827,19 @@ export async function runUlwGraph({
       nodeStates[n.id] = { ...prev, reusedFromCache: true };
     } else {
       const useDirectRoute = plan.mode === "direct_single" && plan.directRoute && !n.runner && (n.confidentialMode ?? confidentialMode) === confidentialMode;
-      const assignment = useDirectRoute ? { ...plan.directRoute } : assignModelForNode({
+      const assignment = useDirectRoute
+        ? (quotaStatus?.available
+          ? assignModelForNode({
+            category: plan.directRoute.category || "ultrabrain",
+            role: plan.directRoute.role || "architect",
+            prompt: n.prompt || goal,
+            estimatedContextTokens: n.estimatedContextTokens ?? estimatedContextTokens,
+            confidentialMode: n.confidentialMode ?? confidentialMode,
+            availableRunners: plan.availableRunners,
+            quotaStatus,
+          })
+          : { ...plan.directRoute })
+        : assignModelForNode({
         category: n.category || "unspecified-high",
         role: n.role || "build",
         prompt: n.prompt || goal,
@@ -947,7 +979,7 @@ export async function runUlwGraph({
       while (true) {
         if (signal?.aborted) return cancelNode();
         st.attempts++;
-        if (hasWrite && !currentWorktree) {
+        if (!currentWorktree) {
           nodeBaseSha = mergeQueue.acceptedTip;
           currentWorktree = await provisionSiblingWorktree({
             repoRoot: absRepo,
@@ -960,7 +992,7 @@ export async function runUlwGraph({
           });
           st.worktreePath = currentWorktree.worktreePath;
         }
-        const execDir = hasWrite ? currentWorktree.worktreePath : absRepo;
+        const execDir = currentWorktree.worktreePath;
         const directive = buildWorkerDirectivePrompt({
           node,
           assignment: st.assignment,
@@ -973,7 +1005,7 @@ export async function runUlwGraph({
         });
 
         const nodeTmpDir = currentWorktree?.tmpDir || join(paths.dir, "tmp", safeNodeDirSlug(nodeId));
-        const liveSnapBefore = hasWrite ? null : await snapshotLiveRepo(absRepo, env);
+        const roSnapBefore = hasWrite ? null : await snapshotLiveRepo(execDir, env);
         // 작업원 실행(보안 필터 오탐 시 Claude Mythos 5.2로 즉시 우회)
         let workerRes = await runExternalWorker({
           runner: st.assignment.runner,
@@ -995,6 +1027,8 @@ export async function runUlwGraph({
             category: node.category || "ultrabrain",
             role: node.role || "build",
             prompt: node.prompt,
+            estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
+            confidentialMode: node.confidentialMode ?? confidentialMode,
             securityFilterBypass: true,
             availableRunners: plan.availableRunners,
             quotaStatus,
@@ -1032,7 +1066,7 @@ export async function runUlwGraph({
               emit("NodeBoundaryFallback", { nodeId, from: `${st.assignment.model}:${st.assignment.effort}`, to: `${fb.model}:${fb.effort}` });
             }
             st.assignment = { ...fb, fallbacks: [] };
-            const fbDir = hasWrite ? currentWorktree.worktreePath : absRepo;
+            const fbDir = currentWorktree.worktreePath;
             const fbDirective = buildWorkerDirectivePrompt({
               node, assignment: st.assignment, runGoal: goal, worktreeDir: fbDir, handoffReadPaths, handoffWritePath: st.handoffPath, repairBrief, env,
             });
@@ -1054,8 +1088,8 @@ export async function runUlwGraph({
           }
         }
 
-        if (!hasWrite && await snapshotLiveRepo(absRepo, env) !== liveSnapBefore) {
-          workerRes = { ok: false, failureKind: "read_only_write_detected", rawStderr: "읽기 전용 노드 실행 중 메인 작업 폴더(추적 파일·새 파일·HEAD) 변경 감지" };
+        if (!hasWrite && await snapshotLiveRepo(currentWorktree.worktreePath, env) !== roSnapBefore) {
+          workerRes = { ok: false, failureKind: "read_only_write_detected", rawStderr: "읽기 전용 노드 실행 중 격리 작업방(추적 파일·새 파일·HEAD) 변경 감지" };
         }
         if (signal?.aborted) return cancelNode();
         // 워커 완료 주장은 무조건 불신(reported_done) -> 실물 검문소 진입
@@ -1196,15 +1230,17 @@ export async function runUlwGraph({
               return { ok: true, nodeId };
             }
           } else {
-            const arch = archiveWorktreeArtifacts({
+            const cleanRo = await cleanupSiblingWorktree({
               repoRoot: absRepo,
               runId,
               nodeId,
-              worktreePath: null,
+              worktreePath: currentWorktree.worktreePath,
               extraArtifacts: { "handoff.md": handoffText, "result.json": { nodeId, assignment: st.assignment, outputDigest: st.outputDigest } },
               dataDir,
+              env,
             });
-            st.archiveDir = arch.archiveDir;
+            st.archiveDir = cleanRo.archived.archiveDir;
+            currentWorktree = null;
             st.status = "accepted";
             st.timeline.finishedAtMs = Date.now();
             emit("NodeAccepted", { nodeId, outputDigest: st.outputDigest });
@@ -1703,7 +1739,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     if (sub === "synthesize") {
       const spec = readJsonArg(specArg);
       if (!spec?.shards) return emit({ ok: false, error: "shards가 포함된 --spec JSON이 필요합니다." }, 1);
-      const res = await runTwoStageLosslessSynthesis({ repoRoot: root, shards: spec.shards, clusterSize: spec.clusterSize, env });
+      const res = await runTwoStageLosslessSynthesis({ repoRoot: root, shards: spec.shards, clusterSize: spec.clusterSize, confidentialMode: Boolean(spec.confidentialMode), env });
       return emit(res, res.ok ? 0 : 1);
     }
     if (sub === "library") {

@@ -140,8 +140,11 @@ function matchManifest(srcH, dstRoot, allowedTop) {
 export function runSetup(opts = {}) {
   const env = opts.env ?? process.env, srcRoot = opts.srcRoot ?? PLUGIN_ROOT, agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
   ensureDir(dataDir, 0o700);
-  if (resolve(srcRoot) !== resolve(agyDst)) syncDir(srcRoot, agyDst);
-  const claudeSynced = inspectClaudeInstalls(env).valid.map((p) => { syncDir(srcRoot, p); return p; });
+  const claudeValid = inspectClaudeInstalls(env).valid;
+  const claudeDirExists = existsSync(resolveClaudeConfigDir(env));
+  const shouldSyncAgy = Boolean(opts.forceAntigravity) || existsSync(agyConfigDir(env)) || (!claudeDirExists && claudeValid.length === 0);
+  if (shouldSyncAgy && resolve(srcRoot) !== resolve(agyDst)) syncDir(srcRoot, agyDst);
+  const claudeSynced = claudeValid.map((p) => { syncDir(srcRoot, p); return p; });
   return { ok: true, action: "setup", source: srcRoot, antigravityDir: agyDst, claudeSynced, dataDir };
 }
 export function runUninstall(opts = {}) {
