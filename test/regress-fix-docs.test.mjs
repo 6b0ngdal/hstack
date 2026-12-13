@@ -15,9 +15,9 @@ const read = (rel) => readFileSync(join(REPO_ROOT, rel), "utf8");
 const d7 = (doc) => doc.checks.find((c) => c.id === "D7_agy_installed");
 
 function registerClaudeInstall(claudeDir) {
-  const plugins = join(claudeDir, "plugins"), inst = join(plugins, "cache", "hstack-local", "hstack", "0.1.0");
+  const plugins = join(claudeDir, "plugins"), inst = join(plugins, "cache", "hstack", "hstack", "0.1.0");
   mkdirSync(inst, { recursive: true });
-  writeFileSync(join(plugins, "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "hstack@hstack-local": [{ scope: "user", installPath: inst, version: "0.1.0" }] } }));
+  writeFileSync(join(plugins, "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "hstack@hstack": [{ scope: "user", installPath: inst, version: "0.1.0" }] } }));
   return inst;
 }
 
