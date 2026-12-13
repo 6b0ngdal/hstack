@@ -15,7 +15,7 @@ const REPO_ROOT = resolve(import.meta.dirname, "..");
 function makeFakePiBin(binDir, logFile, settingsFile) {
   mkdirSync(binDir, { recursive: true });
   const piBin = join(binDir, "pi");
-  const script = `#!/usr/bin/env node
+  const script = `#!${process.execPath}
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 const args = process.argv.slice(2);

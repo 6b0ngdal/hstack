@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { cleanGitEnv, computeWorkspaceKey, writeJsonAtomic } from "../scripts/core/io.mjs";
@@ -20,8 +20,11 @@ const {
   spawnDetachedUlwRun,
 } = engineMod;
 
-const BARE_ENV = { ...process.env, PATH: "/usr/bin:/bin" };
 const OUTERS = [];
+const NODE_ONLY_BIN = mkdtempSync(join(tmpdir(), "hstack-s9-nodebin-"));
+symlinkSync(process.execPath, join(NODE_ONLY_BIN, "node"));
+OUTERS.push(NODE_ONLY_BIN);
+const BARE_ENV = { ...process.env, PATH: `${NODE_ONLY_BIN}:/usr/bin:/bin` };
 test.after(() => {
   for (const d of OUTERS) {
     try { rmSync(d, { recursive: true, force: true }); } catch {}
