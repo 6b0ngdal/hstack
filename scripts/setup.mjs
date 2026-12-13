@@ -179,7 +179,7 @@ export function detectHosts(env = process.env, opts = {}) {
   const piAgentDir = resolvePiAgentDir(env);
   const piBin = legacyTwoHost ? null : findBinaryInPath("pi", env);
   const piSettings = legacyTwoHost ? { hasSettings: false, packages: [] } : readPiPackagesList(piAgentDir);
-  let declared = false, source = null, resolvedRoot = null;
+  const declarations = [];
   if (!legacyTwoHost) {
     for (const pkgSrc of piSettings.packages) {
       const candRoot = resolvePiPackageRoot(piAgentDir, pkgSrc);
@@ -189,20 +189,16 @@ export function detectHosts(env = process.env, opts = {}) {
       const isGitHstack = /^git:.*\/hstack(?:\.git)?(?:[@#].*)?$/i.test(pkgSrc);
       const candPkg = candRoot ? readJsonSafe(join(candRoot, "package.json"), null) : null;
       const isHstackName = candPkg?.name === "hstack";
-      if (isSameLocal || isGitHstack || isHstackName) {
-        declared = true;
-        source = pkgSrc;
-        resolvedRoot = candRoot;
-        break;
-      }
+      if (isSameLocal || isGitHstack || isHstackName) declarations.push({ source: pkgSrc, resolvedRoot: candRoot });
     }
   }
+  const [first] = declarations;
   const piPresent = !legacyTwoHost && (piSettings.hasSettings || Boolean(piBin));
 
   return {
     antigravity: { present: existsSync(agyDir), dir: agyDir },
     claude: { present: existsSync(claudeDir) || claudeInstalls.length > 0, installs: claudeInstalls },
-    pi: { present: piPresent, agentDir: piAgentDir, bin: piBin, declared, source, resolvedRoot },
+    pi: { present: piPresent, agentDir: piAgentDir, bin: piBin, declared: Boolean(first), source: first?.source ?? null, resolvedRoot: first?.resolvedRoot ?? null, sources: declarations.map((d) => d.source) },
   };
 }
 
@@ -308,15 +304,17 @@ export function runUninstall(opts = {}) {
   }
 
   let piRemoved = false, piError = null;
-  if (hostSelected(explicitHosts, "pi", hosts.pi.present) && hosts.pi.declared && hosts.pi.source) {
+  if (hostSelected(explicitHosts, "pi", hosts.pi.present) && hosts.pi.declared) {
     if (hosts.pi.bin) {
-      const r = spawnSync(hosts.pi.bin, ["remove", hosts.pi.source], {
-        encoding: "utf8",
-        timeout: 30_000,
-        env: { ...env, PI_CODING_AGENT_DIR: hosts.pi.agentDir },
-      });
-      if (r.status === 0 && !r.error) piRemoved = true;
-      else piError = (r.stderr || r.stdout || String(r.error ?? "pi remove failed")).trim();
+      for (const src of hosts.pi.sources) {
+        const r = spawnSync(hosts.pi.bin, ["remove", src], {
+          encoding: "utf8",
+          timeout: 30_000,
+          env: { ...env, PI_CODING_AGENT_DIR: hosts.pi.agentDir },
+        });
+        if (r.status === 0 && !r.error) piRemoved = true;
+        else { piError = (r.stderr || r.stdout || String(r.error ?? "pi remove failed")).trim(); break; }
+      }
     } else {
       piError = "pi 실행 파일을 찾을 수 없습니다.";
     }
@@ -580,6 +578,8 @@ export function runDoctor(opts = {}) {
   if (hosts.pi.present) {
     if (!hosts.pi.declared) {
       add("D7_pi_installed", "fail", "Pi에 hstack 패키지가 선언되지 않음 (node scripts/setup.mjs setup 실행 필요)", "pi");
+    } else if (hosts.pi.sources.length > 1) {
+      add("D7_pi_installed", "fail", `Pi에 hstack이 ${hosts.pi.sources.length}번 선언되어 도구 이름 충돌로 pi가 시작되지 않음: ${hosts.pi.sources.join(", ")} (하나만 남기고 pi remove <출처> 실행)`, "pi");
     } else if (!piOk) {
       add("D7_pi_installed", "fail", `Pi 선언 패키지 버전 불일치(${piPkg?.version ?? "unknown"} vs ${rootPkg?.version ?? "unknown"})`, "pi");
     } else {

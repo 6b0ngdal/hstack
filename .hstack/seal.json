@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "sealedAt": "2026-12-13T04:47:29.502Z",
-  "head": "0a8f9e1e960ea62dfd013e4981d7ec8beb3f673d",
+  "sealedAt": "2026-12-13T05:27:11.791Z",
+  "head": "5711ab225489a16e6ad72a5ae53fb17400f01098",
   "verifyCmd": "node test/tiers.mjs fast",
   "fileCount": 54,
   "files": {
@@ -46,7 +46,7 @@
     "scripts/pre-tool-use.mjs": "08166c5cd15d292b06675acee568aaf0fb75b0bea55c6b27142527765734b2af",
     "scripts/prompt-router.mjs": "345b65f52ede58635cd41ce8fd65d5d75bc6b92e1f495542aab12d2f952ea1f9",
     "scripts/session-start.mjs": "c841af88995da90fe5f95e3f376398c1fe20836707ae249ba4ef19d7de729f4a",
-    "scripts/setup.mjs": "eae8b3d21b9515ebaa11c123570de3c8b6301aec840a828aeb0249ae639e6a2a",
+    "scripts/setup.mjs": "bd11242383e88c311eefd4bd440136724ef1c3408dd51a54c7a202667cfb74da",
     "scripts/stop.mjs": "ef35ea07cdeea0a95ddd238da94df108f198f7eff62e8faf2a042802b7abc6a2",
     "scripts/ulw/control.mjs": "fc2fb5058536e754eb4d8a458c962559221a431567ea093e49f361c2dfbca957",
     "scripts/ulw/criteria.mjs": "cddfcb3b0f9f8eb13316fdd7ebdc152114a38078eafe8b71ff73012eae0a7e37",
