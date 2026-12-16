@@ -17,7 +17,7 @@ const V011_TESTS = [
   "hooks-pi-branch.test.mjs", "mcp-pi-and-squad-actions.test.mjs", "pi-adapter.test.mjs",
   "squad-control.test.mjs", "squad-review.test.mjs", "squad-criteria.test.mjs",
   "squad-runners-router.test.mjs", "squad-engine-v011.test.mjs", "setup-hosts.test.mjs",
-  "regress-release-v011.test.mjs",
+  "regress-release-v011.test.mjs", "regress-v011-hardening.test.mjs",
 ];
 export const TIERS = Object.freeze({
   fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS],
