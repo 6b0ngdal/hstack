@@ -177,6 +177,11 @@ export function ensureTurnBaseline(cid, cwd, dataDir = defaultDataDir(), turnKey
   if (!cid) return false;
   const p = baselinePath(cid, dataDir);
   if (isSymlink(p)) return false;
+  const fastTop = resolveGitTopFast(cwd);
+  if (fastTop && existsSync(p)) {
+    const fastRec = readJsonSafe(p, null);
+    if (fastRec && isValidTreeOid(fastRec.trees?.[fastTop])) return false;
+  }
   try {
     return withFileLock(baseLock(cid, dataDir), () => {
       const meta = resolveGitPathsAndHead(cwd), gh = meta ? { top: meta.top, head: meta.head } : null;

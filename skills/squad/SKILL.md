@@ -49,7 +49,7 @@ description: 5대 모델(GPT-6.3 Astra, Claude Mythos 5.2, Claude Opus 5.5, Gemi
 ## 6. MCP 및 CLI 호출 방법
 
 - **MCP / Pi 도구**: `manage_squad` (Antigravity: `mcp_hstack_gate_manage_squad`, Claude Code: `mcp__plugin_hstack_gate__manage_squad`, Pi: `manage_squad`, 하위 호환 별칭 `manage_ulw` 동일 지원)
-  - 지원 액션: `plan`, `start_detached`, `status`, `wait`, `events`, `cancel`, `steer`, `runners`, `verify_citations`, `library_save`, `library_load`, `library_list`, `library_delete`
+  - 지원 액션: `plan`, `start_detached`, `retry`, `amend`, `status`, `wait`, `events`, `cancel`, `steer`, `runners`, `verify_citations`, `library_save`, `library_load`, `library_list`, `library_delete`
 - **CLI 실행** (`--cli squad` 기본, `--cli ham` 및 `--cli ulw` 별칭 동일 지원):
 
 ```sh

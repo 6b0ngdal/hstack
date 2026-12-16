@@ -55,8 +55,10 @@ export function defaultDataDir(env = process.env) {
 }
 export function resolveSharedStoreBaseDir(subDir = "handoffs", explicitDataDir = null, env = process.env) {
   if (isReservedName(subDir)) throw new Error(`유효하지 않은 스토어 경로: ${subDir}`);
-  const pinned = explicitDataDir || env[DATA_DIR_ENV];
-  if (pinned && String(pinned).trim()) return join(canonDataDir(String(pinned).trim()), subDir);
+  if (explicitDataDir && String(explicitDataDir).trim()) return join(canonDataDir(String(explicitDataDir).trim()), subDir);
+  const envPinned = env[DATA_DIR_ENV]?.trim();
+  const piDefault = canonDataDir(join(resolvePiAgentDir(env), "hstack"));
+  if (envPinned && canonDataDir(envPinned) !== piDefault) return join(canonDataDir(envPinned), subDir);
   const cand = [safePluginDataEnv(env), env.CLAUDE_PLUGIN_DATA?.trim(), env.AGY_PLUGIN_DATA?.trim()].find(Boolean);
   if (cand) {
     const r = resolve(cand);

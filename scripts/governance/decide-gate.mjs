@@ -49,7 +49,16 @@ function cmdKeys(cmd) {
   const keys = new Set([full, normCmd(full.replace(ENV_PREFIX_RE, ""))]);
   for (const s of full.split(/\s*&&\s*/)) {
     const n = normCmd(s);
-    if (n && !/^cd\s+/i.test(n)) { keys.add(n); keys.add(normCmd(n.replace(ENV_PREFIX_RE, ""))); }
+    if (n && !/^cd\s+/i.test(n)) {
+      keys.add(n);
+      keys.add(normCmd(n.replace(ENV_PREFIX_RE, "")));
+      if (/(?:^|\s)(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(n)) {
+        for (const m of n.matchAll(/["']([^"']{3,200})["']/g)) {
+          const inner = normCmd(m[1]);
+          if (inner) keys.add(inner);
+        }
+      }
+    }
   }
   return [...keys].filter(Boolean);
 }

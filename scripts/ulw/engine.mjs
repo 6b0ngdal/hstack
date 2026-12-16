@@ -595,6 +595,7 @@ export async function runCrossFamilyReviewGate({
   reviewExecutor = null,
   reviewWorktree = null,
   reviewInput = null,
+  reviewInputWide = null,
   reviewRound = 1,
   previousFindings = [],
   reviewerSessions = null,
@@ -718,7 +719,7 @@ export async function runCrossFamilyReviewGate({
     return { verdict, findings: verdict === "PASS" ? [] : [{ summary: text.slice(0, 400), evidenceVerified: false }], raw: text };
   };
 
-  const basePrompt = (lens) => {
+  const basePrompt = (lens, activeInput = reviewInput) => {
     if (!structuredMode) {
       return [
         `[교차 검수 (${lens})] 변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
@@ -732,10 +733,10 @@ export async function runCrossFamilyReviewGate({
       `심사 작업방: ${workCwd}`,
       `변경 파일: ${changedFiles.join(", ") || "(없음)"}`,
     ];
-    if (reviewInput?.stat) lines.push(`변경 통계:\n${reviewInput.stat}`);
-    if (reviewInput?.fullDiffPath) lines.push(`전체 diff 파일: ${reviewInput.fullDiffPath}`);
-    if (reviewRound >= 2 && reviewInput?.incrementalDiffPath) lines.push(`증분 diff 파일: ${reviewInput.incrementalDiffPath}`);
-    if (reviewInput?.inlineText) lines.push(`변경 diff:\n${reviewInput.inlineText}`);
+    if (activeInput?.stat) lines.push(`변경 통계:\n${activeInput.stat}`);
+    if (activeInput?.fullDiffPath) lines.push(`전체 diff 파일: ${activeInput.fullDiffPath}`);
+    if (reviewRound >= 2 && activeInput?.incrementalDiffPath) lines.push(`증분 diff 파일: ${activeInput.incrementalDiffPath}`);
+    if (activeInput?.inlineText) lines.push(`변경 diff:\n${activeInput.inlineText}`);
     if (previousFindings.length) {
       lines.push(`이전 라운드 확인 지적(해소 여부를 resolved/unresolved에 표기):\n${JSON.stringify(previousFindings)}`);
     }
@@ -770,8 +771,8 @@ export async function runCrossFamilyReviewGate({
   }
 
   const [deepR1, wideR1] = await Promise.all([
-    runReviewer("deep", reviewers.deep, basePrompt("깊은 논리·계약 검수"), 1, { useSession: structuredMode }),
-    runReviewer("wide", reviewers.wide, basePrompt("넓은 영향·회귀 검수"), 1, { useSession: structuredMode }),
+    runReviewer("deep", reviewers.deep, basePrompt("깊은 논리·계약 검수", reviewInput), 1, { useSession: structuredMode }),
+    runReviewer("wide", reviewers.wide, basePrompt("넓은 영향·회귀 검수", reviewInputWide || reviewInput), 1, { useSession: structuredMode }),
   ]);
 
   const rounds = [{ round: 1, deep: deepR1, wide: wideR1 }];
@@ -2219,6 +2220,19 @@ export async function runUlwGraph({
             env,
           });
           const fullBytes = existsSync(rInput.fullDiffPath) ? Buffer.byteLength(readFileSync(rInput.fullDiffPath, "utf8"), "utf8") : 0;
+          const rInputWide = fullBytes > REVIEW_LIMITS.inlineBytesDefault
+            ? await buildReviewInput({
+              repoRoot: absRepo,
+              runDir: paths.dir,
+              baseSha,
+              prevTip: reviewRoundCounter >= 2 ? (lastReviewTip || "") : "",
+              acceptedTip: mergeQueue.acceptedTip,
+              round: reviewRoundCounter,
+              reviewWorktree: reviewWt.path,
+              inlineBytes: REVIEW_LIMITS.inlineBytesWide,
+              env,
+            })
+            : rInput;
           emit("ReviewInputPrepared", {
             round: reviewRoundCounter,
             fullBytes,
@@ -2240,6 +2254,7 @@ export async function runUlwGraph({
             reviewExecutor,
             reviewWorktree: reviewWt.path,
             reviewInput: rInput,
+            reviewInputWide: rInputWide,
             reviewRound: reviewRoundCounter,
             previousFindings: prevReviewFindings,
             reviewerSessions,
@@ -2489,7 +2504,10 @@ export async function retryUlwRun({
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  if (prevRaw.status === "running") return { ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry할 수 있습니다." };
+  const retryRunDir = runPaths(dataDir, computeWorkspaceKey(absRepo), runId).dir;
+  if (prevRaw.status === "running" && readLiveness(retryRunDir).state === "alive") {
+    return { ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry할 수 있습니다." };
+  }
   const prev = normalizeExistingState(prevRaw);
 
   const targetSet = nodeIds?.length ? new Set(nodeIds) : null;
@@ -2545,7 +2563,10 @@ export async function amendUlwRun({
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  if (prevRaw.status === "running") return { ok: false, code: "ERR_AMEND_RUNNING_NODE", error: "실행 중인 작업은 정착 후 amend할 수 있습니다." };
+  const amendRunDir = runPaths(dataDir, computeWorkspaceKey(absRepo), runId).dir;
+  if (prevRaw.status === "running" && readLiveness(amendRunDir).state === "alive") {
+    return { ok: false, code: "ERR_AMEND_RUNNING_NODE", error: "실행 중인 작업은 정착 후 amend할 수 있습니다." };
+  }
   const prev = normalizeExistingState(prevRaw);
 
   const byId = new Map(nodes.map((n) => [n.id, n]));

@@ -15,6 +15,7 @@ import {
   resolveGitPathsAndHead, resolveGitTopFast,
 } from "./governance/tree-receipt.mjs";
 import { hashFileSha256, isAuditOrBugHuntPrompt, isTestFilePath, loadTreeSeal } from "./loop2/scope.mjs";
+import { checkUiLabelsForInput } from "./pre-tool-use.mjs";
 
 const AUTO_HANDOFF_TOKENS = 150_000;
 const RELAY_TOKENS = 380_000;
@@ -634,6 +635,8 @@ function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
 export function handlePreToolGate(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host), dataDir = opts.dataDir ?? defaultDataDir();
   const toolName = input.toolName, rawName = input.rawToolName;
+  const uiDenied = checkUiLabelsForInput(input, { dataDir });
+  if (uiDenied) return uiDenied;
   if (ALL_HSTACK_MCP_TOOLS.has(toolName) || ALL_HSTACK_MCP_TOOLS.has(rawName)) {
     if (input.host === HOSTS.PI) return formatPreToolResponse({ decision: "allow" }, input.host);
     if (input.host === HOSTS.CLAUDE && input.conversationId && input.transcriptPath) {
@@ -733,6 +736,13 @@ export function handlePreToolGate(rawInput, opts = {}) {
     for (const e of edits) if (e.unresolvable) return formatPreToolResponse({ decision: "deny", reason: `[서킷브레이커 차단] 쓰기 대상 심볼릭 링크(${e.rawPath || e.path})의 실제 경로를 확인할 수 없어 편집을 차단했다.` }, input.host);
     const { ledger, deny } = policyDeny(input, edits, { dataDir, getCfg });
     if (deny) return deny;
+    if (typeof input.toolArgs?.verify === "string" && input.toolArgs.verify.trim()) {
+      const vTargets = shellWriteTargets(input.toolArgs.verify, effBase);
+      if (vTargets.length) {
+        const { deny: vDeny } = policyDeny(input, vTargets, { dataDir, getCfg, shell: true });
+        if (vDeny) return vDeny;
+      }
+    }
     if (input.baselineKey) {
       const byRepo = new Map();
       for (const e of edits) {

@@ -46,7 +46,7 @@
 ## 네이티브 스웜(`/swarm`, `/teamwork`) 및 워크플로 워커 브리프 표준 계약
 
 - pstack 설치 시 모든 워커 브리프의 첫 줄에 `poteto-mode/worker.md` 열람 지시를 명시하고(미설치면 생략), 담당 파일 소유권(비겹침 슬라이스)과 완료 기준을 고정한다.
-- `agy-fast` CLI가 설치된 환경에서는 워커가 `node "<agy-fast>/dist/mcp-server.mjs" --cli`로 검색·편집·병렬 점검을 일괄 실행한다.
+- `agyfast-rs` CLI가 설치된 환경에서는 워커가 `agyfast-rs cli <search|outline|edit|check> --cwd <dir>`(구형 `agy-fast`는 `node "<agy-fast>/dist/mcp-server.mjs" --cli`)로 검색·편집·병렬 점검을 일괄 실행한다.
 - 스웜·격리 워커는 완료 보고 직전 반드시 `node <plugin>/scripts/mcp/server.mjs --cli verify --cwd <dir> --modified <csv> --inspected <csv> --verify-cmd "<cmd>" --conversation-id <id> [--root-conversation-id <rootId>]`를 실행해 `treeOid` 영수증을 발급받고 보고서에 포함한다.
 - 코디네이터는 워커의 작업을 `kill`하기 전에 반드시 브랜치·작업 트리를 먼저 병합하고 워커 영수증(`treeOid`) 및 고위험(`TIER_0`/`TIER_1`) 독립 감사 통과를 확인한다.
 - `swarm_pane`의 `plan.json`은 단계 나열이 아닌 결과물·영수증 중심으로 유지하며, 컨텍스트 포화(380k+) 또는 코드 드리프트 시 `server.mjs --cli relay`로 핀 고정 스냅샷을 저장한다. 후속 대화 자동 기동은 Antigravity LS 주소가 있을 때만 일어나며, 그 밖의 호스트에서 `relayed: false`가 돌아오면 `snapshotId`를 `manage_handoff` load로 불러와 `ham-agent` 위임으로 이어간다.

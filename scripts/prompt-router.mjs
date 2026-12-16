@@ -29,10 +29,22 @@ export function handlePreInvocation(rawInput, opts = {}) {
     const line = "[hstack:doctor-ok]";
     return input.host === HOSTS.CLAUDE ? claudeContext("UserPromptSubmit", line) : agyContext(line);
   }
+  if (input.host === HOSTS.ANTIGRAVITY && typeof input.invocationNum === "number" && input.invocationNum >= 1 && !prompt.trim()) {
+    return {};
+  }
+  let cachedLedger = null;
+  const getLedger = () => {
+    if (cachedLedger !== null) return cachedLedger;
+    if (!input.transcriptPath) { cachedLedger = { available: false }; return cachedLedger; }
+    try { cachedLedger = readTurnLedger(input.transcriptPath, input.cwd, { dataDir }) ?? { available: false }; }
+    catch { cachedLedger = { available: false }; }
+    return cachedLedger;
+  };
   if (input.host === HOSTS.ANTIGRAVITY && input.baselineKey && input.invocationNum === 0) {
     if (!isWorker) {
       try {
-        const turnKey = input.transcriptPath ? findLastUserInputStepIndex(input.transcriptPath) : null;
+        const l = getLedger();
+        const turnKey = l?.available ? l.lastUserStepIndex : (input.transcriptPath ? findLastUserInputStepIndex(input.transcriptPath) : null);
         const cur = readTurnBaseline(input.baselineKey, dataDir);
         if (!cur.exists || (turnKey !== null && cur.turnKey !== turnKey)) {
           replaceTurnBaseline(input.baselineKey, input.cwd, dataDir, { turnKey, force: true });
@@ -42,12 +54,12 @@ export function handlePreInvocation(rawInput, opts = {}) {
   }
   const parts = [];
   if (cfg.language === "ko") {
-    parts.push(ANCHOR_KO_THINKING);
+    if (!opts.skipStaticAnchor) parts.push(ANCHOR_KO_THINKING);
     if (prompt.trim()) {
       let ctxHint = "";
       if (input.transcriptPath) {
         try {
-          const prev = readTurnLedger(input.transcriptPath, input.cwd, { dataDir });
+          const prev = getLedger();
           if (prev?.available) {
             const bits = [];
             if (prev.modifiedFiles.length) bits.push(`최근 수정 ${prev.modifiedFiles.length}건`);

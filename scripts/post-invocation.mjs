@@ -1,18 +1,28 @@
 // 계층 3 훅: PostInvocation (한국어 사고·응답 비중, 인간 전문가 문체 및 답변 구성 비차단 점검)
-import { isMainModule, runHookCli } from "./core/io.mjs";
+import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeField, analyzeHumanProse, formatDiscourseFeedback,
   formatProseFeedback, isExplicitForeignRequest, resolveEffectiveProseMode,
 } from "./core/guard.mjs";
 import { agyContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
 import { loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
+import { computeWorktreeFingerprint, recordVerifyTree, resolveGitPathsAndHead } from "./governance/tree-receipt.mjs";
 export function handlePostInvocation(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host);
   if (input.host === HOSTS.CLAUDE) return {};
   const cfg = loadProjectConfig(input.cwd);
   if (cfg.language !== "ko" || !input.transcriptPath) return {};
-  const ledger = readTurnLedger(input.transcriptPath, input.cwd, opts.dataDir !== undefined ? { dataDir: opts.dataDir } : {});
+  const dataDir = opts.dataDir !== undefined ? opts.dataDir : defaultDataDir();
+  const ledger = readTurnLedger(input.transcriptPath, input.cwd, { dataDir });
   if (!ledger?.available) return {};
+  if (ledger.lastVerifyIsPostEdit && ledger.lastVerifyStepIndex > ledger.lastWriteStepIndex && input.conversationId && ledger.lastPassVerifyKey) {
+    try {
+      const scopeKey = input.baselineKey || input.conversationId;
+      const meta = resolveGitPathsAndHead(input.cwd);
+      const tree = computeWorktreeFingerprint(input.cwd, dataDir, meta ? { scopeKey, gitPaths: meta } : { scopeKey });
+      recordVerifyTree(input.conversationId, ledger.lastPassVerifyKey, tree, dataDir, input.cwd, { gitTop: meta?.top ?? null });
+    } catch {}
+  }
   const msgs = [];
   if (ledger.lastPlannerThinking) {
     const thinkCheck = analyzeField("thinking", ledger.lastPlannerThinking);

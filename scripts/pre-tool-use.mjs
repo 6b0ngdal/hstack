@@ -6,23 +6,21 @@ import { UI_LABEL_TOOL_NAMES } from "./governance/constants.mjs";
 import { loadProjectConfig } from "./governance/fact-ledger.mjs";
 import { resetSessionFieldIfPresent, updateSessionState } from "./governance/handoff-store.mjs";
 const MAX_UI_DENIES = 2;
-export function handlePreToolUse(rawInput, opts = {}) {
-  const input = normalizeHookInput(rawInput, opts.host);
+export function checkUiLabelsForInput(input, opts = {}) {
   const cfg = loadProjectConfig(input.cwd);
-  if (cfg.language !== "ko" || !UI_LABEL_TOOL_NAMES.has(input.toolName) && !UI_LABEL_TOOL_NAMES.has(input.rawToolName)) {
-    return formatPreToolResponse({ decision: "allow" }, input.host);
-  }
+  if (cfg.language !== "ko") return null;
   const uiArgs = (input.host === HOSTS.PI && input.toolName === "ask_question" && !Array.isArray(input.toolArgs?.questions) && (input.toolArgs?.question || input.toolArgs?.options))
     ? { questions: [input.toolArgs] }
     : input.toolArgs;
   const labels = extractUiLabels(input.toolName, uiArgs);
+  if (!labels.length) return null;
   const bad = labels.filter((label) => analyzeUiLabel(label).status === "drifted");
   const dataDir = opts.dataDir ?? defaultDataDir();
   if (!bad.length) {
     if (input.conversationId) {
       try { resetSessionFieldIfPresent(input.conversationId, "uiDenyCount", 0, dataDir); } catch {}
     }
-    return formatPreToolResponse({ decision: "allow" }, input.host);
+    return null;
   }
   let denyCount = 0;
   if (input.conversationId) {
@@ -35,11 +33,19 @@ export function handlePreToolUse(rawInput, opts = {}) {
       denyCount = st?.uiDenyCount ?? denyCount;
     } catch {}
   }
-  if (denyCount > MAX_UI_DENIES) return formatPreToolResponse({ decision: "allow" }, input.host);
+  if (denyCount > MAX_UI_DENIES) return null;
   return formatPreToolResponse({
     decision: "deny",
     reason: `[한국어 UI 라벨 위반] 사용자 화면 라벨은 자연스러운 한국어로 작성해야 합니다. 수정 대상: ${bad.slice(0, 3).map((s) => `"${s.slice(0, 50)}"`).join(", ")}`,
   }, input.host);
+}
+export function handlePreToolUse(rawInput, opts = {}) {
+  const input = normalizeHookInput(rawInput, opts.host);
+  if (!UI_LABEL_TOOL_NAMES.has(input.toolName) && !UI_LABEL_TOOL_NAMES.has(input.rawToolName)) {
+    return formatPreToolResponse({ decision: "allow" }, input.host);
+  }
+  const denied = checkUiLabelsForInput(input, opts);
+  return denied ?? formatPreToolResponse({ decision: "allow" }, input.host);
 }
 if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePreToolUse(raw), { failClosedDeny: true, host: HOSTS.ANTIGRAVITY });

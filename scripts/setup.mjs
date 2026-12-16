@@ -23,12 +23,15 @@ const SYNC_ITEMS = [
 const ALLOWED_TOOLS = new Set([
   "read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "send_message", "update_steps", "ask_question", "schedule",
   "Read", "Edit", "MultiEdit", "Write", "Bash", "Grep", "Glob", "LS", "WebSearch", "WebFetch",
+  "mcp_agyfast-rs_code_search", "mcp_agyfast-rs_code_outline", "mcp_agyfast-rs_code_edit", "mcp_agyfast-rs_code_check",
+  "mcp__plugin_agyfast-rs_code__search", "mcp__plugin_agyfast-rs_code__outline", "mcp__plugin_agyfast-rs_code__edit", "mcp__plugin_agyfast-rs_code__check",
   "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw",
   "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw",
 ]);
 const READONLY_AGENTS = new Set(["ham-auditor.md", "ham-challenger.md", "hstack-auditor.md", "hstack-challenger.md"]);
 const WRITE_SHELL_TOOLS = new Set([
   "edit_file", "write_file", "run_command", "manage_task", "Edit", "MultiEdit", "Write", "NotebookEdit", "Bash", "PowerShell",
+  "mcp_agyfast-rs_code_edit", "mcp_agyfast-rs_code_check", "mcp__plugin_agyfast-rs_code__edit", "mcp__plugin_agyfast-rs_code__check",
   "mcp_hstack_gate_verify_completion", "mcp_hstack_gate_manage_handoff", "mcp_hstack_gate_manage_squad", "mcp_hstack_gate_manage_ulw",
   "mcp__plugin_hstack_gate__verify_completion", "mcp__plugin_hstack_gate__manage_handoff", "mcp__plugin_hstack_gate__manage_squad", "mcp__plugin_hstack_gate__manage_ulw",
 ]);
@@ -262,6 +265,27 @@ export function runSetup(opts = {}) {
   const claudeSynced = hostSelected(explicitHosts, "claude", hosts.claude.present)
     ? hosts.claude.installs.map((p) => { syncDir(srcRoot, p); return p; })
     : [];
+  if (claudeSynced.length) {
+    try {
+      const regPath = join(resolveClaudeConfigDir(env), "plugins", "installed_plugins.json");
+      const srcVer = readJsonSafe(join(srcRoot, "plugin.json"), null)?.version;
+      const reg = existsSync(regPath) && !isSymlink(regPath) ? readJsonSafe(regPath, null) : null;
+      if (srcVer && reg?.plugins && typeof reg.plugins === "object") {
+        let dirty = false;
+        const syncedSet = new Set(claudeSynced.map((p) => resolve(p)));
+        for (const [k, entries] of Object.entries(reg.plugins)) {
+          if (!k.startsWith("hstack@") || !Array.isArray(entries)) continue;
+          for (const e of entries) {
+            if (typeof e?.installPath === "string" && syncedSet.has(resolve(e.installPath)) && e.version !== srcVer) {
+              e.version = srcVer;
+              dirty = true;
+            }
+          }
+        }
+        if (dirty) writeFileSync(regPath, JSON.stringify(reg, null, 2) + "\n", "utf8");
+      }
+    } catch {}
+  }
 
   let piInstalled = false, piSkipped = false, piError = null;
   if (hostSelected(explicitHosts, "pi", hosts.pi.present)) {

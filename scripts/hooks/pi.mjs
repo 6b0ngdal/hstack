@@ -239,7 +239,7 @@ export function createPiAdapter(opts = {}) {
     if (!subSession) hstackSections["hstack-agents"] = PI_AGENTS_SECTION_TEXT;
 
     const promptEv = normalizePiEvent("UserPromptSubmit", event, info);
-    const turnText = extractContextText(handlers.handlePreInvocation(promptEv, { host: HOSTS.PI, dataDir, env }));
+    const turnText = extractContextText(handlers.handlePreInvocation(promptEv, { host: HOSTS.PI, dataDir, env, skipStaticAnchor: Boolean(sessionText) }));
     const message = turnText ? { customType: "hstack-turn", content: turnText, display: false } : undefined;
 
     const targetSections = event?.systemPromptOptions?.sections;
@@ -264,7 +264,16 @@ export function createPiAdapter(opts = {}) {
     if (gateRes?.block) return { block: true, reason: String(gateRes.reason ?? "") };
     const uiRes = handlers.handlePreToolUse(hookInput, { host: HOSTS.PI, dataDir, env });
     if (uiRes?.block) return { block: true, reason: String(uiRes.reason ?? "") };
+    steerContext(gateRes);
+    if (uiRes?.context && uiRes.context !== gateRes?.context) steerContext(uiRes);
     return undefined;
+  }
+
+  // Pi의 tool_call은 막기만 돌려줄 수 있으므로, 게이트 안내문은 다음 모델 호출 전에 끼워 넣는다.
+  function steerContext(res) {
+    const text = typeof res?.context === "string" ? res.context.trim() : "";
+    if (!text || !piApi?.sendMessage) return;
+    try { piApi.sendMessage({ customType: "hstack-gate", content: text, display: false }, { deliverAs: "steer" }); } catch {}
   }
 
   async function onToolResult(event, _ctx) {
@@ -315,6 +324,7 @@ export function createPiAdapter(opts = {}) {
       parameters: t.inputSchema,
       async execute(_id, params, _signal, _onUpdate, ctx) {
         const info = sessionInfo(ctx);
+        const piDefaultDir = resolve(resolvePiAgentDir(env), "hstack");
         const callContext = {
           host: HOSTS.PI,
           conversationId: info.sessionId,
@@ -322,10 +332,11 @@ export function createPiAdapter(opts = {}) {
           cwd: info.cwd,
           transcriptPath: info.sessionFile ?? "",
           dataDir,
+          handoffDataDir: (opts.dataDir && resolve(opts.dataDir) !== piDefaultDir) ? dataDir : null,
         };
         const out = await gate.callTool(t.name, params ?? {}, callContext);
         let text = out?.content?.[0]?.text ?? "";
-        if (t.name === "manage_squad" && params?.action === "start_detached" && !out?.isError) {
+        if (t.name === "manage_squad" && ["start_detached", "retry", "amend"].includes(params?.action) && !out?.isError) {
           const parsed = safeParseJson(text, null);
           if (parsed?.ok && parsed.runId && parsed.runDir) {
             const oneShot = ctx?.mode === "print" || ctx?.mode === "json";

@@ -68,7 +68,7 @@ export function detectAvailableRunners(env = process.env) {
   return result;
 }
 
-export function buildSanitizedRunnerEnv(baseEnv = process.env, { runId = "", nodeId = "", tmpDir = "" } = {}) {
+export function buildSanitizedRunnerEnv(baseEnv = process.env, { runId = "", nodeId = "", tmpDir = "", readOnly = false } = {}) {
   const env = cleanGitEnv(baseEnv);
   for (const k of SCRUBBED_PARENT_HOOK_ENV_KEYS) delete env[k];
   env.CI = "1";
@@ -77,6 +77,7 @@ export function buildSanitizedRunnerEnv(baseEnv = process.env, { runId = "", nod
   env.HSTACK_ULW_WORKER = "1";
   env.HSTACK_HAM_MODE = "off";
   env.PSTACK_SESSION_HOOK = "off";
+  if (readOnly) env.HSTACK_READONLY_AGENT = "1";
   if (runId) env.HSTACK_ULW_RUN_ID = String(runId);
   if (nodeId) env.HSTACK_ULW_NODE_ID = String(nodeId);
   if (tmpDir) {
@@ -195,7 +196,7 @@ export function buildRunnerCommandSpec({
       "--permission-prompts", "none",
       "--dangerously-skip-permissions",
     );
-    if (readOnly) args.push("--disallowed-tools", "Edit,Write,MultiEdit,NotebookEdit");
+    if (readOnly) args.push("--disallowed-tools", "Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit");
     return {
       bin: binPath,
       args,
@@ -219,7 +220,7 @@ export function buildRunnerCommandSpec({
       "--model", toPiModelSlug(model),
       "--thinking", normEffort,
     );
-    if (readOnly) args.push("--tools", "read,bash,grep,find,ls");
+    if (readOnly) args.push("--tools", "read,grep,find,ls");
     if (sysAppend) args.push("--append-system-prompt", sysAppend);
     const rawPrompt = String(prompt ?? "");
     if (Buffer.byteLength(rawPrompt, "utf8") > 48 * 1024 && tmpDir) {
@@ -387,7 +388,7 @@ export async function runExternalWorker({
   appendSystemPrompt = "",
 } = {}) {
   const startedAt = Date.now();
-  const childEnv = buildSanitizedRunnerEnv(env, { runId, nodeId, tmpDir });
+  const childEnv = buildSanitizedRunnerEnv(env, { runId, nodeId, tmpDir, readOnly });
   const initialSession = prepareEffectiveSession(runner, session);
 
   if (typeof customExecutor === "function") {

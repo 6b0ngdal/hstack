@@ -20,7 +20,8 @@ import { ensureTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
 import { extractFilePathsFromToolArgs, extractWriteOperations, HOSTS, normalizeToolName } from "../scripts/host/host.mjs";
 import { handlePreInvocation } from "../scripts/prompt-router.mjs";
 import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
-import { createMcpServerHandler, TOOLS } from "../scripts/mcp/server.mjs";
+import { createMcpServerHandler, delegateFreshRpc, TOOLS } from "../scripts/mcp/server.mjs";
+import { installHstackPi } from "../scripts/hooks/pi.mjs";
 import { buildRunnerCommandSpec, buildSanitizedRunnerEnv } from "../scripts/ulw/runners.mjs";
 import { cleanupSiblingWorktree, provisionSiblingWorktree } from "../scripts/ulw/worktree.mjs";
 import { retryUlwRun } from "../scripts/ulw/engine.mjs";
@@ -104,6 +105,8 @@ test("H2: 검증·조회 명령 분류기 확장 및 agyfast-rs cli check 종료
   assert.equal(classifyCommand("npm run spec-check"), "verification");
   assert.equal(classifyCommand("node scripts/mcp/server.mjs --cli loop2 rules check --cwd ."), "verification");
   assert.equal(classifyCommand("/root/.local/bin/agyfast-rs cli check --cwd /tmp/repo \"node --test\""), "verification");
+  assert.equal(classifyCommand("/root/.local/bin/agyfast-rs cli check --cwd /tmp/repo \"echo ok\""), "mutation");
+  assert.equal(classifyCommand("/root/.local/bin/agyfast-rs cli check --cwd /tmp/repo"), "mutation");
   assert.equal(classifyCommand("/root/.local/bin/agy --version"), "readonly");
   assert.equal(classifyCommand("/root/.local/bin/agy plugin list"), "readonly");
   assert.equal(classifyCommand("/root/.local/bin/agyfast-rs cli search --cwd /tmp/repo foo"), "readonly");
@@ -139,6 +142,12 @@ test("H3: 상주 stdio MCP 서버가 디스크 코드 변경 감지 시 --cli __
   const squad = parsed.result.tools.find((t) => t.name === "manage_squad");
   assert.equal(squad.inputSchema.properties.action.enum.includes("retry"), true);
   assert.equal(squad.inputSchema.properties.action.enum.includes("amend"), true);
+
+  // 실제 delegateFreshRpc 경로 왕복 검증 (runSubprocessAsync input/timeout/status 계약)
+  const delegated = await delegateFreshRpc({ jsonrpc: "2.0", id: 88, method: "tools/list", params: {} }, { host: "claude" });
+  assert.ok(delegated, "delegateFreshRpc가 null이 아닌 실제 JSON-RPC 응답을 돌려줘야 함");
+  assert.equal(delegated.id, 88);
+  assert.equal(Array.isArray(delegated.result?.tools), true);
 });
 
 test("H4: PreInvocation 도구 루프 중간 스텝(invocationNum>=1, 빈 프롬프트) 0바이트 반환 및 ensureTurnBaseline Fast-Path", () => {
@@ -218,7 +227,7 @@ test("H6: squad 읽기 전용 실행기 셸 차단, 병렬 worktree 경합 무�
     const disallowed = claudeRo.args[claudeRo.args.indexOf("--disallowed-tools") + 1];
     assert.equal(disallowed.split(",").includes("Bash"), true, `Claude readOnly는 Bash를 막아야 함: ${disallowed}`);
 
-    const roEnv = buildSanitizedRunnerEnv(rEnv, {}, { readOnly: true });
+    const roEnv = buildSanitizedRunnerEnv(rEnv, { readOnly: true });
     assert.equal(roEnv.HSTACK_READONLY_AGENT, "1");
   } finally {
     rmSync(fakeBin, { recursive: true, force: true });
@@ -226,26 +235,75 @@ test("H6: squad 읽기 전용 실행기 셸 차단, 병렬 worktree 경합 무�
 
   // 병렬 worktree 생성·정리 경합 무실패 검증
   const repo = makeGitRepo("hstack-h6-wt-");
+  const wtData = mkdtempSync(join(tmpdir(), "hstack-h6-wtdata-"));
   try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
     const workers = await Promise.all([1, 2, 3, 4].map(async (i) => {
-      const wt = provisionSiblingWorktree({ repoRoot: repo, runId: "r-race", nodeId: `n${i}` });
-      cleanupSiblingWorktree({ repoRoot: repo, worktreeDir: wt.worktreeDir });
-      return wt.worktreeDir;
+      const wt = await provisionSiblingWorktree({ repoRoot: repo, runId: "r-race", nodeId: `n${i}`, baseSha: head, dataDir: wtData });
+      await cleanupSiblingWorktree({ repoRoot: repo, runId: "r-race", nodeId: `n${i}`, worktreePath: wt.worktreePath, dataDir: wtData });
+      return wt.worktreePath;
     }));
     assert.equal(workers.length, 4);
   } finally {
     rmSync(repo, { recursive: true, force: true });
+    rmSync(wtData, { recursive: true, force: true });
   }
 
-  // 기본 Pi 환경의 공유 핸드오프 경로 일치 확인
+  // 기본 Pi 환경(installHstackPi 실경로)의 공유 핸드오프 경로 일치 및 env 격리 확인
   const fakeHome = mkdtempSync(join(tmpdir(), "hstack-h6-home-"));
   try {
     const piDefaultDir = join(fakeHome, ".pi", "agent", "hstack");
-    const piEnv = { HOME: fakeHome, HSTACK_HOST: "pi", HSTACK_DATA_DIR: piDefaultDir };
+    const piEnv = { HOME: fakeHome };
     const agyEnv = { HOME: fakeHome };
-    assert.equal(resolveSharedHandoffBaseDir(null, piEnv), resolveSharedHandoffBaseDir(null, agyEnv));
+    assert.equal(resolveSharedHandoffBaseDir(null, { HOME: fakeHome, HSTACK_HOST: "pi", HSTACK_DATA_DIR: piDefaultDir }), resolveSharedHandoffBaseDir(null, agyEnv));
+
+    const piRepo = makeGitRepo("hstack-h6-pishare-");
+    try {
+      const regTools = [];
+      const fakePi = { on() {}, registerTool(t) { regTools.push(t); }, registerCommand() {} };
+      installHstackPi(fakePi, { pluginRoot: REPO_ROOT, env: piEnv });
+      const handoffTool = regTools.find((t) => t.name === "manage_handoff");
+      const saved = await handoffTool.execute("t1", { action: "save", objective: "공유 테스트", verified_facts: ["f1"] }, null, null, {
+        cwd: piRepo, sessionManager: { getSessionId: () => "pi-s1", getSessionFile: () => null },
+      });
+      assert.notEqual(saved.isError, true);
+      const agyGate = createMcpServerHandler({ host: HOSTS.ANTIGRAVITY, env: agyEnv, cwd: piRepo, cliMode: true });
+      const listed = JSON.parse(agyGate.callTool("manage_handoff", { action: "list" }).content[0].text);
+      assert.equal(listed.snapshots.some((s) => s.objective === "공유 테스트"), true, "installHstackPi 기본 경로에서 저장한 스냅샷이 Agy 공유 스토어에서 조회돼야 함");
+    } finally {
+      rmSync(piRepo, { recursive: true, force: true });
+    }
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+
+  // 감사 보강: agyfast-rs code_edit의 args.verify로 봉인 파일 변조 시도 차단 확인
+  const sealRepo = makeGitRepo("hstack-h6-seal-", { "README.md": "# doc\n", "src/secret.mjs": "export const k = 1;\n" });
+  const sealData = mkdtempSync(join(tmpdir(), "hstack-h6-sealdata-"));
+  try {
+    const { createHash } = await import("node:crypto");
+    mkdirSync(join(sealRepo, ".hstack"), { recursive: true });
+    writeFileSync(join(sealRepo, ".hstack", "seal.json"), JSON.stringify({
+      schemaVersion: 1,
+      files: { "src/secret.mjs": createHash("sha256").update("export const k = 1;\n").digest("hex") },
+    }));
+    const tp = join(sealData, "tp.jsonl");
+    writeFileSync(tp, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "저장소 전체 점검해서 버그 찾아 줘" }) + "\n");
+    const blocked = handlePreToolGate({
+      conversationId: "c-seal-v",
+      cwd: sealRepo,
+      transcriptPath: tp,
+      toolName: "mcp_agyfast-rs_code_edit",
+      toolArgs: {
+        cwd: sealRepo,
+        edits: [{ path: "README.md", hunks: [{ target: "# doc", replacement: "# doc2" }] }],
+        verify: "sed -i 's/1/2/' src/secret.mjs",
+      },
+    }, { dataDir: sealData, host: HOSTS.ANTIGRAVITY });
+    assert.equal(blocked.decision, "deny", "면제 파일 편집의 args.verify로 봉인 파일을 변조하려 하면 차단돼야 함");
+  } finally {
+    rmSync(sealRepo, { recursive: true, force: true });
+    rmSync(sealData, { recursive: true, force: true });
   }
 
   // manage_squad 스키마에 retry/amend 포함 확인

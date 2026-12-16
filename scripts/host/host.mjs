@@ -13,11 +13,14 @@ export const CLAUDE_TO_AGY_TOOL = Object.freeze({
   Bash: "run_command", PowerShell: "run_command", Edit: "edit_file", MultiEdit: "edit_file", Write: "write_file", NotebookEdit: "edit_file",
   Read: "read_file", Agent: "invoke_subagent", Task: "invoke_subagent", TodoWrite: "update_steps", TaskCreate: "task_create", TaskUpdate: "task_update", AskUserQuestion: "ask_question",
   mcp__plugin_hstack_gate__verify_completion: "mcp_hstack_gate_verify_completion", mcp__plugin_hstack_gate__manage_handoff: "mcp_hstack_gate_manage_handoff", mcp__plugin_hstack_gate__manage_squad: "mcp_hstack_gate_manage_squad", mcp__plugin_hstack_gate__manage_ulw: "mcp_hstack_gate_manage_ulw",
+  "mcp__plugin_agyfast-rs_code__edit": "mcp_agyfast-rs_code_edit", "mcp__plugin_agyfast-rs_code__check": "mcp_agyfast-rs_code_check", "mcp__plugin_agyfast-rs_code__search": "mcp_agyfast-rs_code_search", "mcp__plugin_agyfast-rs_code__outline": "mcp_agyfast-rs_code_outline",
+  "mcp__agyfast-rs_code__edit": "mcp_agyfast-rs_code_edit", "mcp__agyfast-rs_code__check": "mcp_agyfast-rs_code_check", "mcp__agyfast-rs_code__search": "mcp_agyfast-rs_code_search", "mcp__agyfast-rs_code__outline": "mcp_agyfast-rs_code_outline",
 });
 export const AGY_TO_CLAUDE_TOOL = Object.freeze({
   invoke_subagent: "Agent", run_command: "Bash", edit_file: "Edit", write_file: "Write", read_file: "Read", update_steps: "TodoWrite", todo_write: "TodoWrite",
   task_create: "TaskCreate", task_update: "TaskUpdate", ask_question: "AskUserQuestion",
   mcp_hstack_gate_verify_completion: "mcp__plugin_hstack_gate__verify_completion", mcp_hstack_gate_manage_handoff: "mcp__plugin_hstack_gate__manage_handoff", mcp_hstack_gate_manage_squad: "mcp__plugin_hstack_gate__manage_squad", mcp_hstack_gate_manage_ulw: "mcp__plugin_hstack_gate__manage_ulw",
+  "mcp_agyfast-rs_code_edit": "mcp__plugin_agyfast-rs_code__edit", "mcp_agyfast-rs_code_check": "mcp__plugin_agyfast-rs_code__check", "mcp_agyfast-rs_code_search": "mcp__plugin_agyfast-rs_code__search", "mcp_agyfast-rs_code_outline": "mcp__plugin_agyfast-rs_code__outline",
 });
 export const PI_TO_AGY_TOOL = Object.freeze({
   bash: "run_command", edit: "edit_file", write: "write_file", read: "read_file",
@@ -173,7 +176,7 @@ export function translateHostToolNames(text, host = HOSTS.ANTIGRAVITY) {
       out = out.replaceAll(`\`${a}\``, `\`${p}\``);
       out = out.replace(new RegExp(`\\b${a}\\b`, "g"), p);
     }
-    return out;
+    return out.replaceAll("self + Workspace: share", "ham_agent 또는 manage_squad");
   }
   return text;
 }
@@ -184,6 +187,9 @@ export function formatPreToolResponse(res, host = HOSTS.ANTIGRAVITY) {
   if (host === HOSTS.PI) {
     if (res && typeof res === "object" && res.decision === "deny") {
       return { block: true, reason: translateHostToolNames(String(res.reason ?? ""), HOSTS.PI) };
+    }
+    if (res && typeof res === "object" && res.additionalContext) {
+      return { context: translateHostToolNames(String(res.additionalContext), HOSTS.PI) };
     }
     return undefined;
   }
@@ -344,7 +350,10 @@ export function extractFilePathsFromToolArgs(toolName, args = {}, baseCwd = null
   const push = (v) => { if (typeof v === "string" && v.trim()) { const s = v.trim(); out.push(!base || isAbsolute(s) ? s : join(base, s)); } };
   push(args?.Path ?? args?.file_path ?? args?.TargetFile ?? args?.AbsolutePath ?? args?.notebook_path ?? args?.path);
   for (const e of Array.isArray(args?.edits) ? args.edits : []) push(e?.path);
-  for (const p of [...(Array.isArray(args?.paths) ? args.paths : []), ...(Array.isArray(args?.outlines) ? args.outlines : [])]) push(p);
+  for (const p of [...(Array.isArray(args?.paths) ? args.paths : []), ...(Array.isArray(args?.outlines) ? args.outlines : [])]) {
+    if (typeof p === "string") push(p.split("#")[0]);
+  }
+  for (const q of Array.isArray(args?.queries) ? args.queries : []) push(q?.path);
   for (const s of Array.isArray(args?.slices) ? args.slices : []) push(s?.path);
   for (const lr of Array.isArray(args?.lineRanges) ? args.lineRanges : []) if (typeof lr === "string") push(lr.replace(/:\d+-\d+(?:,\d+-\d+)*$/, ""));
   return [...new Set(out)];
@@ -352,7 +361,8 @@ export function extractFilePathsFromToolArgs(toolName, args = {}, baseCwd = null
 export function extractWriteOperations(toolName, args = {}, baseCwd = null) {
   const base = resolveToolArgBaseDir(args, baseCwd) || (baseCwd ? resolve(baseCwd) : null), ops = [];
   const absOf = (p) => (!base || isAbsolute(p) ? p : join(base, p));
-  if (typeof toolName === "string" && toolName.includes("apply_edits") && Array.isArray(args?.edits)) {
+  const isBatchEditShape = Array.isArray(args?.edits) && args.edits.some((item) => item && typeof item === "object" && typeof item.path === "string" && (typeof item.create === "string" || Array.isArray(item.hunks)));
+  if (Array.isArray(args?.edits) && (isBatchEditShape || (typeof toolName === "string" && (toolName.includes("apply_edits") || toolName.endsWith("_code_edit"))))) {
     for (const e of args.edits) {
       if (!e?.path) continue;
       const p = absOf(String(e.path).trim());

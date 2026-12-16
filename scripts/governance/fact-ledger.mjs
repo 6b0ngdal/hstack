@@ -3,12 +3,12 @@ import { closeSync, constants as fsConst, existsSync, fstatSync, openSync, readF
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultDataDir, isSymlink, normalizeRelPath, readJsonSafe, resolveGitRootFast, resolvePathRealOrMissing, runGit, safeParseJson, sha256, writeFileAtomic } from "../core/io.mjs";
 import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_CONFIG, isExemptDocOrAssetPath, MARKERS, READ_TOOL_NAMES, RUN_CHECKS_TOOL_NAMES, sanitizePlainObject, SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES, VERIFICATION_TOOL_NAMES, WRITE_TOOL_NAMES } from "./constants.mjs";
-import { extractFilePathsFromToolArgs, extractWriteOperations, findSubagentPrompt, findSubagentType, MAX_TRANSCRIPT_BYTES, normalizeToolName, parseClaudeTranscript, unwrapLazyMcpCall } from "../host/host.mjs";
-import { parsePiSessionTranscript } from "../host/pi-transcript.mjs";
+import { extractFilePathsFromToolArgs, extractWriteOperations, findSubagentPrompt, findSubagentType, MAX_TRANSCRIPT_BYTES, normalizeToolName, parseClaudeTranscript, resolveToolArgBaseDir, unwrapLazyMcpCall } from "../host/host.mjs";
+import { isPiSessionHeader, parsePiSessionTranscript } from "../host/pi-transcript.mjs";
 import { detectDestructiveEdit } from "./decide-gate.mjs";
 
-const VERIFY_CMD_RE = /^\s*(?:(?:\.\/)?node_modules\/\.bin\/)?(?:node\s+(?:--test\b|--check\b|(?:\.\/)?test\/tiers\.mjs\b|(?:\.\/)?(?:tests?|scripts)\/[A-Za-z0-9_./-]*(?:test|check|verify|validate|lint)[A-Za-z0-9_./-]*\.m?js\b)|(?:npm|pnpm|yarn|bun|deno)\s+(?:(?:--prefix|--filter|--cwd|-[Cc])\s+\S+\s+)*(?:exec\s+|run\s+)?(?:test|lint|check|typecheck|build|vitest|tsc|eslint|playwright)\b|npx\s+(?:tsc|eslint|vitest|jest|playwright|biome)\b|playwright\s+test\b|python3?\s+-m\s+(?:unittest|pytest|py_compile|compileall|doctest|mypy|ruff|flake8)\b|(?:uv\s+run|uvx|poetry\s+run|pipenv\s+run)\s+(?:pytest|ruff|mypy|flake8|python3?\s+-m\s+unittest)\b|(?:pytest|vitest|jest|mocha|phpunit|rspec|ctest|shellcheck|tsc|eslint|ruff|mypy|flake8)\b|(?:cargo|go|dotnet|swift|flutter|mix|gradle|mvn|make)\s+(?:test|check|clippy|vet|build|analyze)\b|(?:ba)?sh\s+-n\b)/i;
-const STRICT_READONLY_RE = /^\s*(?:git(?:\s+-C\s+[^\s;&|<>`$()]+)*\s+(?:status|diff|log|show|rev-parse|ls-files|describe|blame|grep|shortlog|branch(?:\s+(?:-[alrv]+|--list|--show-current|--all|--remotes|--verbose))*\s*$|tag(?:\s+(?:-l|--list)(?:\s+\S+)*)?\s*$|remote(?:\s+(?:-v|--verbose|show\s+\S+|get-url\s+\S+))?\s*$)|(?:hermes|omh)\s+(?:auth\s+status|status|config\s+(?:check|show|get|list)|version)\b|gh\s+(?:run|workflow|pr|issue|repo|release)\s+(?:list|view|status)\b|true\s*$|ls\b|cat\b|diff\b|echo\b|printf\b|sort\b(?![^|;&]*\s-[a-zA-Z]*o)|head\b|tail\b|wc\b|stat\b|file\b|pwd\b|which\b|env\s*$|printenv\b|id\b|whoami\b|uname\b|rg\b|grep\b|find\b|du\b|df\b|ps\b|jq\b|node\s+(?:-v|--version)\b|sed\s+-n\s+(?:\d+|\$)(?:,(?:\d+|\$))?p(?:\s+[^\s-]\S*)+\s*$)/i;
+const VERIFY_CMD_RE = /^\s*(?:(?:\.\/)?node_modules\/\.bin\/)?(?:node\s+(?:--test\b|--check\b|(?:[A-Za-z0-9_./~-]*\/)?test\/tiers\.mjs\b|(?:[A-Za-z0-9_./~-]*\/)?(?:tests?|scripts|bin)\/[A-Za-z0-9_./-]*(?:test|check|verify|validate|lint|tiers)[A-Za-z0-9_./-]*\.m?js\b|(?:[A-Za-z0-9_./~-]*\/)?setup\.m?js\s+doctor\b|(?:[A-Za-z0-9_./~-]*\/)?server\.m?js\s+--cli\s+(?:verify\b|loop2\s+(?:rules\s+check|dry-run|run|status)\b))|(?:npm|pnpm|yarn|bun|deno)\s+(?:(?:--prefix|--filter|--cwd|-[Cc])\s+\S+\s+)*(?:exec\s+|run\s+)?(?:[A-Za-z0-9_.-]+[-_:])?(?:test|lint|check|typecheck|build|verify|validate|doctor|vitest|tsc|eslint|playwright)(?:[-_:][A-Za-z0-9_.-]+)?\b|npx\s+(?:tsc|eslint|vitest|jest|playwright|biome)\b|playwright\s+test\b|python3?\s+-m\s+(?:unittest|pytest|py_compile|compileall|doctest|mypy|ruff|flake8)\b|(?:uv\s+run|uvx|poetry\s+run|pipenv\s+run)\s+(?:pytest|ruff|mypy|flake8|python3?\s+-m\s+unittest)\b|(?:pytest|vitest|jest|mocha|phpunit|rspec|ctest|shellcheck|tsc|eslint|ruff|mypy|flake8)\b|(?:cargo|go|dotnet|swift|flutter|mix|gradle|mvn|make)\s+(?:test|check|clippy|vet|build|analyze)\b|(?:ba)?sh\s+-n\b|(?:[A-Za-z0-9_./~-]*\/)?(?:agy|claude)\s+plugins?\s+validate\b|(?:[A-Za-z0-9_./~-]*\/)?genius-harness\s+doctor\b|(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b)/i;
+const STRICT_READONLY_RE = /^\s*(?:git(?:\s+-C\s+[^\s;&|<>`$()]+)*\s+(?:status|diff|log|show|rev-parse|ls-files|describe|blame|grep|shortlog|branch(?:\s+(?:-[alrv]+|--list|--show-current|--all|--remotes|--verbose))*\s*$|tag(?:\s+(?:-l|--list)(?:\s+\S+)*)?\s*$|remote(?:\s+(?:-v|--verbose|show\s+\S+|get-url\s+\S+))?\s*$)|(?:hermes|omh)\s+(?:auth\s+status|status|config\s+(?:check|show|get|list)|version)\b|(?:[A-Za-z0-9_./~-]*\/)?agy\s+(?:--version|-v|--help|help|plugins?\s+list|mcp\s+list|agents?|models|usage)\b|(?:[A-Za-z0-9_./~-]*\/)?claude\s+(?:--version|-v|--help|plugins?\s+list|mcp\s+list)\b|(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+(?:--help|search|outline|slices|snapshot|worker-brief)\b|(?:[A-Za-z0-9_./~-]*\/)?sha256sum\b|gh\s+(?:run|workflow|pr|issue|repo|release)\s+(?:list|view|status)\b|true\s*$|ls\b|cat\b|diff\b|echo\b|printf\b|sort\b(?![^|;&]*\s-[a-zA-Z]*o)|head\b|tail\b|wc\b|stat\b|file\b|pwd\b|which\b|env\s*$|printenv\b|id\b|whoami\b|uname\b|rg\b|grep\b|find\b|du\b|df\b|ps\b|jq\b|node\s+(?:-v|--version)\b|sed\s+-n\s+(?:\d+|\$)(?:,(?:\d+|\$))?p(?:\s+[^\s-]\S*)+\s*$)/i;
 const VERIFY_WRITE_RE = /(?:^|\s)(?:--fix|--write|--apply(?:-unsafe)?|-u|--update|--update-?snapshots?|--snapshot-update|--test-update-snapshots)(?==|\s|$)|\bruff\s+format\b(?!.*\s--(?:check|diff)(?=\s|$))/i;
 const SAFE_CD_RE = /^\s*cd\s+[^;&|<>`$()]+$/i;
 const LEADING_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
@@ -150,11 +150,33 @@ function segHazard(part) {
   const u = tokenizeShellSegment(part).join(" ");
   return WRITE_HAZARD_RE.test(part) || WRITE_HAZARD_RE.test(u) || GIT_CONFIG_EXEC_RE.test(part) || GIT_CONFIG_EXEC_RE.test(u) || GIT_PAGER_EXEC_RE.test(part) || GIT_PAGER_EXEC_RE.test(u) || DANGEROUS_LEADING_ENV_RE.test(part) || DANGEROUS_LEADING_ENV_RE.test(u);
 }
+function isSafeAgyFastCliCheckPart(part) {
+  const toks = tokenizeShellSegment(part);
+  let i = 0;
+  while (i < toks.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[i])) i++;
+  if (i + 2 >= toks.length) return false;
+  const bin = toks[i].replace(/\\/g, "/");
+  if (!(bin === "agyfast-rs" || bin.endsWith("/agyfast-rs")) || toks[i + 1] !== "cli" || toks[i + 2] !== "check") return false;
+  const cmds = [];
+  const valFlags = new Set(["--cwd", "--timeout", "--timeout-sec", "--max-chars", "--concurrency", "--output-mode", "-C"]);
+  for (let j = i + 3; j < toks.length; j++) {
+    const t = toks[j];
+    if (t === "--") { cmds.push(...toks.slice(j + 1)); break; }
+    if (valFlags.has(t)) { j++; continue; }
+    if (t.startsWith("-")) continue;
+    cmds.push(t);
+  }
+  return cmds.length > 0 && cmds.every((c) => classifyCommand(c) === "verification");
+}
 function isVerifyPart(part) {
   if (DANGEROUS_LEADING_ENV_RE.test(part)) return false;
   const noEnv = part.replace(LEADING_ENV_RE, "").trim();
   const core = (tokenizeShellSegment(noEnv).join(" ") || noEnv).replace(LEADING_ENV_RE, "").trim();
-  return VERIFY_CMD_RE.test(core) && !VERIFY_EXEC_INJECTION_RE.test(core);
+  if (!VERIFY_CMD_RE.test(core) || VERIFY_EXEC_INJECTION_RE.test(core)) return false;
+  if (/^\s*(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(core)) {
+    return isSafeAgyFastCliCheckPart(noEnv);
+  }
+  return true;
 }
 const isReadOnlyPart = (part) => STRICT_READONLY_RE.test(tokenizeShellSegment(part).join(" ") || part) && !segHazard(part);
 export function classifyCommand(cmd) {
@@ -277,13 +299,36 @@ function parseAgyLines(raw, startIdx = 0) {
   }
   return { events, nextIdx: idx };
 }
+const AGY_FIRST_LINE_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "TASK_BOUNDARY", "TOOL_CALL", "TOOL_RESULT", "BACKGROUND_TASK_RESULT", "SUBAGENT_MESSAGE"]);
+function peekTranscriptFirstLine(target) {
+  let fd = -1;
+  try {
+    fd = openSync(target, fsConst.O_RDONLY | (fsConst.O_NOFOLLOW ?? 0));
+    const buf = Buffer.allocUnsafe(4096);
+    const n = readSync(fd, buf, 0, 4096, 0);
+    if (n <= 0) return "";
+    const text = buf.subarray(0, n).toString("utf8");
+    for (const line of text.split(/\r?\n/)) { if (line.trim()) return line.trim(); }
+    return "";
+  } catch { return ""; }
+  finally { if (fd >= 0) try { closeSync(fd); } catch {} }
+}
 function loadTranscript(tp) {
   const target = resolveTranscriptPath(tp);
   if (!target) return { available: false, events: [], host: "unknown" };
-  const claude = parseClaudeTranscript(target);
-  if (claude !== null) return { ...claude, host: "claude", resolvedPath: target };
-  const piEvents = parsePiSessionTranscript(target);
-  if (piEvents !== null) return { available: piEvents.length > 0, events: piEvents, host: "pi", resolvedPath: target };
+  const firstLine = peekTranscriptFirstLine(target);
+  const firstObj = firstLine ? safeParseJson(firstLine, null) : null;
+  const firstType = typeof firstObj?.type === "string" ? firstObj.type : "";
+  if (firstType === "session" && firstLine && isPiSessionHeader(firstLine)) {
+    const piEvents = parsePiSessionTranscript(target);
+    if (piEvents !== null) return { available: piEvents.length > 0, events: piEvents, host: "pi", resolvedPath: target };
+  }
+  if (!AGY_FIRST_LINE_TYPES.has(firstType)) {
+    const claude = parseClaudeTranscript(target);
+    if (claude !== null) return { ...claude, host: "claude", resolvedPath: target };
+    const piEvents = parsePiSessionTranscript(target);
+    if (piEvents !== null) return { available: piEvents.length > 0, events: piEvents, host: "pi", resolvedPath: target };
+  }
   let fd = -1;
   try {
     fd = openSync(target, fsConst.O_RDONLY | (fsConst.O_NOFOLLOW ?? 0));
@@ -319,7 +364,7 @@ function emptyLedger(cwd) {
     available: false, cwd, host: "unknown", turnIndex: 0, lastUserStepIndex: null, lastUserPrompt: "", lastPlannerReply: "", lastPlannerThinking: "",
     modifiedFiles: [], inRepoModifiedFiles: [], externalModifiedFiles: [], inspectedFiles: [], verificationCommands: [], failedVerifyCommands: [], destructiveSignals: [],
     turnCodeWrittenFiles: new Set(), hasNonExemptWrite: false, hasInRepoNonExemptWrite: false, lastWriteStepIndex: -1, lastInRepoWriteStepIndex: -1, lastVerifyStepIndex: -1, lastFailedVerifyStepIndex: -1,
-    lastVerifyKey: null, lastPassVerifyKey: null, lastPassPlannerVerifyKey: null, lastFailedVerifyKey: null, lastFailedPlannerVerifyKey: null,
+    lastVerifyKey: null, lastPassVerifyKey: null, lastPassPlannerVerifyKey: null, lastFailedVerifyKey: null, lastFailedPlannerVerifyKey: null, lastVerifyIsPostEdit: false,
     lastGateStepIndex: -1, lastGatePassed: false, consecutiveVerifyFailures: 0, consecutiveGateDenials: 0,
     auditVerdict: null, lastAuditStepIndex: -1, preflightVerdict: null, preflightConsecutiveRejects: 0, preflightExhausted: false,
     turnWorkerCompleted: false, hasPendingAsyncWork: false, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
@@ -391,10 +436,10 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
     if (kind !== "verification") return;
     if (outcome === "pass") {
       base.verificationCommands.push({ command: cmd, stepIndex, outcome: "pass" });
-      base.lastVerifyStepIndex = stepIndex; base.lastPassVerifyKey = vk; base.lastPassPlannerVerifyKey = pk; base.lastVerifyKey = vk; base.consecutiveVerifyFailures = 0;
+      base.lastVerifyStepIndex = stepIndex; base.lastPassVerifyKey = vk; base.lastPassPlannerVerifyKey = pk; base.lastVerifyKey = vk; base.lastVerifyIsPostEdit = false; base.consecutiveVerifyFailures = 0;
     } else if (outcome === "fail") {
       base.failedVerifyCommands.push({ command: cmd, stepIndex });
-      base.lastFailedVerifyStepIndex = stepIndex; base.lastFailedVerifyKey = vk; base.lastFailedPlannerVerifyKey = pk; base.consecutiveVerifyFailures++;
+      base.lastFailedVerifyStepIndex = stepIndex; base.lastFailedVerifyKey = vk; base.lastFailedPlannerVerifyKey = pk; base.lastVerifyIsPostEdit = false; base.consecutiveVerifyFailures++;
     }
   };
   const applySub = (role, out, failed, stepIndex) => {
@@ -451,7 +496,36 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
         meta = ix >= 0 ? pendingCalls.splice(ix, 1)[0] : null;
       }
       const tn = normalizeToolName(ev.toolName || meta?.name || ""), failed = (ev.status !== "DONE" && ev.status !== "RUNNING") || Boolean(ev.error), out = String(ev.content ?? "");
-      if (meta && failed) meta.failed = true;
+      const hasEditVerify = Boolean(meta && WRITE_TOOL_NAMES.has(tn) && typeof meta.args?.verify === "string" && meta.args.verify.trim() && meta.args?.dryRun !== true);
+      const editVerifyWriteKept = hasEditVerify && !/\(0 files modified\)/i.test(out) && (/Applied edits to\s+[1-9]\d*\s+file/i.test(out) || /\bVerify\s+\[(?:PASS|FAIL)\b/.test(out));
+      if (meta && failed && !editVerifyWriteKept) meta.failed = true;
+      if (meta && !failed && READ_TOOL_NAMES.has(tn) && (tn === "mcp_agyfast-rs_code_search" || tn === "mcp_agyfast-rs_code_outline")) {
+        const lines = out.split(/\r?\n/);
+        for (let li = 0; li < lines.length; li++) {
+          const sl = /^##\s+Slice:\s+([^\s(\n]+)/.exec(lines[li]);
+          let cand = sl ? sl[1] : "";
+          if (!cand && /^[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,12}$/.test(lines[li].trim()) && /^\s+(?:L\d+|\d+[: -])/.test(lines[li + 1] ?? "")) {
+            cand = lines[li].trim();
+          }
+          if (!cand) continue;
+          const baseDir = resolveToolArgBaseDir(meta.args, cwd) || cwd;
+          const abs = isAbsolute(cand) ? cand : resolve(baseDir, cand);
+          const rel = normalizeRelPath(abs, gitRoot);
+          if (rel && !rel.startsWith("../")) meta.inspectedRels.push(rel);
+        }
+      }
+      if (hasEditVerify && ev.status !== "RUNNING") {
+        const vCmd = String(meta.args.verify).trim(), vKind = classifyCommand(vCmd);
+        const vSk = (loaded.host === "claude" || loaded.host === "pi") ? (ev.toolUseId || meta?.id || null) : String(ev.stepIndex);
+        const vPk = loaded.host === "antigravity" && Number.isFinite(Number(meta?.stepIndex)) ? String(meta.stepIndex) : null;
+        const vStep = Math.max(ev.stepIndex, (meta?.stepIndex ?? 0) + 1);
+        const vSkipped = /\bVerify\s+skipped:/i.test(out);
+        if (!vSkipped) {
+          const vPass = /\bVerify\s+\[PASS\b/.test(out) && !/\bVerify\s+\[FAIL\b/.test(out) && !/\bWARNING:\s*0 tests ran\b/i.test(out);
+          applyShell(vCmd, vKind, vPass ? "pass" : "fail", vStep, vSk, vPk);
+          if (vPass && vKind === "verification") base.lastVerifyIsPostEdit = true;
+        }
+      }
       if (SHELL_TOOL_NAMES.has(tn)) {
         const sk = (loaded.host === "claude" || loaded.host === "pi") ? (ev.toolUseId || meta?.id || null) : String(ev.stepIndex);
         const pk = loaded.host === "antigravity" && Number.isFinite(Number(meta?.stepIndex)) ? String(meta.stepIndex) : null;
@@ -459,17 +533,27 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
           for (const c of meta.args.commands) {
             const cs = String(c?.command ?? "").trim();
             if (!cs) continue;
-            const pass = !failed && ev.status === "DONE" && new RegExp(`\\[PASS[^\\]]*\\]\\s+${String(c?.name ?? cs).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(out);
+            const labelEsc = String(c?.name ?? cs).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const passLine = new RegExp(`\\[PASS[^\\]]*\\]\\s+${labelEsc}[^\\n]*`).exec(out)?.[0] ?? "";
+            const failHit = new RegExp(`##\\s+\\[(?:FAIL|NOT RUN|TIMEOUT)[^\\]]*\\]\\s+${labelEsc}\\b`).test(out);
+            const pass = !failed && ev.status === "DONE" && Boolean(passLine) && !failHit && !/\bWARNING:\s*0 tests ran\b/i.test(passLine);
             applyShell(cs, classifyCommand(cs), pass ? "pass" : "fail", ev.stepIndex, sk, pk);
           }
         } else {
           const cmd = String(meta?.args?.CommandLine ?? meta?.args?.command ?? ""), kind = classifyCommand(cmd);
+          const isAgyFastCliCheck = /(?:^|&&\s*)(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(cmd);
           if (loaded.host === "antigravity" && tn === "run_command" && ev.status === "RUNNING") {
             const tm = /^Tool is running as a background task with task id:\s*([0-9a-f-]{36}\/task-\d+)\b/m.exec(out);
             if (tm) bgTasks.set(tm[1], { cmd, kind, turnIndex: base.turnIndex, vk: String(ev.stepIndex), pk });
           } else if (ev.status !== "RUNNING") {
             const ec = loaded.host === "antigravity" && tn === "run_command" ? (/^Command exited with code (-?\d+)\.$/m.exec(out.split(/\r?\nCommand output:\r?\n/, 1)[0])?.[1] ?? null) : null;
-            const ok = loaded.host === "antigravity" && tn === "run_command" ? (!failed && ec === "0") : !failed;
+            let ok = loaded.host === "antigravity" && tn === "run_command" ? (!failed && ec === "0") : !failed;
+            if (ok && isAgyFastCliCheck) {
+              const hasFailSection = /^##\s+\[(?:FAIL|NOT RUN|TIMEOUT)\b/m.test(out);
+              const zeroTests = /\bWARNING:\s*0 tests ran\b/i.test(out);
+              const passedSummary = /^Checks:\s+(\d+)\/(\d+)\s+passed,\s*0\s+failed\b/m.exec(out);
+              ok = !hasFailSection && !zeroTests && (Boolean(passedSummary && Number(passedSummary[1]) > 0 && passedSummary[1] === passedSummary[2]) || /\b\[PASS\b/.test(out));
+            }
             if (loaded.host !== "antigravity" || tn !== "run_command" || failed || ec !== null) applyShell(cmd, kind, ok ? "pass" : "fail", ev.stepIndex, sk, pk);
           }
         }

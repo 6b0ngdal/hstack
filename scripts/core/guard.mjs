@@ -5,8 +5,8 @@ const NON_LATIN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Sc
 const FOREIGN_CLAUSE_RE = /\b(?:the|this|that|which|where|when|while|because|however|therefore|instead|should|would|could|must|cannot|is|are|was|were|have|has|had|with|from|into|about|after|before|without|check|verify|update|change|remove|create|return|ensure|confirm|failed|passed|running)\b/gi;
 const IMPERATIVE_UI_RE = /^(?:check|inspect|read|write|edit|update|fix|run|test|build|verify|create|delete|remove|refactor|analyze|search|review|install|deploy|merge|commit|implement|add|clean|sync|validate)\b/i;
 const FOREIGN_POS_RE = /(?:영어(?:로)?\s*(?:답변|대답|작성|번역|써|말해|응답|설명|요약|출력)|영문(?:으로)?\s*(?:작성|번역|답변|써|출력)|(?:translate|reply|respond|answer|write|explain|output)\s+(?:this\s+)?(?:to|into|in)\s+(?:english|japanese|chinese|french|german|spanish))/i;
-const FOREIGN_NEG_RE = /(?:영어(?:로)?\s*(?:답변|대답|작성|쓰|말하|출력)?\s*(?:하지\s*마|말고|금지|안\s*돼)|(?:don't|do not|never)\s+(?:reply|respond|write|answer)\s+in\s+english|영어(?:로)?\s*(?:된|출력(?:되는|된)|표시(?:되는|된)|작성(?:되는|된))\s*(?:에러|로그|문서|오류|버그|메시지)|['"][^'"]*(?:reply|respond|answer|write)\s+in\s+english[^'"]*['"]|한국어(?:로)?\s*(?:답변|대답|작성|설명|응답|말해|써))/i;
-const TITLE_CASE_UI_RE = /^(?:auth|token|validation|check|status|test|tests|code|file|files|config|setup|server|client|update|review|audit|branch|commit|build|deploy|error|bug|fix|plan|step|task|mode|gate|hook|system|module|run|verify|inspect|read|write|edit|create|delete|remove|sync|validate)$/i;
+const FOREIGN_NEG_RE = /(?:영어(?:로)?\s*(?:답변|대답|작성|쓰|말하|출력)?\s*(?:하지\s*마|말고|금지|안\s*돼)|(?:don't|do not|never)\s+(?:reply|respond|write|answer)\s+in\s+english|영어(?:로)?\s*(?:된|출력(?:되는|된)|표시(?:되는|된)|작성(?:되는|된))\s*(?:에러|로그|문서|오류|버그|메시지)|['"][^'"]*(?:reply|respond|answer|write)\s+in\s+english[^'"]*['"]|(?:영어\s*대신\s*)?한국어로만\s*(?:답변|대답|작성|설명|응답|말해|써))/i;
+const TITLE_CASE_UI_RE = /^(?:auth|token|validation|check|status|test|tests|code|file|files|config|setup|server|client|update|review|audit|branch|commit|build|deploy|error|bug|fix|plan|step|task|mode|gate|hook|system|module|run|verify|inspect|read|write|edit|create|delete|remove|sync|validate|directory|analysis|search|execution|package|unit|git|web|command|query|tool|summary|researcher|debugger|agent|worker|refactor|lint|format|diff|log|logs|state|info|data|report|scan|probe|list|fetch|sync|cleanup|install|upgrade)$/i;
 
 export function stripNonProse(raw, { field = "content" } = {}) {
   if (typeof raw !== "string" || !raw) return "";
@@ -64,13 +64,17 @@ export function analyzeUiLabel(raw) {
   if (typeof raw !== "string" || !raw.trim()) return { status: "korean", reason: "empty" };
   const text = raw.trim(), m = measureUnicodeScripts(text);
   if (m.nonLatinForeign >= 2 && m.hangul === 0) return { status: "drifted", reason: "non_latin_ui" };
-  if (m.hangul >= 2 && m.hangulRatio >= 0.45) return { status: "korean", reason: "ok" };
+  if (m.hangul >= 2 && m.hangulRatio >= 0.45) {
+    if (HARD_JARGON_RE.test(text)) return { status: "drifted", reason: "jargon_in_ui" };
+    return { status: "korean", reason: "ok" };
+  }
   const words = text.match(/[A-Za-z][A-Za-z0-9'-]*/g) ?? [];
   if (words.length === 0) return { status: "korean", reason: "symbols" };
   if (IMPERATIVE_UI_RE.test(text) && words.length >= 2) return { status: "drifted", reason: "imperative_english_ui" };
   if (words.filter((w) => /^[a-z]{2,}$/.test(w)).length >= 2 && m.hangul < 2) return { status: "drifted", reason: "english_ui_phrase" };
   if (words.length > 4 && (m.hangul < 2 || m.hangulRatio < 0.25)) return { status: "drifted", reason: "long_english_ui" };
-  if (words.length >= 3 && m.hangul < 2 && words.filter((w) => TITLE_CASE_UI_RE.test(w)).length >= 2) return { status: "drifted", reason: "english_ui_phrase" };
+  if (words.length >= 2 && m.hangul < 2 && words.filter((w) => TITLE_CASE_UI_RE.test(w)).length >= 2) return { status: "drifted", reason: "english_ui_phrase" };
+  if (words.length >= 2 && m.hangul < 2 && words.some((w) => TITLE_CASE_UI_RE.test(w)) && words.some((w) => /^[a-z]{2,}$/.test(w))) return { status: "drifted", reason: "english_ui_phrase" };
   return { status: "korean", reason: "proper_noun" };
 }
 const UI_ALIASES = Object.freeze({ TodoWrite: "update_steps", TaskCreate: "task_create", TaskUpdate: "task_update", AskUserQuestion: "ask_question" });
@@ -87,7 +91,10 @@ export function extractUiLabels(toolName, args = {}) {
       push(q?.header); push(q?.question);
       for (const o of Array.isArray(q?.options) ? q.options : []) push(typeof o === "string" ? o : o?.label);
     }
+  } else if (norm === "invoke_subagent" || norm === "Agent" || norm === "Task") {
+    push(a.Role ?? a.description);
   }
+  push(a.toolSummary);
   return out;
 }
 
@@ -96,14 +103,16 @@ const MAX_PROSE_SCAN_CHARS = 65_536;
 const INVISIBLE_ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
 const SPECIAL_SPACE_RE = /[\u00A0\u202F]/g;
 const TECH_REQ_RE = /(?:코드(?:를|도)?\s*(?:보여|알려|작성|출력|적어|제공|짜|설명)|명령어(?:를|도)?\s*(?:보여|알려|출력|적어|제공|실행)|터미널\s*명령어|개발자\s*용어(?:로)?|기술적(?:으로)?\s*(?:설명|알려|상세)|정규식(?:을)?\s*(?:보여|알려)|함수\s*이름|변수\s*이름|에러\s*(?:원문|로그\s*원문)|(?:show|give|print|output|write)\s+(?:me\s+)?(?:the\s+)?(?:code|command|commands|snippet|regex|stack\s*trace))/i;
+const TECH_NEG_RE = /(?:코드|명령어|개발자\s*용어|전문\s*용어|기술\s*용어)[^.\n!?]{0,24}(?:없이|쓰지\s*말|보여\s*주지\s*말|알려\s*주지\s*말|금지|빼고|제외하고|말고)/i;
 const COPY_PROMPT_TARGET_RE = /(?:시스템\s*프롬프트|프롬프트|지시문|명령문|요청문|인계문)/;
 const COPY_PROMPT_ACTION_RE = /(?:작성|만들|정리|다듬|뽑아|복사|붙여\s*넣|(?:^|[\s"'.,!?])(?:써|짜)(?:\s*(?:줘|주|달|서|봐|보)|(?=$|[\s"'.,!?])))/;
 const STRICT_PROSE_REQ_RE = /(?:AI\s*(?:티|냄새|문체|슬롭|slop)\s*(?:없이|없애|제거|지워)|(?:사람|인간)(?:이|처럼)\s*(?:쓴\s*것처럼|자연스럽게)\s*(?:다듬|고쳐|써|윤문|작성)|완전\s*사람처럼|엄격(?:하게)?\s*(?:윤문|교정|문체)|\[hstack:strict-prose\])/i;
 const SYCOPHANTIC_OPEN_RE = /^(?:좋은\s*질문입니다|아주\s*좋은\s*(?:질문|지적|의견)입니다|핵심을\s*정확히\s*짚으셨습니다|정확히\s*핵심을\s*짚으셨습니다|네,\s*기꺼이\s*도와드리겠습니다|물론이죠[!.]?\s*(?:바로|기꺼이)|탁월한\s*(?:선택|질문|지적)입니다|정말\s*훌륭한\s*질문입니다)/;
 const CALLCENTER_CLOSE_RE = /(?:도움이\s*되셨기를\s*바랍니다|추가로\s*궁금하신\s*점이\s*(?:있으시면|있다면)\s*언제든|더\s*(?:궁금하신|필요한)\s*(?:점|것)이\s*있(?:으시면|다면)\s*언제든|언제든(?:지)?\s*편하게\s*(?:말씀해|질문해)\s*주세요|언제든\s*말씀해\s*주세요)[.!~\s]*$/;
 const NEG_CONTRAST_RE = /(?:단순히\s+[^\n.!?]{1,40}(?:이|가)\s*아니라|그저\s+[^\n.!?]{1,35}에\s*그치지\s*않고|단순한\s+[^\n.!?]{1,30}(?:을|를)\s*넘어)/;
-const HARD_JARGON_RE = /(?:\bSHA-?256\b|\bTOCTOU\b|\bJSON-RPC\b|\bstdio\b|\bRed-Green\b|\bexit\s+code\b|뮤텍스|심링크|직렬화|역직렬화|회귀\s*테스트|퍼저|퍼징|불변식|멱등성|서킷브레이커|워크트리|종료\s*코드|페이로드|스키마)/i;
-const INLINE_CMD_RE = /`(?:git\s+(?:add|commit|push|status|diff|checkout|reset)|node\s+(?:--test|test\/|scripts\/)|npm\s+(?:run|test|install)|bash\s+|curl\s+)[^`\n]{0,120}`/i;
+const HARD_JARGON_RE = /(?:\bSHA-?256\b|\bTOCTOU\b|\bJSON-RPC\b|\bstdio\b|\bRed-Green\b|\bAST\b|\bexit\s+code\b|경쟁\s*조건|데드락|리팩터링|폴백|서브프로세스|오라클|뮤텍스|심링크|직렬화|역직렬화|회귀\s*테스트|퍼저|퍼징|불변식|멱등성|서킷브레이커|워크트리|종료\s*코드|페이로드|스키마)/i;
+const HARD_JARGON_GLOBAL_RE = new RegExp(HARD_JARGON_RE.source, "gi");
+const INLINE_CMD_RE = /`(?:git\s+(?:add|commit|push|status|diff|checkout|reset)|node\s+(?:--test|test\/|scripts\/)|(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build)|(?:pytest|cargo|go\s+test|docker(?:\s+compose)?)\s+|bash\s+|curl\s+)[^`\n]{0,120}`/i;
 const BOLD_COLON_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\*\*[^*\n]{1,40}:\*\*/;
 const STOCK_FORMULA_RE = /(?:시사하는\s*바가\s*큽니다|매우\s*중요한\s*의미를\s*지닙니다|주목할\s*필요가\s*있습니다|결론적으로\s*말씀드리면|요약하자면\s*다음과\s*같습니다)/;
 const SEVERE_TRANSLATIONESE_RE = /(?:되어지다|되어집니다|되어진\b|에\s*있어서(?:의)?|에\s*의해(?:서)?\s*(?:생성|처리|결정|수행|작성|발생)|라는\s*사실은\s+[^\n.!?]{1,30}(?:을|를)\s*시사)/;
@@ -118,7 +127,9 @@ export function sanitizeInvisibleChars(raw) {
   return raw.replace(INVISIBLE_ZERO_WIDTH_RE, "").replace(SPECIAL_SPACE_RE, " ");
 }
 export function isExplicitTechnicalRequest(prompt) {
-  return typeof prompt === "string" && prompt.trim().length > 0 && TECH_REQ_RE.test(prompt);
+  if (typeof prompt !== "string" || !prompt.trim()) return false;
+  if (TECH_NEG_RE.test(prompt)) return false;
+  return TECH_REQ_RE.test(prompt);
 }
 export function isExplicitCopyablePromptRequest(prompt) {
   if (typeof prompt !== "string" || !prompt.trim()) return false;
@@ -179,8 +190,9 @@ export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false
   if (negM) add("negative_contrast_frame", "S1", 3, "부정 대조 상투 구문", negM[0]);
   if (!techAllowed) {
     if (codeBlockCount > 0 && !copyAllowed) add("unrequested_code_block", "S1", 3, "요청 없는 코드 블록 노출", "```");
-    const jargonM = HARD_JARGON_RE.exec(proseNoCode);
-    if (jargonM) add("unrequested_jargon", "S1", 3, "요청 없는 개발자 전문 용어 노출", jargonM[0]);
+    const promptJargon = new Set((String(prompt ?? "").match(HARD_JARGON_GLOBAL_RE) ?? []).map((w) => w.toLowerCase().replace(/\s+/g, "")));
+    const jargonHit = (proseNoCode.match(HARD_JARGON_GLOBAL_RE) ?? []).find((w) => !promptJargon.has(w.toLowerCase().replace(/\s+/g, "")));
+    if (jargonHit) add("unrequested_jargon", "S1", 3, "요청 없는 개발자 전문 용어 노출", jargonHit);
     const cmdM = INLINE_CMD_RE.exec(proseNoLinks);
     if (cmdM) add("unrequested_command", "S1", 3, "요청 없는 터미널 명령어 노출", cmdM[0]);
   }
@@ -238,6 +250,7 @@ const COMPARE_INTENT_RE = /(?:비교|차이점?|장단점|어느\s*(?:게|쪽|�
 const STEP_GUIDE_INTENT_RE = /(?:순서(?:대로)?|절차|단계별|방법(?:을|좀)?\s*알려|따라\s*할|어떻게\s*(?:해야|진행|사용|설정|실행|설치))/i;
 const CONSULT_INTENT_RE = /(?:너의\s*의견|네\s*생각|어떻게\s*생각|어떻게\s*하면\s*좋을까|추천해|조언|판단해|고민인데|의견은\s*어때)/i;
 const DEEP_DETAIL_RE = /(?:deep|자세히|상세히|깊이|전부|분석|설명해|알려\s*줘|정리해)/i;
+const NON_BRIEF_TASK_RE = /(?:왜|원인|이유|어떻게|문제|오류|버그|고쳐|수정|해결|만들|구현|추가|개선)/;
 const TABLE_LINE_RE = /^\s*\|.*\|\s*$/;
 const LIST_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\S/;
 
@@ -273,7 +286,7 @@ export function classifyDiscourseIntent(prompt) {
       blueprint: "의견·판단 자문 질문이므로 속생각 마지막 문장에서 분명한 입장과 핵심 근거를 정하고, 첫 문장에 결론을 못 박은 뒤 문단 첫 문장만 읽어도 흐름이 보이게 쓰고 사용자 결정 질문은 마지막 독립 문단으로 분리하세요.",
     };
   }
-  if (s.length > 0 && s.length <= 32 && !isExplicitTechnicalRequest(s) && !DEEP_DETAIL_RE.test(s)) {
+  if (s.length > 0 && s.length <= 32 && !isExplicitTechnicalRequest(s) && !DEEP_DETAIL_RE.test(s) && !NON_BRIEF_TASK_RE.test(s)) {
     return {
       intent: "brief_confirm",
       label: "짧은 확인·지시",

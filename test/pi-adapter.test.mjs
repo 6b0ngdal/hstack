@@ -410,3 +410,35 @@ test("S5-9 보강(감사 결함 1): 완료 알림 발송 후 세션을 재개해
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("S5-14: 문맥이 15만을 넘은 Pi 세션에서 파일을 고치면 자동 기록을 저장하고, 그 사실을 다음 모델 호출 전에 알린다", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-s5-14-"));
+  try {
+    const repo = join(tmp, "repo");
+    mkdirSync(repo);
+    const git = (...args) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo, encoding: "utf8" });
+    writeFileSync(join(repo, "a.txt"), "hello\n");
+    git("init", "-q"); git("add", "."); git("commit", "-qm", "init");
+    const edit = { path: "a.txt", edits: [{ oldText: "hello", newText: "hi" }] };
+    const sessionFile = join(tmp, "session.jsonl");
+    const rows = [
+      { type: "session", version: 3, id: "s5-14", timestamp: "2026-12-13T00:00:00.000Z", cwd: repo },
+      { type: "message", id: "m1", parentId: null, message: { role: "user", content: [{ type: "text", text: "a.txt 인사말 바꿔" }] } },
+      { type: "message", id: "m2", parentId: "m1", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "edit", arguments: edit }], usage: { input: 200000, output: 10, cacheRead: 0, cacheWrite: 0 } } },
+    ];
+    writeFileSync(sessionFile, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const pi = makeFakePi();
+    const adapter = createPiAdapter({ pi, pluginRoot: REPO_ROOT, dataDir: join(tmp, "data"), env: { ...process.env, HOME: tmp } });
+    const ctx = makeFakeCtx(repo, "s5-14", sessionFile);
+    await adapter.onSessionStart({}, ctx);
+    const out = await adapter.onToolCall({ toolCallId: "tc-1", toolName: "edit", input: edit }, ctx);
+    assert.equal(out, undefined, "자동 기록은 편집을 막지 않는다");
+    assert.equal(pi._sentMessages.length, 1);
+    const { msg, opts } = pi._sentMessages[0];
+    assert.equal(msg.customType, "hstack-gate");
+    assert.match(msg.content, /자동 스냅샷을 저장했습니다/);
+    assert.equal(opts.deliverAs, "steer");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

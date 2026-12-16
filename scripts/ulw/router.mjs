@@ -620,6 +620,11 @@ export function buildWorkerDirectivePrompt({
   if (handoffWritePath) {
     lines.push("", `[HANDOFF OUTPUT PATH] ${handoffWritePath}`);
   }
+  const homeDir = resolve(process.env?.HOME?.trim() || homedir());
+  const fastBin = [join(homeDir, ".gemini", "config", "plugins", "agyfast-rs", "bin", "agyfast-rs"), join(homeDir, ".local", "bin", "agyfast-rs")].find((p) => existsSync(p));
+  if (fastBin) {
+    lines.push("", `[FAST CLI] 배치 검색·편집·점검이 필요하면 "${fastBin}" cli <search|outline|edit|check> --cwd "${worktreeDir || "."}" 를 활용하라.`);
+  }
   if (repairBrief) {
     lines.push("", repairBrief);
   }

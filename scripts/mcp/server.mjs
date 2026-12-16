@@ -1,9 +1,9 @@
 // 계층 4 서버/CLI: MCP 게이트(verify_completion, manage_handoff) + CLI(verify, relay, gc, handoff, loop2)
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveGitRootFast, resolveSharedHandoffBaseDir, safeParseJson, writeFileAtomic } from "../core/io.mjs";
+import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveGitRootFast, resolveSharedHandoffBaseDir, runSubprocessAsync, safeParseJson, writeFileAtomic } from "../core/io.mjs";
 import { consumeMcpContext, HOSTS, translateHostToolNames } from "../host/host.mjs";
 import { isExemptDocOrAssetPath } from "../governance/constants.mjs";
 import { classifyCommand, detectTestInfrastructure, loadProjectConfig, readGitLedger, readTurnLedger } from "../governance/fact-ledger.mjs";
@@ -60,7 +60,7 @@ const SQUAD_INPUT_SCHEMA = {
   properties: {
     action: {
       type: "string",
-      enum: ["plan", "start_detached", "status", "runners", "verify_citations", "library_save", "library_load", "library_list", "library_delete", "wait", "events", "cancel", "steer"],
+      enum: ["plan", "start_detached", "retry", "amend", "status", "runners", "verify_citations", "library_save", "library_load", "library_list", "library_delete", "wait", "events", "cancel", "steer"],
     },
     run_id: { type: "string" },
     name: { type: "string" },
@@ -68,6 +68,7 @@ const SQUAD_INPUT_SCHEMA = {
     suffix: { type: "string" },
     vars: { type: "object" },
     spec: { type: "object" },
+    node_ids: { type: "array", items: { type: "string" } },
     citations: { type: "array", items: { type: "object" } },
     timeout_ms: { type: "number" },
     since_seq: { type: "number" },
@@ -95,7 +96,7 @@ function resolveCallContext(toolName, args, defaults = {}, callContext = null) {
       cwd: resolve(callContext.cwd || defaults.cwd || process.cwd()),
       transcriptPath: callContext.transcriptPath ? resolve(callContext.transcriptPath) : "",
       dataDir: callContext.dataDir ?? defaults.dataDir ?? defaultDataDir(),
-      handoffDataDir: callContext.dataDir ?? defaults.dataDir ?? null,
+      handoffDataDir: Object.hasOwn(callContext, "handoffDataDir") ? callContext.handoffDataDir : (callContext.dataDir ?? defaults.dataDir ?? null),
     };
   }
   const env = defaults.env ?? process.env;
@@ -120,7 +121,9 @@ function resolveCallContext(toolName, args, defaults = {}, callContext = null) {
 }
 function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts }) {
   const curTop = meta?.top ?? null;
-  let fpUnavail = Boolean(meta && !curTree) || Boolean(baseline?.exists && curTop && (baseline.failedTrees ?? []).includes(curTop) && !baseline.matchedTree);
+  const curFpUnavail = Boolean(meta && !curTree) || Boolean(baseline?.exists && curTop && (baseline.failedTrees ?? []).includes(curTop) && !baseline.matchedTree);
+  let fpUnavail = curFpUnavail;
+  const extraFailedTops = [];
   const diffCh = (baseline?.matchedTree && curTree && baseline.matchedTree !== curTree) ? (diffTreesChangedFiles(cwd, baseline.matchedTree, curTree, dataDir, { scopeKey: baseKey }) ?? []) : [];
   const headCh = baseline?.matchedHead ? diffHeadChangedFiles(cwd, baseline.matchedHead, meta?.head) : [];
   const extraUnrec = [], extraRepos = [], seenTops = new Set();
@@ -128,7 +131,7 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
     if (!rt || !bt || (curTop && rt === curTop)) continue;
     seenTops.add(rt);
     const rTree = computeWorktreeFingerprint(rt, dataDir, objOpts);
-    if (!rTree) fpUnavail = true;
+    if (!rTree) extraFailedTops.push(rt);
     const rDiff = (rTree && rTree !== bt) ? (diffTreesChangedFiles(rt, bt, rTree, dataDir, { scopeKey: baseKey }) ?? []) : [];
     const rHead = baseline.heads?.[rt] ? diffHeadChangedFiles(rt, baseline.heads[rt]) : [];
     const rDirty = !rTree ? readGitLedger(rt).allDirtyFiles.filter((f) => !f.endsWith("/") && !isExemptDocOrAssetPath(f)) : [];
@@ -138,7 +141,7 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   }
   for (const ft of baseline?.failedTrees ?? []) {
     if (!ft || seenTops.has(ft) || (curTop && ft === curTop)) continue;
-    fpUnavail = true;
+    extraFailedTops.push(ft);
     for (const rel of readGitLedger(ft).allDirtyFiles.filter((f) => !f.endsWith("/") && !isExemptDocOrAssetPath(f))) extraUnrec.push(join(ft, rel));
   }
   const ignCh = baseline?.exists ? findUnverifiedIgnoredWrites(baseline, { allowWorkerVerified: isWorker }).changedEntries : [];
@@ -146,7 +149,8 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   const extraIgn = ignCh.filter((e) => Boolean(curTop && e.gitTop && e.gitTop !== curTop));
   for (const e of extraIgn) extraUnrec.push(e.absPath);
   const scopedLines = (baseline?.matchedTree && curTree) ? diffStatLinesForTrees(cwd, baseline.matchedTree, curTree, dataDir, { scopeKey: baseKey }) : null;
-  return { curTop, fpUnavail, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines };
+  if (extraFailedTops.length) fpUnavail = true;
+  return { curTop, fpUnavail, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines };
 }
 function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = [], transcriptPath = "", curTop = null, curCwd = null, curLedger = null, claimedModRaw = [], dataDir }) {
   const claimBase = curTop || curCwd || process.cwd();
@@ -184,6 +188,21 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
   });
   return { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec };
 }
+export async function delegateFreshRpc(msg, { host = "" } = {}) {
+  try {
+    const r = await runSubprocessAsync(process.execPath, [SERVER_FILE_PATH, "--cli", "__mcp-rpc"], {
+      input: JSON.stringify(msg),
+      env: { ...process.env, ...(host ? { HSTACK_HOST: host } : {}), HSTACK_MCP_DELEGATED: "1" },
+      timeout: 55_000,
+    });
+    if (r.status === 0 && r.stdout.trim()) {
+      const parsed = safeParseJson(r.stdout.trim().split(/\r?\n/).pop(), null);
+      if (parsed && typeof parsed === "object" && parsed.jsonrpc === "2.0") return parsed;
+    }
+  } catch {}
+  return null;
+}
+
 export function createMcpServerHandler(defaults = {}) {
   const textResult = (text, isError = false, host = HOSTS.ANTIGRAVITY) => ({ content: [{ type: "text", text: translateHostToolNames(String(text), host) }], ...(isError ? { isError: true } : {}) });
   const ctrl = {
@@ -212,11 +231,19 @@ export function createMcpServerHandler(defaults = {}) {
       const meta = resolveGitPathsAndHead(ctx.cwd);
       const curTree = computeWorktreeFingerprint(ctx.cwd, ctx.dataDir, meta ? { ...objOpts, gitPaths: meta } : objOpts);
       const isWorker = ctx.host === HOSTS.ANTIGRAVITY && Boolean(baseKey && ctx.conversationId && ctx.conversationId !== baseKey);
-      const { curTop, fpUnavail, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
+      const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
       const claimedModRaw = Array.isArray(args?.modified_files) ? args.modified_files : [];
       const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec } = filterOwnedExtraRepos({
         extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir,
       });
+      const activeExtraTopSet = new Set(activeExtraRepos.map((r) => r.repoTop));
+      const ownedExtraFailed = (extraFailedTops ?? []).some((ft) => {
+        if (activeExtraTopSet.has(ft)) return true;
+        if (!existsSync(ft)) return false;
+        const rl = ledgerForExtraRepo(ft);
+        return Boolean(!rl?.available || rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(ft).length > 0);
+      });
+      const fpUnavail = Boolean(curFpUnavail || ownedExtraFailed);
       const curClaimedInRepo = inRepoClaimed(curTop);
       const untouchedCurRepo = Boolean(
         ledger?.available && curTop && !ledger.hasInRepoNonExemptWrite && ledger.lastInRepoWriteStepIndex < 0 && curClaimedInRepo.length === 0 && localIgn.length === 0,
@@ -286,6 +313,10 @@ export function createMcpServerHandler(defaults = {}) {
             return !tTree;
           }
           if (hasExec && hasOther) return false;
+          if (hasExec && repoLedger?.lastVerifyIsPostEdit && (repoLedger.lastVerifyStepIndex ?? -1) > (repoLedger.lastWriteStepIndex ?? -1) && tTree) {
+            if (issue) pending.push({ tree: tTree, diag: { conversationId: ctx.conversationId, tier: decision.tier, host: ctx.host, postEditVerify: true } });
+            return true;
+          }
           if (!hasExec && tTree && nonEx.length) {
             if (isExtra || decision.verificationMode !== "not_applicable") return false;
             if (issue) pending.push({ tree: tTree, diag: { conversationId: ctx.conversationId, tier: decision.tier, host: ctx.host, fallback: true } });
@@ -335,16 +366,16 @@ export function createMcpServerHandler(defaults = {}) {
       return textResult(`${finalDecision.receiptText}${notice}\n${JSON.stringify({ passed: finalDecision.passed, tier: finalDecision.tier, violations: finalDecision.violations, ...(finalDecision.auditDeferredToParent ? { auditDeferredToParent: true } : {}), ...(finalDecision.nativeGate ? { nativeGate: finalDecision.nativeGate } : {}) })}`, !finalDecision.passed, ctx.host);
     }
     if (name === "manage_handoff") {
-      const act = String(args.action ?? ""), gl = readGitLedger(ctx.cwd);
+      const act = String(args.action ?? ""), gl = readGitLedger(ctx.cwd), hEnv = defaults.env ?? process.env;
       const ledger = ctx.transcriptPath ? readTurnLedger(ctx.transcriptPath, ctx.cwd, { dataDir: ctx.dataDir }) : null;
       if (act === "save") {
-        const s = saveHandoffSnapshot({ cwd: ctx.cwd, gitRoot: gl.gitRoot, gitLedger: gl, ledger, objective: args.objective, verifiedFacts: args.verified_facts, remainingTasks: args.remaining_tasks, failedApproaches: args.failed_approaches, openRisks: args.open_risks, pinOwner: args.pin_owner, host: ctx.host, dataDir: ctx.handoffDataDir });
+        const s = saveHandoffSnapshot({ cwd: ctx.cwd, gitRoot: gl.gitRoot, gitLedger: gl, ledger, objective: args.objective, verifiedFacts: args.verified_facts, remainingTasks: args.remaining_tasks, failedApproaches: args.failed_approaches, openRisks: args.open_risks, pinOwner: args.pin_owner, host: ctx.host, dataDir: ctx.handoffDataDir, env: hEnv });
         return s.ok ? textResult(`${s.message}\n${JSON.stringify({ ok: true, snapshotId: s.snapshotId })}`, false, ctx.host) : textResult(`[핸드오프 저장 실패] ${s.error}`, true, ctx.host);
       }
-      if (act === "load") { const l = loadHandoffSnapshot({ cwd: ctx.cwd, gitRoot: gl.gitRoot, snapshotId: args.snapshot_id, gitLedger: gl, dataDir: ctx.handoffDataDir }); return l.ok ? textResult(l.formattedText, false, ctx.host) : textResult(`[핸드오프 불러오기 실패] ${l.error}`, true, ctx.host); }
-      if (act === "list" || act === "list_pinned") return textResult(JSON.stringify(listHandoffSnapshots({ cwd: ctx.cwd, gitRoot: gl.gitRoot, dataDir: ctx.handoffDataDir, pinnedOnly: act === "list_pinned" }), null, 2), false, ctx.host);
-      if (act === "pin" || act === "unpin") { const r = setHandoffPin({ cwd: ctx.cwd, gitRoot: gl.gitRoot, snapshotId: args.snapshot_id, pinned: act === "pin", pinOwner: args.pin_owner, dataDir: ctx.handoffDataDir }); return textResult(JSON.stringify(r, null, 2), !r.ok, ctx.host); }
-      if (act === "clear") return textResult(JSON.stringify(clearHandoffSnapshots({ cwd: ctx.cwd, gitRoot: gl.gitRoot, dataDir: ctx.handoffDataDir }), null, 2), false, ctx.host);
+      if (act === "load") { const l = loadHandoffSnapshot({ cwd: ctx.cwd, gitRoot: gl.gitRoot, snapshotId: args.snapshot_id, gitLedger: gl, dataDir: ctx.handoffDataDir, env: hEnv }); return l.ok ? textResult(l.formattedText, false, ctx.host) : textResult(`[핸드오프 불러오기 실패] ${l.error}`, true, ctx.host); }
+      if (act === "list" || act === "list_pinned") return textResult(JSON.stringify(listHandoffSnapshots({ cwd: ctx.cwd, gitRoot: gl.gitRoot, dataDir: ctx.handoffDataDir, pinnedOnly: act === "list_pinned", env: hEnv }), null, 2), false, ctx.host);
+      if (act === "pin" || act === "unpin") { const r = setHandoffPin({ cwd: ctx.cwd, gitRoot: gl.gitRoot, snapshotId: args.snapshot_id, pinned: act === "pin", pinOwner: args.pin_owner, dataDir: ctx.handoffDataDir, env: hEnv }); return textResult(JSON.stringify(r, null, 2), !r.ok, ctx.host); }
+      if (act === "clear") return textResult(JSON.stringify(clearHandoffSnapshots({ cwd: ctx.cwd, gitRoot: gl.gitRoot, dataDir: ctx.handoffDataDir, env: hEnv }), null, 2), false, ctx.host);
       return textResult(`지원하지 않는 manage_handoff action: ${act}`, true, ctx.host);
     }
     if (name === "manage_squad" || name === "manage_ulw") {
@@ -367,6 +398,45 @@ export function createMcpServerHandler(defaults = {}) {
           }
           const enriched = {
             ...bg,
+            runDir,
+            notify: {
+              command: `node ${SERVER_FILE_PATH} --cli squad wait --cwd ${absRoot} --run-id ${safeRunId} --until-done`,
+            },
+          };
+          return textResult(JSON.stringify(enriched, null, 2), false, ctx.host);
+        }
+        if (act === "retry" || act === "amend") {
+          const safeRunId = assertSafeId(args.run_id || "", "run_id");
+          const st = loadUlwRunState({ repoRoot: ctx.cwd, runId: safeRunId, dataDir: ctx.dataDir });
+          if (!st) return textResult(JSON.stringify({ ok: false, code: "ERR_RUN_NOT_FOUND" }), true, ctx.host);
+          const { absRoot, wsKey, runDir } = runDirInfo(ctx, safeRunId);
+          const lv = ctrl.readLiveness(runDir);
+          if (st.status === "running" && lv.state === "alive") {
+            return textResult(JSON.stringify({ ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry/amend할 수 있습니다." }), true, ctx.host);
+          }
+          const cliArgs = [SERVER_FILE_PATH, "--cli", "squad", act, "--cwd", absRoot, "--run-id", safeRunId, "--data-dir", ctx.dataDir];
+          if (act === "retry" && Array.isArray(args.node_ids) && args.node_ids.length) {
+            cliArgs.push("--nodes", args.node_ids.map((x) => String(x)).join(","));
+          }
+          if (act === "amend") {
+            if (!args.spec || typeof args.spec !== "object") {
+              return textResult(JSON.stringify({ ok: false, code: "ERR_SPEC_REQUIRED", error: "amend에는 spec 객체가 필요합니다." }), true, ctx.host);
+            }
+            const specPath = join(runDir, `amend-spec-${Date.now().toString(36)}.json`);
+            writeFileAtomic(specPath, JSON.stringify(args.spec, null, 2), 0o600);
+            cliArgs.push("--spec", specPath);
+          }
+          const child = spawn(process.execPath, cliArgs, { cwd: absRoot, detached: true, stdio: "ignore", env: defaults.env ?? process.env });
+          child.unref();
+          if (ctx.conversationId) {
+            try { ctrl.subscribeNotice(ctx.dataDir, wsKey, ctx.conversationId, safeRunId); } catch {}
+          }
+          const enriched = {
+            ok: true,
+            action: act,
+            detached: true,
+            pid: child.pid ?? null,
+            runId: safeRunId,
             runDir,
             notify: {
               command: `node ${SERVER_FILE_PATH} --cli squad wait --cwd ${absRoot} --run-id ${safeRunId} --until-done`,
@@ -448,11 +518,22 @@ export function createMcpServerHandler(defaults = {}) {
     }
     return textResult(`알 수 없는 도구: ${name}`, true, ctx.host);
   }
+  const canHotDelegate = Object.keys(defaults).every((k) => k === "host") && String(process.env.HSTACK_MCP_DELEGATED ?? "") !== "1";
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") return null;
     const { id, method, params } = msg;
     if (typeof method !== "string") return { jsonrpc: "2.0", id: id ?? null, error: { code: -32600, message: "Invalid Request" } };
     if (id === undefined) return null;
+    if (canHotDelegate && (method === "tools/call" || method === "tools/list")) {
+      const dh = computeRuntimeCodeHash();
+      if (BOOT_RUNTIME_HASH && dh && BOOT_RUNTIME_HASH !== dh) {
+        return delegateFreshRpc(msg, { host: defaults.host ?? "" }).then((delegated) => delegated ?? handleMessageLocal(msg));
+      }
+    }
+    return handleMessageLocal(msg);
+  }
+  function handleMessageLocal(msg) {
+    const { id, method, params } = msg;
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
     if (method === "initialize") return { jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: SERVER_INFO } };
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
@@ -672,6 +753,15 @@ async function runCliSquadControl(argv) {
 if (isMainModule(import.meta.url)) {
   if (process.argv[2] === "--cli") {
     const sub = process.argv[3], argv = process.argv.slice(4);
+    if (sub === "__mcp-rpc") {
+      const rawIn = readFileSync(0, "utf8").trim();
+      const msg = safeParseJson(rawIn, null);
+      if (!msg || typeof msg !== "object") process.exit(1);
+      const explicitHost = Object.values(HOSTS).includes(process.env.HSTACK_HOST) ? process.env.HSTACK_HOST : undefined;
+      const resp = await Promise.resolve(createMcpServerHandler({ ...(explicitHost ? { host: explicitHost } : {}) }).handleMessage(msg));
+      process.stdout.write(JSON.stringify(resp ?? null) + "\n");
+      process.exit(0);
+    }
     if (sub === "verify") process.exit(runCliVerify(argv));
     if (sub === "relay") process.exit(await runCliRelay(argv));
     if (sub === "loop2") { const { runCliLoop2 } = await import("../loop2/runner.mjs"); process.exit((await runCliLoop2(argv)).code ?? 1); }

@@ -11,8 +11,8 @@ const MAX_SNAPS = 20;
 const asList = (x) => (Array.isArray(x) ? x : (x ? [x] : [])).map(String);
 const dirtyDigest = (files) => sha256(JSON.stringify([...files].sort()));
 const sessionLoc = (cid, d) => { const dir = ensureDir(join(resolve(d || defaultDataDir()), "sessions")), k = sha256(String(cid || "default")).slice(0, 24); return { file: join(dir, `${k}.json`), lock: join(dir, `.${k}.lock`) }; };
-function wsHandoffDir(cwd, gitRoot, dataDir = null, create = true) {
-  const wk = computeWorkspaceKey(cwd, gitRoot), root = resolveSharedHandoffBaseDir(dataDir), dir = join(root, wk), lock = join(dir, "latest.json.lock");
+function wsHandoffDir(cwd, gitRoot, dataDir = null, create = true, env = process.env) {
+  const wk = computeWorkspaceKey(cwd, gitRoot), root = resolveSharedHandoffBaseDir(dataDir, env), dir = join(root, wk), lock = join(dir, "latest.json.lock");
   if (isSymlink(root) || isSymlink(dir)) return { wk, dir, lock, unsafe: true };
   if (create) { ensureDir(root); ensureDir(dir); if (isSymlink(dir)) return { wk, dir, lock, unsafe: true }; }
   return { wk, dir, lock, unsafe: false };
@@ -38,9 +38,9 @@ export function resetSessionFieldIfPresent(cid, field, val, dataDir = defaultDat
   if (!existsSync(file) || isSymlink(file)) return;
   withFileLock(lock, () => { const prev = readJsonSafe(file, null); if (prev && prev[field] !== val) writeJsonAtomic(file, { ...prev, [field]: val, updatedAt: new Date().toISOString() }); });
 }
-export function saveHandoffSnapshot({ cwd, gitRoot = null, gitLedger = null, ledger = null, objective = "", verifiedFacts = [], remainingTasks = [], failedApproaches = [], openRisks = [], pinOwner = "", host = "", dataDir = null, auto = false, relayDepth = 0 } = {}) {
+export function saveHandoffSnapshot({ cwd, gitRoot = null, gitLedger = null, ledger = null, objective = "", verifiedFacts = [], remainingTasks = [], failedApproaches = [], openRisks = [], pinOwner = "", host = "", dataDir = null, auto = false, relayDepth = 0, env = process.env } = {}) {
   const git = gitLedger ?? readGitLedger(cwd || process.cwd()), root = gitRoot || git.gitRoot || resolve(cwd || process.cwd());
-  const { wk, dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, true);
+  const { wk, dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, true, env);
   if (unsafe || isSymlink(lock)) return { ok: false, error: "symlink_refused" };
   const snapshotId = `hs-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
   const allDirty = Array.isArray(git.allDirtyFiles) ? git.allDirtyFiles : [];
@@ -63,9 +63,9 @@ export function saveHandoffSnapshot({ cwd, gitRoot = null, gitLedger = null, led
   });
   return { ok: true, snapshotId, record, message: HANDOFF_COPY.saved(snapshotId) };
 }
-export function listHandoffSnapshots({ cwd, gitRoot = null, dataDir = null, pinnedOnly = false } = {}) {
+export function listHandoffSnapshots({ cwd, gitRoot = null, dataDir = null, pinnedOnly = false, env = process.env } = {}) {
   const root = gitRoot || resolveGitRootFast(cwd || process.cwd()) || resolve(cwd || process.cwd());
-  const { dir, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false);
+  const { dir, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false, env);
   if (unsafe || !existsSync(dir)) return { ok: true, snapshots: [] };
   const items = [];
   for (const name of readdirSync(dir)) {
@@ -76,12 +76,12 @@ export function listHandoffSnapshots({ cwd, gitRoot = null, dataDir = null, pinn
   }
   return { ok: true, snapshots: items.sort((a, b) => String(b.savedAt).localeCompare(String(a.savedAt))) };
 }
-export function loadHandoffSnapshot({ cwd, gitRoot = null, snapshotId = "", gitLedger = null, dataDir = null } = {}) {
+export function loadHandoffSnapshot({ cwd, gitRoot = null, snapshotId = "", gitLedger = null, dataDir = null, env = process.env } = {}) {
   const root = gitRoot || resolveGitRootFast(cwd || process.cwd()) || resolve(cwd || process.cwd());
-  const { dir, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false);
+  const { dir, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false, env);
   if (unsafe || !existsSync(dir)) return { ok: false, error: "저장된 인수인계 스냅샷이 없습니다." };
   let tid = snapshotId;
-  if (!tid) { const l = listHandoffSnapshots({ cwd: root, gitRoot: root, dataDir }).snapshots; tid = (l.find((s) => !s.auto) ?? l[0])?.snapshotId ?? ""; }
+  if (!tid) { const l = listHandoffSnapshots({ cwd: root, gitRoot: root, dataDir, env }).snapshots; tid = (l.find((s) => !s.auto) ?? l[0])?.snapshotId ?? ""; }
   if (!tid) return { ok: false, error: "저장된 인수인계 스냅샷이 없습니다." };
   let file; try { file = snapFile(dir, tid); } catch (e) { return { ok: false, error: e.message }; }
   const rec = readJsonSafe(file, null);
@@ -101,9 +101,9 @@ export function loadHandoffSnapshot({ cwd, gitRoot = null, snapshotId = "", gitL
   ];
   return { ok: true, snapshotId: rec.snapshotId ?? tid, record: rec, headDrift, treeDrift, formattedText: lines.join("\n") };
 }
-export function setHandoffPin({ cwd, gitRoot = null, snapshotId, pinned, pinOwner = "", dataDir = null } = {}) {
+export function setHandoffPin({ cwd, gitRoot = null, snapshotId, pinned, pinOwner = "", dataDir = null, env = process.env } = {}) {
   const root = gitRoot || resolveGitRootFast(cwd || process.cwd()) || resolve(cwd || process.cwd());
-  const { dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false);
+  const { dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false, env);
   if (unsafe || !existsSync(dir) || !snapshotId) return { ok: false, error: "유효하지 않은 핸드오프 경로 또는 snapshot_id입니다." };
   return withFileLock(lock, () => {
     let file; try { file = snapFile(dir, snapshotId); } catch (e) { return { ok: false, error: e.message }; }
@@ -116,9 +116,9 @@ export function setHandoffPin({ cwd, gitRoot = null, snapshotId, pinned, pinOwne
     return { ok: true, snapshotId, pinned: rec.pinned, pinOwner: rec.pinOwner };
   });
 }
-export function clearHandoffSnapshots({ cwd, gitRoot = null, dataDir = null } = {}) {
+export function clearHandoffSnapshots({ cwd, gitRoot = null, dataDir = null, env = process.env } = {}) {
   const root = gitRoot || resolveGitRootFast(cwd || process.cwd()) || resolve(cwd || process.cwd());
-  const { dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false);
+  const { dir, lock, unsafe } = wsHandoffDir(cwd || root, root, dataDir, false, env);
   if (unsafe || !existsSync(dir)) return { ok: true, removed: 0 };
   let removed = 0;
   withFileLock(lock, () => {

@@ -148,7 +148,7 @@ test("S0-3: normalizePiToolArgs는 넘겨받은 원본 객체와 내부 배열·
   assert.deepEqual(origAgent, snapAgent);
 });
 
-test("S0-4: formatPreToolResponse가 Pi 호스트에서 거부 시 { block: true, reason }을, 허용 시 undefined를 반환한다", () => {
+test("S0-4: formatPreToolResponse가 Pi 호스트에서 거부 시 { block: true, reason }을, 안내문이 있는 허용 시 { context }를, 그 밖의 허용 시 undefined를 반환한다", () => {
   const denied = hostMod.formatPreToolResponse(
     { decision: "deny", reason: "`mcp_hstack_gate_verify_completion` 또는 invoke_subagent를 사용하세요." },
     hostMod.HOSTS.PI,
@@ -159,7 +159,7 @@ test("S0-4: formatPreToolResponse가 Pi 호스트에서 거부 시 { block: true
   });
 
   assert.equal(hostMod.formatPreToolResponse({ decision: "allow" }, hostMod.HOSTS.PI), undefined);
-  assert.equal(hostMod.formatPreToolResponse({ decision: "allow", additionalContext: "안내" }, hostMod.HOSTS.PI), undefined);
+  assert.deepEqual(hostMod.formatPreToolResponse({ decision: "allow", additionalContext: "`mcp_hstack_gate_manage_handoff` 안내" }, hostMod.HOSTS.PI), { context: "`manage_handoff` 안내" });
   assert.equal(hostMod.formatPreToolResponse(null, hostMod.HOSTS.PI), undefined);
 });
 

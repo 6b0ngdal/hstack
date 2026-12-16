@@ -342,21 +342,33 @@ export function siblingWorktreePath(repoRoot, runId, nodeId, attempt = 1) {
   };
 }
 
+const repoWorktreeQueues = new Map();
+function runWithRepoWorktreeQueue(repoRoot, fn) {
+  const key = resolve(repoRoot);
+  const prev = repoWorktreeQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.finally(() => { if (repoWorktreeQueues.get(key) === tail) repoWorktreeQueues.delete(key); });
+  repoWorktreeQueues.set(key, tail);
+  return next;
+}
+
 export async function provisionSiblingWorktree({ repoRoot, runId, nodeId, baseSha, attempt = 1, dataDir = defaultDataDir(), env = process.env } = {}) {
   const absRepo = resolve(repoRoot);
   if (hasUnsafePathSymlink(absRepo)) throw Object.assign(new Error("심볼릭 링크 저장소 경로 금지"), { code: "ERR_SYMLINK_FORBIDDEN" });
   const { runDir, worktreePath, safeNode } = siblingWorktreePath(absRepo, runId, nodeId, attempt);
   ensureDir(runDir, 0o700);
-  if (existsSync(worktreePath)) {
-    await runGitIsolated(absRepo, ["worktree", "unlock", worktreePath], { env });
-    await runGitIsolated(absRepo, ["worktree", "remove", "--force", worktreePath], { env });
-    rmSync(worktreePath, { recursive: true, force: true });
-  }
   const reason = `hstack-ulw:${runId}/${safeNode}`;
-  const add = await runGitIsolated(absRepo, ["worktree", "add", "--detach", "--lock", "--reason", reason, worktreePath, baseSha], { env });
-  if (!add.ok) {
-    throw Object.assign(new Error(`외부 임시 작업방 생성 실패: ${add.stderr || add.stdout}`), { code: "ERR_WORKTREE_CREATE" });
-  }
+  await runWithRepoWorktreeQueue(absRepo, async () => {
+    if (existsSync(worktreePath)) {
+      await runGitIsolated(absRepo, ["worktree", "unlock", worktreePath], { env });
+      await runGitIsolated(absRepo, ["worktree", "remove", "--force", worktreePath], { env });
+      rmSync(worktreePath, { recursive: true, force: true });
+    }
+    const add = await runGitIsolated(absRepo, ["worktree", "add", "--detach", "--lock", "--reason", reason, worktreePath, baseSha], { env });
+    if (!add.ok) {
+      throw Object.assign(new Error(`외부 임시 작업방 생성 실패: ${add.stderr || add.stdout}`), { code: "ERR_WORKTREE_CREATE" });
+    }
+  });
   const wsKey = computeWorkspaceKey(absRepo);
   const tmpDir = ensureDir(join(resolve(dataDir), "ulw", wsKey, "runs", runId, "tmp", safeNode), 0o700);
   return { worktreePath, baseSha, lockReason: reason, tmpDir, safeNode };
@@ -408,12 +420,14 @@ export function archiveWorktreeArtifacts({
 export async function cleanupSiblingWorktree({ repoRoot, runId, nodeId, worktreePath, archiveDir = null, extraArtifacts = {}, dataDir = defaultDataDir(), env = process.env } = {}) {
   // 작업방 정리 직전 반드시 모든 실행 기록과 요약을 중앙 보관 폴더로 먼저 회수
   const archived = archiveWorktreeArtifacts({ repoRoot, runId, nodeId, worktreePath, archiveDir, extraArtifacts, dataDir });
-  if (worktreePath && existsSync(worktreePath)) {
-    await runGitIsolated(repoRoot, ["worktree", "unlock", worktreePath], { env });
-    await runGitIsolated(repoRoot, ["worktree", "remove", "--force", worktreePath], { env });
-    rmSync(worktreePath, { recursive: true, force: true });
-  }
-  await runGitIsolated(repoRoot, ["worktree", "prune"], { env });
+  await runWithRepoWorktreeQueue(repoRoot, async () => {
+    if (worktreePath && existsSync(worktreePath)) {
+      await runGitIsolated(repoRoot, ["worktree", "unlock", worktreePath], { env });
+      await runGitIsolated(repoRoot, ["worktree", "remove", "--force", worktreePath], { env });
+      rmSync(worktreePath, { recursive: true, force: true });
+    }
+    await runGitIsolated(repoRoot, ["worktree", "prune"], { env });
+  });
   return { ok: true, archived };
 }
 
@@ -430,15 +444,17 @@ export async function provisionReviewWorktree(repoRoot, runId, tip, round = 1, {
   const { runDir } = siblingWorktreePath(absRepo, runId, "review");
   ensureDir(runDir, 0o700);
   const reviewPath = join(runDir, `_review-r${safeRound}`);
-  if (existsSync(reviewPath)) {
-    await runGitIsolated(absRepo, ["worktree", "unlock", reviewPath], { env });
-    await runGitIsolated(absRepo, ["worktree", "remove", "--force", reviewPath], { env });
-    rmSync(reviewPath, { recursive: true, force: true });
-  }
-  const add = await runGitIsolated(absRepo, ["worktree", "add", "--detach", reviewPath, refTip], { env });
-  if (!add.ok) {
-    throw Object.assign(new Error(`심사용 임시 작업방 생성 실패: ${add.stderr || add.stdout}`), { code: "ERR_REVIEW_WORKTREE_CREATE" });
-  }
+  await runWithRepoWorktreeQueue(absRepo, async () => {
+    if (existsSync(reviewPath)) {
+      await runGitIsolated(absRepo, ["worktree", "unlock", reviewPath], { env });
+      await runGitIsolated(absRepo, ["worktree", "remove", "--force", reviewPath], { env });
+      rmSync(reviewPath, { recursive: true, force: true });
+    }
+    const add = await runGitIsolated(absRepo, ["worktree", "add", "--detach", reviewPath, refTip], { env });
+    if (!add.ok) {
+      throw Object.assign(new Error(`심사용 임시 작업방 생성 실패: ${add.stderr || add.stdout}`), { code: "ERR_REVIEW_WORKTREE_CREATE" });
+    }
+  });
   return { path: reviewPath };
 }
 
@@ -697,7 +713,7 @@ export class SingleMergeQueue {
       if (effectiveCmd) {
         const candWt = siblingWorktreePath(this.repoRoot, this.runId, `cand-${nodeId}`, this.mergeHistory.length + 1).worktreePath;
         ensureDir(dirname(candWt), 0o700);
-        const addCand = await runGitIsolated(this.repoRoot, ["worktree", "add", "--detach", candWt, candidateCommit], { env: this.env });
+        const addCand = await runWithRepoWorktreeQueue(this.repoRoot, () => runGitIsolated(this.repoRoot, ["worktree", "add", "--detach", candWt, candidateCommit], { env: this.env }));
         if (!addCand.ok) return { ok: false, code: "ERR_CANDIDATE_WORKTREE", error: addCand.stderr };
         try {
           // 변경 영향 테스트가 좁혀지면 우선 확인하되 전체 지정 명령을 실행
@@ -717,8 +733,10 @@ export class SingleMergeQueue {
             };
           }
         } finally {
-          await runGitIsolated(this.repoRoot, ["worktree", "remove", "--force", candWt], { env: this.env });
-          try { rmSync(candWt, { recursive: true, force: true }); } catch {}
+          await runWithRepoWorktreeQueue(this.repoRoot, async () => {
+            await runGitIsolated(this.repoRoot, ["worktree", "remove", "--force", candWt], { env: this.env });
+            try { rmSync(candWt, { recursive: true, force: true }); } catch {}
+          });
         }
       }
 
