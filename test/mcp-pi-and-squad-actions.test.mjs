@@ -522,3 +522,66 @@ test("S4-7: squadMode off(전역 ~/.hstack/config.json, 프로젝트 설정, 환
     rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+// squad를 꺼도 이미 띄운 실행을 조회·대기·중단할 수 있어야 한다. 새 실행·지시·재시도는 계속 막는다.
+test("P1: squadMode off에서도 실행 조회(status·events·wait)·중단(cancel)·템플릿 목록은 허용되고 새 실행·지시는 차단된다", async () => {
+  const { handlePreToolGate } = await import("../scripts/pre-tool-gate.mjs");
+  const { runCliUlw } = await import("../scripts/ulw/engine.mjs");
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-p1-data-");
+  const home = makeTempDir("hstack-p1-home-");
+  try {
+    mkdirSync(join(home, ".hstack"), { recursive: true });
+    writeFileSync(join(home, ".hstack", "config.json"), JSON.stringify({ squadMode: "off" }), "utf8");
+    const env = { HOME: home };
+    const runId = "run-off-1";
+    const { dir: runDir } = makeRunDir(repo, dataDir, runId);
+    writeFileSync(runPaths(runDir).events, `${JSON.stringify({ seq: 1, type: "RunStarted" })}\n`, "utf8");
+    const locked = (payload) => payload?.code === "ERR_SQUAD_DISABLED";
+
+    // 훅: MCP 도구와 셸 CLI
+    const hookTool = (action) => handlePreToolGate({ conversationId: "c1", cwd: repo, toolCall: { name: "mcp_hstack_gate_manage_squad", args: { action, run_id: runId } } }, { dataDir, env }).decision;
+    for (const act of ["status", "events", "wait", "cancel", "library_list"]) assert.notEqual(hookTool(act), "deny", `도구 ${act}`);
+    for (const act of ["steer", "start_detached", "retry"]) assert.equal(hookTool(act), "deny", `도구 ${act}`);
+    const hookShell = (cmd) => handlePreToolGate({ conversationId: "c1", cwd: repo, toolCall: { name: "run_command", args: { CommandLine: cmd } } }, { dataDir, env }).decision;
+    for (const tail of [`cancel --cwd ${repo} --run-id ${runId}`, `status --cwd ${repo} --run-id ${runId}`, `library list --cwd ${repo}`]) {
+      assert.notEqual(hookShell(`node ${SERVER_PATH} --cli squad ${tail}`), "deny", tail);
+    }
+    assert.equal(hookShell(`node ${SERVER_PATH} --cli squad steer --cwd ${repo} --run-id ${runId} --text x`), "deny");
+    assert.equal(hookShell(`node ${SERVER_PATH} --cli squad status --run-id ${runId} && node ${SERVER_PATH} --cli squad run --spec s.json`), "deny");
+
+    // MCP 서버
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI, env });
+    const call = async (args) => { const r = await handler.callTool("manage_squad", { run_id: runId, ...args }, { host: HOSTS.PI, conversationId: "p1", cwd: repo, dataDir }); return JSON.parse(r.content[0].text); };
+    const ev = await call({ action: "events", since_seq: 0 });
+    assert.equal(ev.events?.length, 1, JSON.stringify(ev));
+    assert.equal(locked(await call({ action: "status" })), false);
+    assert.equal(locked(await call({ action: "library_list" })), false);
+    assert.equal((await call({ action: "cancel", reason: "끄기 전에 띄운 실행 정리" })).accepted, true);
+    for (const act of ["steer", "start_detached", "retry", "library_save"]) assert.equal(locked(await call({ action: act, text: "x", spec: {} })), true, `MCP ${act}`);
+
+    // 엔진 CLI 함수
+    const eng = async (args) => (await runCliUlw([...args, "--cwd", repo, "--data-dir", dataDir], { silent: true, env })).payload;
+    assert.equal((await eng(["cancel", "--run-id", runId])).accepted, true);
+    assert.equal((await eng(["events", "--run-id", runId])).events?.length, 1);
+    assert.equal(locked(await eng(["library", "list"])), false);
+    assert.equal(locked(await eng(["steer", "--run-id", runId, "--text", "x"])), true);
+
+    // 서버 CLI 하위 프로세스(끄는 방향의 환경변수로 off)
+    writeDone(runDir, { status: "cancelled", verdict: "CANCELLED", nodes: { merged: 0, total: 1 }, summary: "stopped" });
+    const cliEnv = { ...process.env, HSTACK_SQUAD_MODE: "off", HSTACK_DATA_DIR: dataDir };
+    const cli = (args) => { const r = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", ...args, "--cwd", repo, "--data-dir", dataDir], { encoding: "utf8", env: cliEnv, timeout: 10_000 }); return { status: r.status, payload: JSON.parse(r.stdout || "{}") }; };
+    const cCancel = cli(["cancel", "--run-id", runId]);
+    assert.equal(cCancel.status, 0, JSON.stringify(cCancel.payload));
+    assert.equal(cli(["events", "--run-id", runId]).payload.events?.length, 1);
+    assert.equal(cli(["wait", "--run-id", runId, "--until-done", "--timeout-ms", "500"]).payload.done, true);
+    assert.equal(locked(cli(["status", "--run-id", runId]).payload), false);
+    const cSteer = cli(["steer", "--run-id", runId, "--text", "x"]);
+    assert.equal(cSteer.status, 1);
+    assert.equal(locked(cSteer.payload), true);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
