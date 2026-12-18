@@ -174,6 +174,20 @@ test("H1: 따옴표·글로브·$HOME·폴더 통째 바꾸기·인라인 코드
   ]) assert.equal(claude(repo, "Bash", { command }, env), "allow", command);
 });
 
+test("G2: 인라인 코드가 일반 프로젝트의 config.json·tsconfig.json에 쓰면 허용하고, 대상이 .hstack/config.json으로 풀리면 막는다", () => {
+  const repo = makeRepo();
+  const env = { ...process.env };
+  for (const name of ["config.json", "tsconfig.json", "src/config.json"]) {
+    const command = `node -e "require('fs').writeFileSync('${name}', '{}')"`;
+    assert.equal(claude(repo, "Bash", { command }, env), "allow", command);
+    assert.equal(agy(repo, "run_command", { CommandLine: JSON.stringify(command), Cwd: JSON.stringify(repo) }, env), "allow", `agy ${command}`);
+  }
+  assert.equal(claude(repo, "Bash", { command: `python3 -c "import json; json.dump({}, open('config.json', 'w'))"` }, env), "allow", "python 일반 설정 쓰기");
+  mkdirSync(join(repo, ".hstack"), { recursive: true });
+  assert.equal(claude(join(repo, ".hstack"), "Bash", { command: `node -e "require('fs').writeFileSync('config.json', '{}')"` }, env), "deny", ".hstack 폴더 안에서 config.json 쓰기");
+  assert.equal(claude(repo, "Bash", { command: `node -e "require('fs').writeFileSync('.hs' + 'tack/con' + 'fig.json', '{}')"` }, env), "deny", "쪼갠 문자열로 만든 .hstack/config.json");
+});
+
 test("H3: send_input을 줄바꿈 없이 나눠 보내도 이어 붙인 명령으로 판정한다", () => {
   const repo = makeRepo();
   const dataDir = tmp("data");
