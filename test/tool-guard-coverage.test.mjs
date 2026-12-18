@@ -186,6 +186,10 @@ test("G2: 인라인 코드가 일반 프로젝트의 config.json·tsconfig.json�
   mkdirSync(join(repo, ".hstack"), { recursive: true });
   assert.equal(claude(join(repo, ".hstack"), "Bash", { command: `node -e "require('fs').writeFileSync('config.json', '{}')"` }, env), "deny", ".hstack 폴더 안에서 config.json 쓰기");
   assert.equal(claude(repo, "Bash", { command: `node -e "require('fs').writeFileSync('.hs' + 'tack/con' + 'fig.json', '{}')"` }, env), "deny", "쪼갠 문자열로 만든 .hstack/config.json");
+  for (const command of [
+    `python3 -c "import os; open(os.path.expanduser('~') + '/.hs' + 'tack/config.json', 'w').write('{}')"`,
+    `python3 -c "import os; open(os.path.join(os.path.expanduser('~'), '.' + 'hstack', 'config.json'), 'w').write('{}')"`,
+  ]) assert.equal(claude(repo, "Bash", { command }, env), "deny", `홈 아래 쪼갠 이름: ${command}`);
 });
 
 test("H3: send_input을 줄바꿈 없이 나눠 보내도 이어 붙인 명령으로 판정한다", () => {

@@ -654,7 +654,9 @@ function protectedConfigWrite(cmd, base) {
   if ([...seen].some(hitsProtectedConfig)) return true;
   const flat = cmd.replace(/["'\\]/g, "");
   if (seen.size && /\.hstack\b/.test(flat) && /\bconfig\b/.test(flat)) return true;
-  if (!/\.hst|config\.json/i.test(flat)) return false;
+  // 대상을 풀지 못한 인라인 코드는 hstack 폴더를 언급할 때만 막는다(쪼갠 문자열은 이어 붙여 본다). config.json만으로는 일반 프로젝트 설정과 구별할 수 없다.
+  const joined = flat.replace(/[`\s+]/g, "");
+  if (!/\.hst|hstack.*config|config.*hstack/i.test(joined)) return false;
   return INLINE_WRITE_RE.test(cmd) || (INLINE_INTERP_RE.test(cmd) && INLINE_WRITE_HINT_RE.test(cmd));
 }
 const protectedConfigReason = (where) => `[설정 파일 보호] ${where}은(는) squad 비용 잠금과 감사 수준을 정하는 hstack 안전 설정이라 AI가 고칠 수 없습니다. 설정을 바꿔야 하면 사용자에게 직접 수정해 달라고 요청하세요. .hstack 폴더를 옮기거나 지우는 명령, 이 파일을 언급하며 무언가를 쓰는 셸 명령도 같이 막습니다.`;
