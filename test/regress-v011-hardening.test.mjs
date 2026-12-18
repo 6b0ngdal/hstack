@@ -224,8 +224,11 @@ test("H6: squad 읽기 전용 실행기 셸 차단, 병렬 worktree 경합 무�
     assert.equal(piTools.split(",").includes("bash"), false, `Pi readOnly는 bash를 포함하면 안 됨: ${piTools}`);
 
     const claudeRo = buildRunnerCommandSpec({ runner: "claude", model: "claude-opus-5-5", effort: "high", prompt: "검토", cwd: REPO_ROOT, env: rEnv, readOnly: true });
-    const disallowed = claudeRo.args[claudeRo.args.indexOf("--disallowed-tools") + 1];
-    assert.equal(disallowed.split(",").includes("Bash"), true, `Claude readOnly는 Bash를 막아야 함: ${disallowed}`);
+    // 금지 목록은 새 내장 도구(EnterWorktree, Task, CronCreate 등)를 놓치므로 허용 목록과 MCP 차단을 쓴다.
+    const allowed = claudeRo.args[claudeRo.args.indexOf("--tools") + 1];
+    assert.deepEqual(allowed?.split(",").sort(), ["Glob", "Grep", "Read"], `Claude readOnly는 읽기 도구만 허용해야 함: ${allowed}`);
+    assert.equal(claudeRo.args.includes("--strict-mcp-config"), true, "Claude readOnly는 MCP 서버를 불러오지 않아야 함");
+    assert.equal(claudeRo.args.includes("--disallowed-tools"), false);
 
     const roEnv = buildSanitizedRunnerEnv(rEnv, { readOnly: true });
     assert.equal(roEnv.HSTACK_READONLY_AGENT, "1");

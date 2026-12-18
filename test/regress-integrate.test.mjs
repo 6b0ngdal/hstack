@@ -191,7 +191,7 @@ test("AUDIT-TESTS-05: 실제 실행기 명령 사양은 모델과 프롬프트�
   assert.ok(buildRunnerCommandSpec({ runner: "codex", model: "gpt-6.3-astra", effort: "high", prompt, cwd: binDir, env, readOnly: true }).args.includes("read-only"));
   const claude = buildRunnerCommandSpec({ runner: "claude", model: "claude-opus-5-5", effort: "medium", prompt, cwd: binDir, env });
   assert.ok(claude.args.includes("claude-opus-5-5") && claude.stdinInput === prompt);
-  assert.ok(buildRunnerCommandSpec({ runner: "claude", model: "claude-opus-5-5", effort: "medium", prompt, cwd: binDir, env, readOnly: true }).args.includes("--disallowed-tools"));
+  assert.ok(buildRunnerCommandSpec({ runner: "claude", model: "claude-opus-5-5", effort: "medium", prompt, cwd: binDir, env, readOnly: true }).args.includes("--strict-mcp-config"));
   const pi = buildRunnerCommandSpec({ runner: "pi", model: "gemini-4-neon", effort: "low", prompt, cwd: binDir, env });
   assert.ok(pi.args.includes("google-ai-ultra/gemini-4-neon") && pi.args.at(-1) === prompt);
   const agy = buildRunnerCommandSpec({ runner: "agy", model: "gemini-4-carbon", effort: "high", prompt, cwd: binDir, env });
