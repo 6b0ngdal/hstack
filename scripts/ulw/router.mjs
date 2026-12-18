@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { openNoFollowRead, resolveClaudeConfigDir } from "../core/io.mjs";
+import { discoverPstackRoot } from "../pstack/catalog.mjs";
 
 export const FIVE_MODELS = Object.freeze({
   "gpt-6.3-astra": Object.freeze({
@@ -514,18 +515,10 @@ export function selectCrossFamilyReviewers(producerAssignments = [], opts = {}) 
   };
 }
 
+// pstack 카탈로그와 같은 탐색(HSTACK_HOST 우선 설치본, Claude installed_plugins.json, Pi 패키지)으로 skills 폴더를 찾는다. 없으면 null
 export function resolvePstackRoot(env = process.env) {
-  const home = resolve(env.HOME?.trim() || homedir());
-  const agyDir = resolve(env.AGY_CONFIG_DIR?.trim() || join(home, ".gemini", "config"));
-  const candidates = [
-    join(agyDir, "plugins", "pstack", "skills"),
-    join(home, ".gemini", "config", "plugins", "pstack", "skills"),
-    join(home, ".pi", "agent", "pstack", "skills"),
-  ];
-  for (const c of candidates) {
-    if (existsSync(join(c, "poteto-mode", "worker.md"))) return c;
-  }
-  return candidates[0];
+  const root = discoverPstackRoot(env);
+  return root ? join(root, "skills") : null;
 }
 
 export function readPstackSheets(env = process.env) {
@@ -577,19 +570,19 @@ export function buildWorkerDirectivePrompt({
   env = process.env,
 } = {}) {
   const skillsRoot = resolvePstackRoot(env);
-  const workerMd = join(skillsRoot, "poteto-mode", "worker.md");
+  const workerMd = skillsRoot ? join(skillsRoot, "poteto-mode", "worker.md") : "";
   const roleSkills = new Set([
     ...(ROLE_SKILL_MAP[node?.role] ?? []),
     ...(ROLE_SKILL_MAP[node?.category] ?? []),
     ...(Array.isArray(node?.loadSkills) ? node.loadSkills : []),
   ]);
-  const skillPointers = [...roleSkills]
-    .map((name) => join(skillsRoot, name, "SKILL.md"))
-    .filter((p) => existsSync(p));
+  const skillPointers = skillsRoot
+    ? [...roleSkills].map((name) => join(skillsRoot, name, "SKILL.md")).filter((p) => existsSync(p))
+    : [];
 
   // 캐시 일치 고정 앞부분(모든 노드 동일 구역)
   const lines = [
-    ...(existsSync(workerMd) ? [`Read ${workerMd} before anything else.`, ""] : []),
+    ...(workerMd && existsSync(workerMd) ? [`Read ${workerMd} before anything else.`, ""] : []),
     `[ASSIGNED MODEL] ${assignment?.displayName || assignment?.model || "auto"} (${assignment?.effort || "medium"}) via ${assignment?.runner || "auto"}`,
   ];
   if (assignment?.guardrail) {
