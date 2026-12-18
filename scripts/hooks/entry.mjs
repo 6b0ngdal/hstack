@@ -4,6 +4,8 @@
 import { readFileSync } from "node:fs";
 
 // onFailure: "exit2" = 이유를 stderr로 쓰고 exit 2 (Claude 차단), "deny" = Antigravity 거부 JSON, "pass" = {}
+// after: 처리기 결과에 덧붙이는 후처리. agy PreToolUse가 받지 못한 안내문을 다음 PreInvocation에 싣는다.
+const AGY_QUEUED_CONTEXT = { module: "../host/host.mjs", handler: "withQueuedAgyContext" };
 const ROUTES = {
   claude: {
     SessionStart: { module: "./claude.mjs", handler: "handleClaude", onFailure: "pass" },
@@ -13,7 +15,7 @@ const ROUTES = {
   },
   agy: {
     "session-start": { module: "../session-start.mjs", handler: "handleSessionStart", onFailure: "pass" },
-    "prompt-router": { module: "../prompt-router.mjs", handler: "handlePreInvocation", onFailure: "pass" },
+    "prompt-router": { module: "../prompt-router.mjs", handler: "handlePreInvocation", onFailure: "pass", after: AGY_QUEUED_CONTEXT },
     "pre-tool-use": { module: "../pre-tool-use.mjs", handler: "handlePreToolUse", onFailure: "deny" },
     "pre-tool-gate": { module: "../pre-tool-gate.mjs", handler: "handlePreToolGate", onFailure: "deny" },
     "post-invocation": { module: "../post-invocation.mjs", handler: "handlePostInvocation", onFailure: "pass" },
@@ -47,7 +49,13 @@ if (!route) {
   }
   if (handler) {
     try {
-      const out = await (host === "claude" ? handler(name, raw) : handler(raw));
+      let out = await (host === "claude" ? handler(name, raw) : handler(raw));
+      if (route.after) {
+        try {
+          const after = (await import(new URL(route.after.module, import.meta.url).href))[route.after.handler];
+          out = after(raw, typeof out === "string" ? JSON.parse(out) : (out ?? {}));
+        } catch {}
+      }
       if (out !== undefined && out !== null) process.stdout.write(typeof out === "string" ? out : JSON.stringify(out));
     } catch (err) {
       fail(route, `[hstack:훅오류차단] 훅 처리 중 내부 오류가 발생했습니다: ${brief(err)}`);

@@ -8,7 +8,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Edit|MultiEdit|Write|NotebookEdit|Agent|Task|TodoWrite|TaskCreate|TaskUpdate|AskUserQuestion|mcp__plugin_hstack_gate__(verify_completion|manage_handoff|manage_squad|manage_ulw)|mcp__(?:plugin_)?agyfast-rs_code__(?:edit|check|search|outline)|mcp__(?:plugin_)?agy-fast__(?:fast_)?(?:apply_edits|run_checks))$",
+        "matcher": "^(Bash|PowerShell|Monitor|Edit|MultiEdit|Write|NotebookEdit|Agent|Task|TodoWrite|TaskCreate|TaskUpdate|AskUserQuestion|mcp__plugin_hstack_gate__(verify_completion|manage_handoff|manage_squad|manage_ulw)|mcp__(?:plugin_)?agyfast-rs_code__(?:edit|check|search|outline)|mcp__(?:plugin_)?agy-fast__(?:fast_)?(?:apply_edits|run_checks))$",
         "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/entry.mjs\" claude PreToolUse", "timeout": 5 }]
       }
     ],

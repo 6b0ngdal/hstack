@@ -1,12 +1,12 @@
 // 계층 3 훅: PreToolUse 게이트 (1회용 MCP 컨텍스트 주입, 기준선/검증 트리 기록, 파괴적 편집 서킷브레이커, 선제 핸드오프)
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { defaultDataDir, isMainModule, normalizeRelPath, openNoFollowRead, resolveGitRootFast, resolvePathRealOrMissing, runGit, runHookCli } from "./core/io.mjs";
+import { defaultDataDir, normalizeRelPath, openNoFollowRead, resolveGitRootFast, resolvePathRealOrMissing, runGit } from "./core/io.mjs";
 import {
   extractFilePathsFromToolArgs, extractWriteOperations, formatPreToolResponse, HOSTS, issueMcpContext,
-  normalizeHookInput, resolveToolArgBaseDir, shortMcpToolName,
+  normalizeHookInput, queueAgyContext, resolveToolArgBaseDir, shortMcpToolName,
 } from "./host/host.mjs";
-import { ALL_HSTACK_MCP_TOOLS, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
+import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
 import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
@@ -271,7 +271,8 @@ function findParse(args) {
   const filter = andOnly && names.length ? (b) => names.every(([p, ci]) => nameRe(p, ci).test(b)) : null;
   return { roots: roots.length ? roots : ["."], execs, fileOuts, del, filter };
 }
-function shellWriteTargets(cmd, base) {
+// seen에는 존재 여부와 상관없이 셸이 쓰려는 모든 경로를 절대 경로로 모은다(작업 폴더 의존 판정용).
+function shellWriteTargets(cmd, base, seen = null) {
   const out = new Map(), lists = new Map(), topRoot = resolveGitRootFast(resolve(base));
   const gitList = (gr, args) => {
     const key = `${gr}\0${args.join(" ")}`;
@@ -322,7 +323,7 @@ function shellWriteTargets(cmd, base) {
     let w = word.replace(PWD_RE, cwd);
     if (w === "~" || w.startsWith("~/")) w = (process.env.HOME || "~") + w.slice(1);
     if (/[$`]/.test(w) || NULL_SINK_RE.test(w) || w.includes("://")) return;
-    for (const e of expandBraces(w)) addPath(resolve(cwd, e), o);
+    for (const e of expandBraces(w)) { seen?.add(resolve(cwd, e)); addPath(resolve(cwd, e), o); }
   };
   const TREE = { tree: true };
   const destTargets = (dest, srcs, cwd, { forceDir = false, noDir = false, contents = false } = {}) => {
@@ -590,10 +591,43 @@ function shellWriteTargets(cmd, base) {
   walk(cmd, resolve(base), 0);
   return [...out.values()];
 }
+// agy manage_task send_input은 실행 중인 셸에 명령을 보낸다. 그 셸의 작업 폴더는 알 수 없으므로 셸 명령으로 검사하고,
+// 작업 폴더에 따라 쓰기 대상이 달라지는 입력(상대 경로 쓰기)은 닫힌 쪽으로 막는다.
+const SEND_INPUT_PROBE_BASE = "/nonexistent/hstack-send-input-probe";
+function asSendInputShell(input) {
+  const a = input.toolArgs ?? {};
+  if (input.toolName !== "manage_task" || String(a.Action ?? a.action ?? "").trim() !== "send_input") return input;
+  return { ...input, toolName: "run_command", toolArgs: { CommandLine: String(a.Input ?? a.input ?? "") }, sendInput: true };
+}
+function cwdDependentWrite(cmd, base) {
+  const here = new Set(), probe = new Set();
+  shellWriteTargets(cmd, base, here);
+  shellWriteTargets(cmd, SEND_INPUT_PROBE_BASE, probe);
+  return here.size !== probe.size || [...here].some((p) => !probe.has(p));
+}
+// 읽기 전용 요원이 부를 수 있는 hstack 도구 동작(허용 목록 밖은 모두 거부)
+const READONLY_HANDOFF_ACTIONS = new Set(["load", "list", "list_pinned"]);
+const READONLY_SQUAD_ACTIONS = new Set(["runners", "plan", "status", "wait", "events", "library_list", "library_load"]);
+function readOnlyAgentDenial(toolName, rawName, args, isWrite, isShell) {
+  if (isWrite || isShell) return "[읽기 전용 요원 보호] 읽기 전용 전담 요원은 파일 수정이나 셸 명령을 실행할 수 없습니다.";
+  const act = String(args?.action ?? "").trim();
+  const is = (set) => set.has(toolName) || set.has(rawName);
+  if (is(HANDOFF_TOOL_NAMES) && !READONLY_HANDOFF_ACTIONS.has(act)) return `[읽기 전용 요원 보호] 읽기 전용 전담 요원은 인계 기록을 바꾸는 동작(${act || "알 수 없음"})을 실행할 수 없습니다.`;
+  if (is(ULW_TOOL_NAMES) && !READONLY_SQUAD_ACTIONS.has(act)) return `[읽기 전용 요원 보호] 읽기 전용 전담 요원은 squad 작업을 시작하거나 바꾸는 동작(${act || "알 수 없음"})을 실행할 수 없습니다.`;
+  return null;
+}
+// 안전 설정 파일(프로젝트·전역 .hstack/config.json)은 squad 잠금·감사 수준을 정하므로 AI가 어떤 도구로도 고칠 수 없다.
+const PROTECTED_CONFIG_RE = /(?:^|\/)\.hstack\/config\.json$/;
+const isProtectedConfigPath = (p) => typeof p === "string" && PROTECTED_CONFIG_RE.test(p.replace(/\\/g, "/"));
+// 셸은 새 파일 생성을 쓰기 대상으로 잡지 못하므로, 읽기 전용이 아닌 명령이 .hstack과 config.json을 함께 언급하면 막는다.
+const mentionsProtectedConfig = (cmd) => /\.hstack\b/.test(cmd) && /\bconfig\.json\b/.test(cmd) && !isStrictlyReadOnlyShell(cmd);
+const protectedConfigReason = (where) => `[설정 파일 보호] ${where}은(는) squad 비용 잠금과 감사 수준을 정하는 hstack 안전 설정이라 AI가 고칠 수 없습니다. 설정을 바꿔야 하면 사용자에게 직접 수정해 달라고 요청하세요. 셸 명령이 이 파일 이름을 언급하며 무언가를 쓰는 경우도 같이 막습니다.`;
 function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
   const nonExempt = edits.filter((e) => !isExemptDocOrAssetPath(e.path));
   const ledger = input.transcriptPath ? readTurnLedger(input.transcriptPath, input.cwd, { dataDir }) : null;
   const deny = (reason) => ({ ledger, deny: formatPreToolResponse({ decision: "deny", reason }, input.host) });
+  const cfgHit = edits.find((e) => [e.realAbs, e.rawPath, e.path].some(isProtectedConfigPath));
+  if (cfgHit) return deny(protectedConfigReason(cfgHit.realAbs || cfgHit.path));
   if (ledger?.available && isAuditOrBugHuntPrompt(ledger.lastUserPrompt) && (ledger.failedVerifyCommands?.length ?? 0) === 0) {
     const sealCache = new Map();
     const getSeal = (gr) => { if (!sealCache.has(gr)) sealCache.set(gr, loadTreeSeal(gr)); return sealCache.get(gr); };
@@ -664,7 +698,7 @@ function isBlockedSquadCliCommand(cmd) {
   return blocked;
 }
 export function handlePreToolGate(rawInput, opts = {}) {
-  const input = normalizeHookInput(rawInput, opts.host), dataDir = opts.dataDir ?? defaultDataDir();
+  const input = asSendInputShell(normalizeHookInput(rawInput, opts.host)), dataDir = opts.dataDir ?? defaultDataDir();
   const env = opts.env ?? process.env;
   const toolName = input.toolName, rawName = input.rawToolName;
   const uiDenied = checkUiLabelsForInput(input, { dataDir });
@@ -683,6 +717,12 @@ export function handlePreToolGate(rawInput, opts = {}) {
       }, input.host);
     }
   }
+  const isShell = SHELL_TOOL_NAMES.has(toolName) || SHELL_TOOL_NAMES.has(rawName);
+  const isWrite = WRITE_TOOL_NAMES.has(toolName) || WRITE_TOOL_NAMES.has(rawName);
+  if (String(env.HSTACK_READONLY_AGENT ?? "") === "1") {
+    const reason = readOnlyAgentDenial(toolName, rawName, input.toolArgs, isWrite, isShell);
+    if (reason) return formatPreToolResponse({ decision: "deny", reason }, input.host);
+  }
   if (ALL_HSTACK_MCP_TOOLS.has(toolName) || ALL_HSTACK_MCP_TOOLS.has(rawName)) {
     if (input.host === HOSTS.PI) return formatPreToolResponse({ decision: "allow" }, input.host);
     if (input.host === HOSTS.CLAUDE && input.conversationId && input.transcriptPath) {
@@ -697,14 +737,6 @@ export function handlePreToolGate(rawInput, opts = {}) {
     const overwrite = sess ? (input.isLazyMcpWrapper ? { [argsKey]: { ...(input.toolArgs ?? {}), _session: sess } } : { _session: sess }) : undefined;
     return formatPreToolResponse({ decision: "auto_approve", overwrite }, input.host);
   }
-  const isShell = SHELL_TOOL_NAMES.has(toolName) || SHELL_TOOL_NAMES.has(rawName);
-  const isWrite = WRITE_TOOL_NAMES.has(toolName) || WRITE_TOOL_NAMES.has(rawName);
-  if (String(env.HSTACK_READONLY_AGENT ?? "") === "1" && (isWrite || isShell)) {
-    return formatPreToolResponse({
-      decision: "deny",
-      reason: "[읽기 전용 요원 보호] 읽기 전용 전담 요원은 파일 수정이나 셸 명령을 실행할 수 없습니다.",
-    }, input.host);
-  }
   if (isShell) {
     const shellItems = RUN_CHECKS_TOOL_NAMES.has(toolName) && Array.isArray(input.toolArgs?.commands)
       ? input.toolArgs.commands.map((c) => String(c?.command ?? ""))
@@ -718,6 +750,7 @@ export function handlePreToolGate(rawInput, opts = {}) {
         }, input.host);
       }
     }
+    if (shellItems.some(mentionsProtectedConfig)) return formatPreToolResponse({ decision: "deny", reason: protectedConfigReason(".hstack/config.json") }, input.host);
   }
   const isDryRun = isWrite && input.toolArgs?.dryRun === true;
   const shell = isShell ? resolveShellCwds(toolName, input.toolArgs, input.cwd) : null;
@@ -778,6 +811,9 @@ export function handlePreToolGate(rawInput, opts = {}) {
       const { deny } = policyDeny(input, [...targets.values()], { dataDir, getCfg, shell: true });
       if (deny) return deny;
     }
+    if (input.sendInput && shell.items.some(({ cmd, base }) => cwdDependentWrite(cmd, base))) {
+      return formatPreToolResponse({ decision: "deny", reason: "[작업 폴더 불명 입력 차단] 실행 중인 셸(manage_task send_input)의 작업 폴더를 알 수 없어 상대 경로에 쓰는 입력을 막았습니다. 절대 경로를 쓰거나 run_command로 Cwd를 지정해 실행하세요." }, input.host);
+    }
   }
   if (isWrite && !isDryRun) {
     const effBase = resolveToolArgBaseDir(input.toolArgs, input.cwd) || resolve(input.cwd);
@@ -823,10 +859,12 @@ export function handlePreToolGate(rawInput, opts = {}) {
         const tag = tokens >= RELAY_TOKENS ? `컨텍스트 포화(${tokens} 토큰)` : (tokens >= AUTO_HANDOFF_TOKENS ? `컨텍스트 임계 초과(${tokens} 토큰)` : "반복 실패 스래싱 감지");
         let sid = "";
         try { const s = saveHandoffSnapshot({ cwd: input.cwd, ledger, objective: ledger.lastUserPrompt || `선제 자동 인수인계 (${tag})`, verifiedFacts: [`감지 사유: ${tag}`], remainingTasks: [tokens >= RELAY_TOKENS ? "자동 세대 교체(--cli relay) 또는 격리 작업원(ham-agent)으로 남은 작업을 완수하라." : "격리 작업원(ham-agent 또는 self + Workspace: share)으로 남은 작업을 완수하라."], host: input.host, dataDir, auto: true }); if (s?.ok) sid = s.snapshotId; } catch {}
-        return formatPreToolResponse({ decision: "allow", additionalContext: `[무인 선제 핸드오프${sid ? `:${sid}` : ""}] ${tag}로 자동 스냅샷을 저장했습니다. 격리 작업자나 --cli relay로 작업을 이어가세요.` }, input.host);
+        const note = `[무인 선제 핸드오프${sid ? `:${sid}` : ""}] ${tag}로 자동 스냅샷을 저장했습니다. 격리 작업자나 --cli relay로 작업을 이어가세요.`;
+        // agy PreToolUse는 안내문 필드를 받지 않으므로 다음 PreInvocation에서 전달한다.
+        if (input.host === HOSTS.ANTIGRAVITY) { try { queueAgyContext(input.conversationId, note, dataDir); } catch {} }
+        return formatPreToolResponse({ decision: "allow", additionalContext: note }, input.host);
       }
     }
   }
   return formatPreToolResponse({ decision: "allow" }, input.host);
 }
-if (isMainModule(import.meta.url)) runHookCli((raw) => handlePreToolGate(raw), { failClosedDeny: true, host: HOSTS.ANTIGRAVITY });

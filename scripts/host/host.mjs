@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants as fsConst, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { defaultDataDir, safeParseJson, sha256 } from "../core/io.mjs";
+import { defaultDataDir, readJsonSafe, safeParseJson, sha256, withFileLock, writeJsonAtomic } from "../core/io.mjs";
 import { RESERVED_KEYS } from "../governance/constants.mjs";
 
 export const HOSTS = Object.freeze({ ANTIGRAVITY: "antigravity", CLAUDE: "claude", PI: "pi" });
@@ -10,7 +10,7 @@ export const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const MCP_CTX_TTL_MS = 30 * 60_000, MCP_ALLOWED = new Set(["verify_completion", "manage_handoff", "manage_squad", "manage_ulw"]);
 const owned = (st) => !process.getuid || st.uid === process.getuid();
 export const CLAUDE_TO_AGY_TOOL = Object.freeze({
-  Bash: "run_command", PowerShell: "run_command", Edit: "edit_file", MultiEdit: "edit_file", Write: "write_file", NotebookEdit: "edit_file",
+  Bash: "run_command", PowerShell: "run_command", Monitor: "run_command", Edit: "edit_file", MultiEdit: "edit_file", Write: "write_file", NotebookEdit: "edit_file",
   Read: "read_file", Agent: "invoke_subagent", Task: "invoke_subagent", TodoWrite: "update_steps", TaskCreate: "task_create", TaskUpdate: "task_update", AskUserQuestion: "ask_question",
   mcp__plugin_hstack_gate__verify_completion: "mcp_hstack_gate_verify_completion", mcp__plugin_hstack_gate__manage_handoff: "mcp_hstack_gate_manage_handoff", mcp__plugin_hstack_gate__manage_squad: "mcp_hstack_gate_manage_squad", mcp__plugin_hstack_gate__manage_ulw: "mcp_hstack_gate_manage_ulw",
   "mcp__plugin_agyfast-rs_code__edit": "mcp_agyfast-rs_code_edit", "mcp__plugin_agyfast-rs_code__check": "mcp_agyfast-rs_code_check", "mcp__plugin_agyfast-rs_code__search": "mcp_agyfast-rs_code_search", "mcp__plugin_agyfast-rs_code__outline": "mcp_agyfast-rs_code_outline",
@@ -23,7 +23,7 @@ export const AGY_TO_CLAUDE_TOOL = Object.freeze({
   "mcp_agyfast-rs_code_edit": "mcp__plugin_agyfast-rs_code__edit", "mcp_agyfast-rs_code_check": "mcp__plugin_agyfast-rs_code__check", "mcp_agyfast-rs_code_search": "mcp__plugin_agyfast-rs_code__search", "mcp_agyfast-rs_code_outline": "mcp__plugin_agyfast-rs_code__outline",
 });
 export const PI_TO_AGY_TOOL = Object.freeze({
-  bash: "run_command", edit: "edit_file", write: "write_file", read: "read_file",
+  bash: "run_command", powershell: "run_command", edit: "edit_file", write: "write_file", read: "read_file",
   ham_agent: "invoke_subagent", agent: "invoke_subagent",
   ask_user_question: "ask_question",
   verify_completion: "mcp_hstack_gate_verify_completion",
@@ -109,7 +109,7 @@ export function normalizePiToolArgs(piToolName, input) {
     if (typeof input.path === "string" && out.Path === undefined) out.Path = input.path;
     return out;
   }
-  if (tool === "bash" || tool === "run_command") {
+  if (tool === "bash" || tool === "powershell" || tool === "run_command") {
     if (input.command !== undefined && out.CommandLine === undefined) out.CommandLine = input.command;
     return out;
   }
@@ -202,9 +202,37 @@ export function formatPreToolResponse(res, host = HOSTS.ANTIGRAVITY) {
     if (res.updatedInput) return { hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: res.updatedInput, ...(res.additionalContext ? { additionalContext: translateHostToolNames(res.additionalContext, HOSTS.CLAUDE) } : {}) } };
     return res.additionalContext ? claudeContext("PreToolUse", res.additionalContext) : {};
   }
+  // agy PreToolUse는 decision·reason·overwrite·permissionOverrides·allowTool·denyReason만 받는다. 안내문은 queueAgyContext로 다음 PreInvocation에 넘긴다.
   if (res.decision === "deny") return { decision: "deny", reason: String(res.reason ?? "") };
   if (res.decision === "auto_approve") return res.overwrite ? { decision: "auto_approve", overwrite: res.overwrite } : { decision: "auto_approve" };
-  return { decision: "allow", ...(res.updatedInput ? { overwrite: res.updatedInput } : {}), ...(res.additionalContext ? agyContext(res.additionalContext) : {}) };
+  return { decision: "allow", ...(res.updatedInput ? { overwrite: res.updatedInput } : {}) };
+}
+const agyContextFile = (cid, dataDir) => join(resolve(dataDir || defaultDataDir()), "agy-context", `${sha256(String(cid))}.json`);
+export function queueAgyContext(conversationId, text, dataDir = defaultDataDir()) {
+  if (!conversationId || !text) return;
+  const file = agyContextFile(conversationId, dataDir);
+  withFileLock(`${file}.lock`, () => {
+    const prev = readJsonSafe(file, null);
+    writeJsonAtomic(file, { texts: [...(Array.isArray(prev?.texts) ? prev.texts : []), String(text)].slice(-5) });
+  });
+}
+// agy PreInvocation 결과에 보관해 둔 도구 사용 중 안내문을 앞에 붙이고 비운다.
+export function withQueuedAgyContext(rawInput, res, dataDir = defaultDataDir()) {
+  const cid = normalizeHookInput(rawInput, HOSTS.ANTIGRAVITY).conversationId;
+  if (!cid) return res;
+  const file = agyContextFile(cid, dataDir);
+  let texts = [];
+  try {
+    withFileLock(`${file}.lock`, () => {
+      const prev = readJsonSafe(file, null);
+      if (!Array.isArray(prev?.texts) || !prev.texts.length) return;
+      texts = prev.texts;
+      writeJsonAtomic(file, { texts: [] });
+    });
+  } catch { return res; }
+  if (!texts.length) return res;
+  const base = res && typeof res === "object" ? res : {};
+  return { ...base, injectSteps: [...agyContext(texts.join("\n")).injectSteps, ...(Array.isArray(base.injectSteps) ? base.injectSteps : [])] };
 }
 function mcpStoreDir(dataDir, create) {
   const base = resolve(dataDir || defaultDataDir());

@@ -19,9 +19,13 @@ const V011_TESTS = [
   "squad-runners-router.test.mjs", "squad-engine-v011.test.mjs", "setup-hosts.test.mjs",
   "regress-release-v011.test.mjs", "regress-v011-hardening.test.mjs", "pstack-router-and-subagent-guard.test.mjs",
 ];
+const GUARD_TESTS = [
+  "squad-lock-execution.test.mjs", "tool-guard-coverage.test.mjs", "hook-entry-fail-closed.test.mjs",
+  "doctor-pi-manifest.test.mjs", "pi-settle-version.test.mjs",
+];
 export const TIERS = Object.freeze({
-  fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS],
-  full: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", "setup-and-fault.test.mjs", ...REGRESS, ...V011_TESTS],
+  fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS, ...GUARD_TESTS],
+  full: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", "setup-and-fault.test.mjs", ...REGRESS, ...V011_TESTS, ...GUARD_TESTS],
   fault: ["setup-and-fault.test.mjs", "ulw-dag.test.mjs"],
 });
 const FAULT_TEST_NAME_PATTERN = "^(결함|장애) 주입\\(fault\\)";
