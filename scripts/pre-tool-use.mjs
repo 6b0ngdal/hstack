@@ -1,5 +1,5 @@
 // 계층 3 훅: UI 도구(update_steps, ask_question 등) 한국어 라벨 강제 (2회 거부 후 교착 방지 캡)
-import { defaultDataDir } from "./core/io.mjs";
+import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
 import { analyzeUiLabel, extractUiLabels } from "./core/guard.mjs";
 import { formatPreToolResponse, HOSTS, normalizeHookInput } from "./host/host.mjs";
 import { UI_LABEL_TOOL_NAMES } from "./governance/constants.mjs";
@@ -46,4 +46,8 @@ export function handlePreToolUse(rawInput, opts = {}) {
   }
   const denied = checkUiLabelsForInput(input, opts);
   return denied ?? formatPreToolResponse({ decision: "allow" }, input.host);
+}
+// 예전 매니페스트가 이 파일을 직접 실행하던 세션을 위한 호환 진입점. 새 매니페스트는 hooks/entry.mjs를 쓴다.
+if (isMainModule(import.meta.url)) {
+  runHookCli((raw) => handlePreToolUse(raw), { failClosedDeny: true, host: HOSTS.ANTIGRAVITY });
 }

@@ -1,4 +1,5 @@
 import { agyContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
+import { isMainModule, runHookCli } from "./core/io.mjs";
 import {
   ANCHOR_KO_THINKING, HAM_MODE_SESSION_CONTEXT, HAM_MODE_SESSION_CONTEXT_NO_SQUAD,
   resolveEffectiveHamMode, resolveEffectiveSquadMode, SESSION_AUTONOMOUS_CONTRACT,
@@ -62,4 +63,8 @@ export function buildSessionStartText(rawInput, opts = {}) {
 }
 export function handleSessionStart(rawInput, opts = {}) {
   return agyContext(buildSessionStartText(rawInput, opts));
+}
+// 예전 매니페스트가 이 파일을 직접 실행하던 세션을 위한 호환 진입점. 새 매니페스트는 hooks/entry.mjs를 쓴다.
+if (isMainModule(import.meta.url)) {
+  runHookCli((raw) => handleSessionStart(raw));
 }
