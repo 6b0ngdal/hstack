@@ -362,11 +362,13 @@ export function sessionChangeState({ key, ledger, baseline, repoTop = null, curr
   if (!ledger?.available) return SESSION_CHANGE.UNVERIFIED;
   const lastWrite = repoTop ? ledger.lastInRepoWriteStepIndex : ledger.lastWriteStepIndex;
   const wrote = Boolean(repoTop ? ledger.hasInRepoNonExemptWrite : ledger.hasNonExemptWrite) || lastWrite >= 0;
-  const { sideAtMs } = sessionWritesIn(baseline, repoTop);
+  const { sideAtMs, lastAtMs } = sessionWritesIn(baseline, repoTop);
   const carried = Boolean(baseline?.carried);
   if (!wrote && !sideAtMs && !carried) return SESSION_CHANGE.UNTOUCHED;
-  const gateCovers = ledger.lastGatePassed && ledger.lastGateStepIndex >= lastWrite && (baseline?.lastGatePassAtMs ?? 0) >= sideAtMs;
-  return gateCovers && (!carried || hasTreeReceipt(key, currentTree(), dataDir)) ? SESSION_CHANGE.VERIFIED : SESSION_CHANGE.UNVERIFIED;
+  const passAtMs = baseline?.lastGatePassAtMs ?? 0;
+  const gateCovers = ledger.lastGatePassed && ledger.lastGateStepIndex >= lastWrite && passAtMs >= sideAtMs;
+  const carriedCovered = !carried || (Boolean(repoTop || baseline?.isGitRepo) ? hasTreeReceipt(key, currentTree(), dataDir) : (passAtMs > 0 && passAtMs >= lastAtMs));
+  return gateCovers && carriedCovered ? SESSION_CHANGE.VERIFIED : SESSION_CHANGE.UNVERIFIED;
 }
 // 완료 검증을 통과한 세션이 쓴 파일과 그때의 내용 상태. 그 세션의 기준선이 Stop에서 지워진 뒤에도 남고, 12시간 지나면 버린다.
 const VERIFIED_WRITES_TTL_MS = 12 * 3600e3, MAX_VERIFIED_WRITES = 2000;

@@ -69,7 +69,7 @@ export function resolveClaimedPath(file, { root, cwd = null, known = new Set() }
   const cwdRel = normalizeRelPath(resolve(cwd, s), root);
   return known.has(cwdRel) || !known.has(rootRel) ? cwdRel : rootRel;
 }
-export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [], extraRepoWriteStepIndex = -1 } = {}) {
+export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, carriedUnverifiedWrite = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [], extraRepoWriteStepIndex = -1 } = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }, root = gitLedger?.gitRoot || ledger?.cwd || process.cwd();
   // 검증·감사가 낡았는지는 이 저장소와 기준선에 기록된 다른 저장소에 쓴 것만으로 판단한다(임시 폴더 쓰기는 빼고). 저장소 밖 세션은 모든 쓰기를 센다.
   const lastWrite = gitLedger?.available ? Math.max(ledger?.lastInRepoWriteStepIndex ?? ledger?.lastWriteStepIndex ?? -1, extraRepoWriteStepIndex) : (ledger?.lastWriteStepIndex ?? -1);
@@ -90,7 +90,8 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const unrep = reqMod.filter((f) => !claimedMod.includes(f));
   if (unrep.length) add("R2", `실제 수정된 파일이 modified_files에서 누락되었습니다: ${unrep.slice(0, 8).join(", ")}`);
   else if (fingerprintUnavailable && ledger?.available && ledger.lastWriteStepIndex >= 0 && !claimedMod.length) add("R2", "셸 변경 명령이 실행되었으나 modified_files가 비어 있습니다.");
-  if (ledger?.available || gitLedger?.available) {
+  else if (carriedUnverifiedWrite && !claimedMod.length) add("R2", "이전 턴에서 이어진 미검증 변경이 있으나 modified_files가 비어 있습니다.");
+  if ((ledger?.available || gitLedger?.available) && !(carriedUnverifiedWrite && !baseNonEx.length && !ledgerMod.length)) {
     const fab = claimedMod.filter((f) => !actualMod.includes(f));
     if (fab.length) add("R3", `실제 변경 기록에 없는 파일이 modified_files에 포함되었습니다: ${fab.slice(0, 8).join(", ")}`);
   }
@@ -105,7 +106,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const hasRed = runs.some(isRedRun);
   const hasNa = runs.some((r) => r?.outcome === "not_applicable" && String(r.reason_if_na ?? "").trim().length >= 5);
 
-  if (nonExMod.length) {
+  if (nonExMod.length || carriedUnverifiedWrite) {
     if (ledger !== null && !ledger.available) add("R5", "트랜스크립트 원장을 읽을 수 없어 검증 실행 기록을 대조할 수 없습니다.");
     if (!hasPass && !hasNa && !hasRed) add("R5", "코드 수정 후 실행한 검증 명령(outcome: 'pass') 또는 구체적 해당 없음 사유가 필요합니다.");
     if (ledger?.available && hasPass && !actualVerify.length) add("R5", "보고된 검증 명령의 실제 통과 실행 기록이 현재 턴 트랜스크립트에서 확인되지 않았습니다.");

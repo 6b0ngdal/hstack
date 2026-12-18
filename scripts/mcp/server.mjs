@@ -278,13 +278,17 @@ export function createMcpServerHandler(defaults = {}) {
       const claimedRuns = Array.isArray(args?.verification_runs) ? args.verification_runs : [];
       const hasClaim = claimedRuns.some((r) => (r?.outcome === "pass" || r?.outcome === "expected_fail") && String(r?.command ?? "").trim());
       const incExtra = !curTop || !curNonEx.length || !hasClaim || fpUnavail;
-      const baseChanged = [...new Set([...effDiffCh, ...effHeadCh, ...effLocalIgn.map((e) => (curTop && e.gitTop === curTop ? e.relPath : e.absPath)), ...(incExtra ? filteredExtraUnrec : [])])];
+      const carriedNonGitFiles = !curTop && baseline?.carried
+        ? Object.entries(baseline.writes ?? {}).flatMap(([top, w]) => (w?.files ?? []).map((rel) => join(top, rel)))
+        : [];
+      const carriedNonGitWrite = Boolean(!curTop && baseline?.carried);
+      const baseChanged = [...new Set([...effDiffCh, ...effHeadCh, ...effLocalIgn.map((e) => (curTop && e.gitTop === curTop ? e.relPath : e.absPath)), ...carriedNonGitFiles, ...(incExtra ? filteredExtraUnrec : [])])];
       const effGit = untouchedCurRepo
         ? (gitLedger?.available ? { ...gitLedger, modifiedFiles: [], untrackedFiles: [], allDirtyFiles: [], diffStatLines: 0 } : gitLedger)
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
       const ownFiles = new Set([...sessionWritesIn(baseline, curTop).files, ...(ledger?.inRepoModifiedFiles ?? []).map((f) => normalizeRelPath(f, curTop))]);
       const foreignFiles = curTop && baseKey ? [...foreignSessionFiles(baseKey, curTop, ctx.dataDir)].filter((f) => !ownFiles.has(f)).map((f) => join(curTop, f)) : [];
-      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles, extraRepoWriteStepIndex });
+      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, carriedUnverifiedWrite: carriedNonGitWrite, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles, extraRepoWriteStepIndex });
       // 이 세션이 쓴 저장소가 사라졌으면 그 안의 변경은 확인할 수 없다. unverified_scope에 그 경로를 적어 공개해야 통과한다.
       const scope = (Array.isArray(args?.unverified_scope) ? args.unverified_scope : []).map((x) => String(x ?? ""));
       const missingUndisclosed = missingTops.filter((rt) => (sessionWritesIn(baseline, rt).lastAtMs > 0 || inRepoClaimed(rt).length > 0) && !scope.some((x) => x.includes(rt)));
