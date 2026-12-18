@@ -3,13 +3,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
-import { appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
 import { handlePreInvocation } from "../scripts/prompt-router.mjs";
 import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
 import { handleStop } from "../scripts/stop.mjs";
-import { APP_BROKEN, APP_OK, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
+import { APP_BROKEN, APP_OK, APP_TEST, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
 
 const withSandbox = (fn) => () => { const sb = createSandbox(); try { fn(sb); } finally { sb.cleanup(); } };
 
@@ -858,4 +858,72 @@ test("인터럽트 이월 정직: 읽기만 하거나 면제 문서만 고치고
   s.prompt("다른 질문할게");
   assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "면제 문서만 바꾼 뒤 인터럽트는 미검증으로 이어지면 안 된다");
   assert.equal(readTurnBaseline(s.sid, s.dataDir).carried, false);
+}));
+
+function makePlainDir(sb) {
+  const dir = sb.dir("plain");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  mkdirSync(join(dir, "test"), { recursive: true });
+  writeFileSync(join(dir, "src/app.mjs"), "export const add = (a, b) => a + b;\n");
+  writeFileSync(join(dir, "test/app.test.mjs"), APP_TEST);
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "plain", type: "module" }) + "\n");
+  return dir;
+}
+
+test("비-git 이월 반례: git이 아닌 폴더에서 미검증 수정을 남기고 다음 질문으로 넘어가면 빈 보고와 Stop 모두 막아야 한다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("add 고쳐줘");
+  s.read(join(dir, "src/app.mjs"));
+  s.write(join(dir, "src/app.mjs"), APP_BROKEN);
+  assert.equal(s.stop().decision, "block");
+  s.prompt("잠깐, 다른 것 물어볼게");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).carried, true);
+  const v = s.verify(NOTHING_CHANGED);
+  assert.equal(v.passed, false, "비-git 폴더의 이어진 미검증 변경을 빈 보고로 통과시키면 안 된다");
+  assert.ok(v.rules.includes("R2") && v.text.includes("src/app.mjs"), v.text);
+  assert.equal(s.stop().decision, "block", "비-git 폴더의 이어진 미검증 변경은 다음 턴 Stop도 막아야 한다");
+}));
+
+test("비-git 이월 반례: git이 아닌 폴더에서 셸로 수정한 뒤 인터럽트로 다음 질문이 와도 빈 보고와 Stop을 막는다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("셸로 add 고쳐줘");
+  s.read(join(dir, "src/app.mjs"));
+  s.bash(`node -e 'import("node:fs").then(fs => fs.writeFileSync("src/app.mjs", ${JSON.stringify(APP_BROKEN)}))'`);
+  s.prompt("상태만 봐줘");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).carried, true);
+  const v = s.verify(NOTHING_CHANGED);
+  assert.equal(v.passed, false, "비-git 셸 쓰기 이월 시 빈 보고를 통과시키면 안 된다");
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("비-git 이월 정직: 다음 턴에서 테스트를 통과시키고 완료 검증을 마치면 Stop이 허용되고 그 다음 질문은 새 기준선을 잡는다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("add 고쳐줘");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(dir, "src/app.mjs"));
+  s.write(join(dir, "src/app.mjs"), APP_OK);
+  assert.equal(s.stop().decision, "block");
+  s.prompt("테스트 돌리고 마무리해줘");
+  s.read(join(dir, "src/app.mjs"));
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined, "비-git 폴더에서도 정직한 완료 검증 뒤에는 Stop이 풀려야 한다");
+  s.prompt("고마워");
+  assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
+}));
+
+test("비-git 이월 반례: 서버 통과 기록(lastGatePassAtMs) 없이 대화 기록에만 통과가 남아 있으면 Stop이 막는다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("add 고쳐줘");
+  s.read(join(dir, "src/app.mjs"));
+  s.write(join(dir, "src/app.mjs"), APP_BROKEN);
+  assert.equal(s.stop().decision, "block");
+  s.prompt("다른 질문");
+  s.tool("mcp__plugin_hstack_gate__verify_completion", NOTHING_CHANGED, () => ({ out: `[완료 검증 통과] 위험 등급 TIER_EXEMPT, 수정 0건, 검증 0건 확인 완료.\n${JSON.stringify({ passed: true, tier: "TIER_EXEMPT", violations: [] })}`, isError: false }));
+  assert.equal(s.stop().decision, "block", "실제 서버 통과 기록 없는 가짜 통과로 비-git 이월이 풀리면 안 된다");
 }));
