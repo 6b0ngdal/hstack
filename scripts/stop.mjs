@@ -1,4 +1,5 @@
 // 계층 3 훅: Stop (작업 트리 변경·영수증 기반 미검증 수정 차단 + 인간 문체 이중 모드 점검)
+import { existsSync } from "node:fs";
 import { computeWorkspaceKey, defaultDataDir, isMainModule, resolveGitRootFast, runHookCli } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeHumanProse, formatDiscourseFeedback,
@@ -170,8 +171,15 @@ export function handleStop(rawInput, opts = {}) {
     return repoLedgerCache.get(repoTop);
   };
   const accepted = (oid) => hasTreeReceipt(key, oid, dataDir) || (isWorker && hasWorkerTreeReceipt(key, oid, dataDir));
-  let inspectedOwnedRepo = false;
+  let inspectedOwnedRepo = false, missingReason = null;
   for (const [repoTop, baseTree] of repoEntries) {
+    // 기준선 이후 사라진 저장소: 이 세션이 쓴 적이 없으면 빼고, 썼으면 지문 오류 대신 사라진 저장소를 알린다.
+    if (!existsSync(repoTop)) {
+      if (sessionWritesIn(baseline, repoTop).lastAtMs === 0) continue;
+      missingReason = `[완료 검증 누락] 이 세션이 쓴 저장소가 사라져 그 안의 변경을 확인할 수 없습니다: ${repoTop}. 의도한 삭제라면 완료 검증(\`mcp_hstack_gate_verify_completion\`)의 unverified_scope에 이 경로를 적어 공개하고 통과하세요.`;
+      unverified = "REPO_MISSING";
+      break;
+    }
     const rl = ledgerForRepo(repoTop);
     if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop) && !carried
       && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
@@ -247,6 +255,7 @@ export function handleStop(rawInput, opts = {}) {
     const sum = String(gf.summary ?? "").trim() || "직전 완료 검증이 반려되었습니다.";
     return block(`[완료 검증 미해결] 직전 완료 검증 게이트(\`mcp_hstack_gate_verify_completion\`)가 반려되었습니다(${tag}): ${sum} 지적된 항목을 해결한 뒤 완료 검증을 다시 통과하세요.${drifted ? ` [자가 진단] 상주 MCP 서버 코드 불일치(server=${sh}, disk=${dh}).` : ""}`);
   }
+  if (missingReason) return block(missingReason);
   return block("[완료 검증 누락] 작업 트리에 미검증 변경이 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 영수증이 없습니다. 검증 명령은 파이프·`;`·`||` 없이 단독 또는 `&&`로만 실행한 뒤 완료 검증을 통과하세요.");
 }
 // 예전 매니페스트가 이 파일을 직접 실행하던 세션을 위한 호환 진입점. 새 매니페스트는 hooks/entry.mjs를 쓴다.

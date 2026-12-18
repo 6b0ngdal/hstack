@@ -126,10 +126,12 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   const extraFailedTops = [];
   const diffCh = (baseline?.matchedTree && curTree && baseline.matchedTree !== curTree) ? (diffTreesChangedFiles(cwd, baseline.matchedTree, curTree, dataDir, { scopeKey: baseKey }) ?? []) : [];
   const headCh = baseline?.matchedHead ? diffHeadChangedFiles(cwd, baseline.matchedHead, meta?.head) : [];
-  const extraUnrec = [], extraRepos = [], seenTops = new Set();
+  const extraUnrec = [], extraRepos = [], seenTops = new Set(), missingTops = [];
   for (const [rt, bt] of Object.entries(baseline?.trees ?? {})) {
     if (!rt || !bt || (curTop && rt === curTop)) continue;
     seenTops.add(rt);
+    // 기준선 이후 디스크에서 사라진 저장소는 지문을 낼 수 없다. 지문 실패로 섞지 않고 따로 알린다.
+    if (!existsSync(rt)) { missingTops.push(rt); continue; }
     const rTree = computeWorktreeFingerprint(rt, dataDir, objOpts);
     if (!rTree) extraFailedTops.push(rt);
     const rDiff = (rTree && rTree !== bt) ? (diffTreesChangedFiles(rt, bt, rTree, dataDir, { scopeKey: baseKey }) ?? []) : [];
@@ -150,7 +152,11 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   for (const e of extraIgn) extraUnrec.push(e.absPath);
   const scopedLines = (baseline?.matchedTree && curTree) ? diffStatLinesForTrees(cwd, baseline.matchedTree, curTree, dataDir, { scopeKey: baseKey }) : null;
   if (extraFailedTops.length) fpUnavail = true;
-  return { curTop, fpUnavail, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines };
+  return { curTop, fpUnavail, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, missingTops, localIgn, extraIgn, scopedLines };
+}
+function withExtraViolations(decision, extra) {
+  const vs = [...(decision.violations ?? []), ...extra];
+  return { ...decision, passed: false, violations: vs, receiptText: `[완료 검증 반려] 위반 ${vs.length}건:\n${vs.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}` };
 }
 function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = [], transcriptPath = "", curTop = null, curCwd = null, curLedger = null, claimedModRaw = [], dataDir, baseline = null }) {
   // 상대 경로 주장은 세션 작업 폴더 기준과 저장소 기준 해석을 모두 소유 후보로 본다(소유를 넓히는 쪽이 보수적이다).
@@ -233,7 +239,7 @@ export function createMcpServerHandler(defaults = {}) {
       const meta = resolveGitPathsAndHead(ctx.cwd);
       const curTree = computeWorktreeFingerprint(ctx.cwd, ctx.dataDir, meta ? { ...objOpts, gitPaths: meta } : objOpts);
       const isWorker = ctx.host === HOSTS.ANTIGRAVITY && Boolean(baseKey && ctx.conversationId && ctx.conversationId !== baseKey);
-      const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
+      const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, missingTops, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
       const claimedModRaw = Array.isArray(args?.modified_files) ? args.modified_files : [];
       const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec } = filterOwnedExtraRepos({
         extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir, baseline,
@@ -285,7 +291,11 @@ export function createMcpServerHandler(defaults = {}) {
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
       const ownFiles = new Set([...sessionWritesIn(baseline, curTop).files, ...(ledger?.inRepoModifiedFiles ?? []).map((f) => normalizeRelPath(f, curTop))]);
       const foreignFiles = curTop && baseKey ? [...foreignSessionFiles(baseKey, curTop, ctx.dataDir)].filter((f) => !ownFiles.has(f)).map((f) => join(curTop, f)) : [];
-      const decision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles });
+      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles });
+      // 이 세션이 쓴 저장소가 사라졌으면 그 안의 변경은 확인할 수 없다. unverified_scope에 그 경로를 적어 공개해야 통과한다.
+      const scope = (Array.isArray(args?.unverified_scope) ? args.unverified_scope : []).map((x) => String(x ?? ""));
+      const missingUndisclosed = missingTops.filter((rt) => (sessionWritesIn(baseline, rt).lastAtMs > 0 || inRepoClaimed(rt).length > 0) && !scope.some((x) => x.includes(rt)));
+      const decision = missingUndisclosed.length ? withExtraViolations(gateDecision, missingUndisclosed.map((rt) => ({ rule: "R6", message: `이 세션이 쓴 저장소가 디스크에서 사라졌습니다: ${rt}. 그 안에서 바꾼 내용은 더 이상 확인할 수 없습니다. 의도한 삭제라면 unverified_scope에 이 경로를 적어 공개하세요.` }))) : gateDecision;
       const workerDefer = !decision.passed && isWorker && decision.violations.length > 0 && decision.violations.every((v) => v.rule === "R9");
       let finalDecision = decision;
       if (decision.passed || workerDefer) {
@@ -362,8 +372,7 @@ export function createMcpServerHandler(defaults = {}) {
             ? applyNativeVerificationToDecision({ ...decision, passed: true, violations: [], auditDeferredToParent: true, receiptText: `[완료 검증 통과 (감사 부모 이관)] 위험 등급 ${decision.tier}, 워커 검증(R1~R8) 확인 완료.` }, nativeRes)
             : (nativeRes && !nativeRes.skipped ? applyNativeVerificationToDecision(decision, nativeRes) : decision);
         } else {
-          const vs = [...(workerDefer ? [] : decision.violations), { rule: "R6", message: fpFail ? "작업 트리 지문을 계산할 수 없어 검증 시점 트리와 현재 트리의 일치를 증명할 수 없습니다." : "마지막 검증 뒤 작업 트리가 바뀌었다. 검증이 추적 파일을 고쳤거나 검증 뒤 수정했다. 다시 실행하라" }];
-          finalDecision = { ...decision, passed: false, violations: vs, receiptText: `[완료 검증 반려] 위반 ${vs.length}건:\n${vs.map((v) => `- [${v.rule}] ${v.message}`).join("\n")}` };
+          finalDecision = withExtraViolations(workerDefer ? { ...decision, violations: [] } : decision, [{ rule: "R6", message: fpFail ? "작업 트리 지문을 계산할 수 없어 검증 시점 트리와 현재 트리의 일치를 증명할 수 없습니다." : "마지막 검증 뒤 작업 트리가 바뀌었다. 검증이 추적 파일을 고쳤거나 검증 뒤 수정했다. 다시 실행하라" }]);
         }
       }
       const dh = computeRuntimeCodeHash(), drifted = Boolean(BOOT_RUNTIME_HASH && dh && BOOT_RUNTIME_HASH !== dh);
@@ -622,7 +631,7 @@ function runCliVerify(argv) {
   const postTree = computeWorktreeFingerprint(rCwd, dDir, objOpts);
   if (!preTree || !postTree || preTree !== postTree) return outJson({ ok: false, passed: false, error: "검증 전후 작업 트리 지문 불일치", violations: [{ rule: "R6", message: "검증 도중 추적 파일이 변경되었습니다." }] }, 1);
   const gl = readGitLedger(rCwd), testInfra = detectTestInfrastructure(rCwd);
-  const { fpUnavail, diffCh: dCh, headCh: hCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: rCwd, dataDir: dDir, baseKey, baseline, meta, curTree: postTree, isWorker, objOpts });
+  const { fpUnavail, diffCh: dCh, headCh: hCh, extraUnrec, extraRepos, missingTops, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: rCwd, dataDir: dDir, baseKey, baseline, meta, curTree: postTree, isWorker, objOpts });
   const fbDirty = ((!baseline?.exists || fpUnavail) && gl?.available) ? gl.allDirtyFiles.filter((f) => !f.endsWith("/")) : [];
   const baseChanged = [...new Set([...dCh, ...hCh, ...fbDirty, ...localIgn.map((e) => (curTop && e.gitTop === curTop ? e.relPath : e.absPath)).filter(Boolean)])];
   const ledger = tp
@@ -631,7 +640,11 @@ function runCliVerify(argv) {
   const cliExtraUnrec = tp
     ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir, baseline }).filteredExtraUnrec
     : extraUnrec;
-  const extraVs = cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : [];
+  const missingWritten = missingTops.filter((rt) => sessionWritesIn(baseline, rt).lastAtMs > 0);
+  const extraVs = [
+    ...(cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : []),
+    ...missingWritten.map((rt) => ({ rule: "R6", message: `이 세션이 쓴 저장소가 디스크에서 사라졌습니다: ${rt}. 그 안에서 바꾼 내용은 확인할 수 없습니다.` })),
+  ];
   const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra, cwd: rCwd });
   const vs = [...(decision.violations ?? []), ...extraVs, ...(nativeFail ? [{ rule: nativeFail.rule || "R7", message: formatNativeFailureMessage(nativeFail) }] : [])];
   const ok = decision.passed && !extraVs.length && !fpUnavail && !nativeFail;
