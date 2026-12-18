@@ -56,4 +56,7 @@ node test/tiers.mjs fast && node test/tiers.mjs full && node test/tiers.mjs faul
 - `"proseMode": "advisory"` (기본값): 일상 대화 속도를 해치지 않고 `PostInvocation`/Claude `Stop`을 통해 기계 문체·조판 특수기호·직역 어휘·미요청 기술 용어 이탈 시 다음 답변부터 즉시 교정하도록 안내한다.
 - `"proseMode": "strict"` (또는 `HSTACK_PROSE_MODE=strict`, 대화 중 "AI 티 없이 사람이 쓴 것처럼 다듬어 줘" 요청): 코드 완료 검증이 모두 끝난 뒤 결정적 기계 지문이 감지되면 턴당 최대 1회만 국소 재작성을 유도한다.
 - `"proseMode": "off"`: 문체 점검을 비활성화한다.
+- `"squadMode": "off"`: `squad` 모델 호출을 끈다. 전역 `~/.hstack/config.json`, 프로젝트 `.hstack/config.json`, `HSTACK_SQUAD_MODE=off` 가운데 하나라도 끄면 꺼진다. 프로젝트 설정은 끄기만 할 수 있고 다시 켤 수는 없다. 전역 파일은 운영체제 계정의 홈 폴더에서 읽으므로 `HOME`을 바꿔도 위치가 바뀌지 않는다. 잠금은 엔진이 실제로 모델을 부르는 지점(`run`, `start`, `retry`, `amend`, 종합, 심사 관문, 배경 실행)에서 확인하므로 엔진을 직접 불러와도 막힌다. `runners`만 계속 쓸 수 있다.
+- **설정 파일 보호**: AI는 두 `.hstack/config.json` 어느 쪽도 고칠 수 없다. 쓰기 도구는 막히고, 이 파일 이름을 언급하면서 읽기 전용이 아닌 셸 명령도 막힌다. 이 파일은 사용자가 직접 고친다.
+- **감시하는 도구**: 셸 검사는 Claude `Bash`·`PowerShell`·`Monitor`, Antigravity `run_command`·`manage_task` `send_input`, Pi `bash`·`powershell`에 적용된다. `send_input`이 입력을 보내는 셸의 작업 폴더는 알 수 없으므로 상대 경로에 쓰는 입력은 막는다. 읽기 전용 요원은 인계 기록 불러오기·목록 보기와 squad 상태 읽기만 할 수 있다. 읽기 전용 Claude squad 작업자는 `--tools Read,Grep,Glob --strict-mcp-config`로 실행된다.
 - **Pi 지원 버전 및 세션 정리**: Pi는 1.5.0 이상(`agent_before_settle` 지원, 1.10.0 실물 검증)을 권장한다. 구버전 Pi에서는 경고 후 완료 게이트만 비활성화되고 사전 차단은 유지된다. 비기밀 `squad` 실행의 이어받기 세션은 `state.sessions`에 기록되어 정리할 수 있으며, 기밀 모드에서는 세션을 남기지 않는다.
