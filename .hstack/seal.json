@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "sealedAt": "2026-12-18T06:05:39.077Z",
-  "head": "7dcbfae0f535d231cff14d526fa7f58a3afa05a7",
+  "sealedAt": "2026-12-18T06:19:00.517Z",
+  "head": "85a4c3d73e6e97d581dfe6a543b9d79a31b5cc55",
   "verifyCmd": "node test/tiers.mjs full",
   "fileCount": 59,
   "files": {
@@ -47,7 +47,7 @@
     "scripts/pre-tool-use.mjs": "bb9ef610b4ff26b4ffa8a5c9c6f9778966f9f6bc0cbe22be591d89c1857f8913",
     "scripts/prompt-router.mjs": "ec5ccd22dc038c707063efb22e13b86e9890f9a48673ac3fd93c155954c110ec",
     "scripts/pstack/catalog.mjs": "9fcf30bcca2d680a99fc1aef8195308b8e21471b5eadb9b5adf4f1874fcc0bce",
-    "scripts/pstack/router.mjs": "0d65379bae5c74429ee703aaef0358367bfd79d6b8a8477215000c0ec4e17cb7",
+    "scripts/pstack/router.mjs": "743e2588b966729f960060319499718e544276e28fde2592556b1c398b248512",
     "scripts/pstack/sync.mjs": "fae268932a1094d40b8d818f8fd0b223912456e03367e7ae9018e6f76fc48e28",
     "scripts/session-start.mjs": "8051be459c2fbc826ba7f5f12aa4888b1636e01c9887444c5baf1fb170d12d92",
     "scripts/setup.mjs": "ee621d5f779d22bc36f4a537cc57f082c3881543eeec309dfcffdcccca2114cf",

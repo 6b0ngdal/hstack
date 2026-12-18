@@ -358,6 +358,20 @@ test("P7: 독립 감사 회귀 방어(빈/중복 TypeName 우회, 심링크 탈�
     // 5. 신규 보안 가드 및 라우터가 민감 경로 서킷브레이커에 등록되어 있음
     assert.equal(isSensitivePath("scripts/governance/builtin-subagent.mjs"), true);
     assert.equal(isSensitivePath("scripts/pstack/router.mjs"), true);
+
+    // 6. 한국어 구어체 활용형 실전 매칭 검증
+    const rColloqFeat = routePstackPrompt({ prompt: "새 기능 하나 추가하고 싶어, 구조부터 잡아줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rColloqFeat.playbook?.id, "playbooks/feature");
+    assert.ok(rColloqFeat.skills.includes("architect"));
+
+    const rColloqBlast = routePstackPrompt({ prompt: "이거 건드리면 다른 데 깨질까?", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.ok(rColloqBlast.skills.includes("blast-radius"));
+
+    const rColloqDeslop = routePstackPrompt({ prompt: "아까 바꾼 거 그냥 깔끔하게 정리해줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.ok(rColloqDeslop.skills.includes("deslop"));
+
+    const rColloqSure = routePstackPrompt({ prompt: "확실해?", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rColloqSure.playbook?.id, "playbooks/investigation");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
