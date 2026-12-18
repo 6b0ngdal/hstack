@@ -2,7 +2,7 @@
 import { posix } from "node:path";
 import { DEFAULT_CONFIG, DEFAULT_SENSITIVE_PATTERNS, isExemptDocOrAssetPath, isSafeCustomRegex, MARKERS, RISK_REASON_LABELS } from "./constants.mjs";
 import { normalizeRelPath } from "../core/io.mjs";
-import { classifyCommand, splitShellSegments, tokenizeShellSegment } from "./fact-ledger.mjs";
+import { classifyCommand, splitShellSegments, stripLeadingEnv, tokenizeShellSegment } from "./fact-ledger.mjs";
 
 const DESTRUCTIVE = [
   { id: "try_catch_removed", test: (t, r) => /\btry\s*\{/.test(t) && !/\btry\s*\{/.test(r) },
@@ -12,13 +12,11 @@ const DESTRUCTIVE = [
 ];
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e)\/|\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)test_[^/]+\.py$/i;
 const RED_REASON_RE = /(?:expected|red|tdd|의도|회귀|실패\s*테스트|failing\s*test)/i;
-const ENV_PREFIX_RE = /^(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
 const SYNTAX_ONLY_RE = /^\s*(?:(?:ba)?sh\s+-n\b|node\s+--check\b|python3?\s+-m\s+(?:py_compile|compileall)\b)/i;
-const LEAD_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
 
 function isSyntaxOnlyVerifyChain(cmd) {
   const segs = splitShellSegments(String(cmd ?? "")).filter((r) => { const t = r.trim(); return t && !/^cd\s+/i.test(t) && classifyCommand(t) === "verification"; })
-    .map((r) => { const w = r.replace(LEAD_ENV_RE, "").trim(); return (tokenizeShellSegment(w).join(" ") || w).replace(LEAD_ENV_RE, "").trim(); });
+    .map((r) => { const w = stripLeadingEnv(r); return stripLeadingEnv(tokenizeShellSegment(w).join(" ") || w); });
   return segs.length > 0 && segs.every((s) => SYNTAX_ONLY_RE.test(s));
 }
 
@@ -46,12 +44,12 @@ const normCmd = (c) => String(c ?? "").trim().replace(/\s+/g, " ");
 function cmdKeys(cmd) {
   const full = normCmd(cmd);
   if (!full) return [];
-  const keys = new Set([full, normCmd(full.replace(ENV_PREFIX_RE, ""))]);
+  const keys = new Set([full, normCmd(stripLeadingEnv(full))]);
   for (const s of full.split(/\s*&&\s*/)) {
     const n = normCmd(s);
     if (n && !/^cd\s+/i.test(n)) {
       keys.add(n);
-      keys.add(normCmd(n.replace(ENV_PREFIX_RE, "")));
+      keys.add(normCmd(stripLeadingEnv(n)));
       if (/(?:^|\s)(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(n)) {
         for (const m of n.matchAll(/["']([^"']{3,200})["']/g)) {
           const inner = normCmd(m[1]);

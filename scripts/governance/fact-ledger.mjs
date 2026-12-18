@@ -13,6 +13,9 @@ const STRICT_READONLY_RE = /^\s*(?:git(?:\s+-C\s+[^\s;&|<>`$()]+)*\s+(?:status|d
 const VERIFY_WRITE_RE = /(?:^|\s)(?:--fix|--write|--apply(?:-unsafe)?|-u|--update|--update-?snapshots?|--snapshot-update|--test-update-snapshots)(?==|\s|$)|\bruff\s+format\b(?!.*\s--(?:check|diff)(?=\s|$))/i;
 const SAFE_CD_RE = /^\s*cd\s+[^;&|<>`$()]+$/i;
 const LEADING_ENV_RE = /^\s*(?:[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+/i;
+// env 명령 접두어: 환경을 지우거나(-i, -u, --unset) 변수만 넣는 형태만 벗긴다. -S·-C 같은 실행을 바꾸는 옵션은 남겨 검증으로 인정하지 않는다.
+const ENV_CMD_PREFIX_RE = /^\s*env(?:\s+(?:-i|-|--ignore-environment|-u\s*[A-Z_][A-Z0-9_]*|--unset(?:=|\s+)[A-Z_][A-Z0-9_]*|[A-Z_][A-Z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)))*\s+/i;
+export const stripLeadingEnv = (part) => String(part ?? "").replace(ENV_CMD_PREFIX_RE, "").replace(LEADING_ENV_RE, "").trim();
 const DANGEROUS_LEADING_ENV_RE = /(?:^|\s)(?:PYTHONSTARTUP|PYTHONPATH|RUBYOPT|PERL5OPT|JAVA_TOOL_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|BASH_ENV|ENV|GIT_SSH_COMMAND|NPM_CONFIG_SCRIPT_SHELL|NODE_OPTIONS)=/i;
 const WRITE_HAZARD_RE = /(?:[\r\n]|\$\(|`|[()]|>>?|(?:^|\s)--(?:output|pre|ext-diff)(?==|\s|$)|\b(?:tee|rm|mv|cp|chmod|chown|mkdir|touch|ln|dd|install|truncate|curl|wget|eval)\b|\bsed\s+(?:-[a-z]*i|--in-place)\b|\bperl\b[^|;&]*\s-[a-z]*i(?:\S|\s|$)|\bfind\b[^|;&]*\s-(?:delete|exec|execdir|ok|okdir|fprint\w*|fls)(?=\s|$)|\bgit\s+(?:add|commit|push|checkout|switch|reset|restore|clean|rm|mv|apply|merge|rebase|cherry-pick|stash)\b|\bpython3?\s+[^\s|;&]*-c(?=\s|$)|\bnode\b[^|;&]*\s-(?:[a-z]*[ep](?=\s|$)|-eval|-print)|<<['"]?\w)/i;
 const GIT_CONFIG_EXEC_RE = /\bgit\b[^|;&]*(?:\s-c(?:\S|\s|$)|\s--config-env(?==|\s|$))/;
@@ -171,15 +174,15 @@ function isSafeAgyFastCliCheckPart(part) {
 }
 function isVerifyPart(part) {
   if (DANGEROUS_LEADING_ENV_RE.test(part)) return false;
-  const noEnv = part.replace(LEADING_ENV_RE, "").trim();
-  const core = (tokenizeShellSegment(noEnv).join(" ") || noEnv).replace(LEADING_ENV_RE, "").trim();
+  const noEnv = stripLeadingEnv(part);
+  const core = stripLeadingEnv(tokenizeShellSegment(noEnv).join(" ") || noEnv);
   if (!VERIFY_CMD_RE.test(core) || VERIFY_EXEC_INJECTION_RE.test(core)) return false;
   if (/^\s*(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(core)) {
     return isSafeAgyFastCliCheckPart(noEnv);
   }
   return true;
 }
-const isReadOnlyPart = (part) => STRICT_READONLY_RE.test(tokenizeShellSegment(part).join(" ") || part) && !segHazard(part);
+const isReadOnlyPart = (part) => { const core = /^\s*env\s+\S/i.test(part) ? stripLeadingEnv(part) : part; return Boolean(core) && STRICT_READONLY_RE.test(tokenizeShellSegment(core).join(" ") || core) && !segHazard(part); };
 export function classifyCommand(cmd) {
   if (typeof cmd !== "string" || !cmd.trim()) return "other";
   const { segs, hasNonAnd, hasHazard } = analyzeShell(cmd.trim().replace(SAFE_REDIR_RE, " ").trim());
@@ -458,7 +461,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
     const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim(), parts = stripped ? splitShellSegments(stripped) : [];
     const gitCommitOnly = parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p));
     const loopbackRo = isLoopbackReadOnlyCurl(stripped);
-    const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(tokenizeShellSegment(p).join(" ") || p));
+    const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(stripLeadingEnv(tokenizeShellSegment(p).join(" ") || p)));
     if (stripped && !gitCommitOnly && !loopbackRo && (kind === "mutation" || verifyWrites || parts.some(segHazard))) {
       lastShellWrite = Math.max(lastShellWrite, stepIndex);
       if (!shellTouchesOutsideOnly(stripped, cwd, gitRoot)) lastInRepoShellWrite = Math.max(lastInRepoShellWrite, stepIndex);
