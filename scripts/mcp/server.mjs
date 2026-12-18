@@ -28,7 +28,7 @@ import { assertSafeId } from "../ulw/worktree.mjs";
 import {
   computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffStatLinesForTrees, diffTreesChangedFiles,
   findUnverifiedIgnoredWrites, foreignSessionFiles, hasTreeReceipt, markIgnoredWritesVerified, readLatestVerifyTree, readTurnBaseline,
-  readVerifyTree, recordTurnGateOutcome, resolveGitPathsAndHead, runStorageGc, sessionWritesIn, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
+  readVerifyTree, recordTurnGateOutcome, recordVerifiedWrites, resolveGitPathsAndHead, runStorageGc, sessionWritesIn, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
 } from "../governance/tree-receipt.mjs";
 
 const SERVER_INFO = { name: "hstack-gate", version: "0.1.1" };
@@ -367,6 +367,8 @@ export function createMcpServerHandler(defaults = {}) {
         } else if (!treeMis && !fpFail) {
           const nDiag = nativeRes?.passed && nativeRes.nativeReceipt ? { nativeReceipt: nativeRes.nativeReceipt } : {};
           for (const it of pending) { try { (workerDefer ? writeWorkerTreeReceiptForOid : writeTreeReceiptForOid)(baseKey, it.tree, ctx.dataDir, { ...it.diag, ...nDiag }); } catch {} }
+          // 영수증이 덮은 이 세션의 쓰기를 남겨, 이 세션이 끝나 기준선이 지워져도 다른 세션이 이 파일을 떠안지 않게 한다.
+          if (!workerDefer && baseKey && curTop && curTree && pending.some((it) => it.tree === curTree)) recordVerifiedWrites(baseKey, curTop, [...ownFiles, ...curClaimedInRepo], ctx.dataDir);
           if (baseKey && effLocalIgn.length && canMarkIgn) { try { markIgnoredWritesVerified(baseKey, effLocalIgn.map((e) => e.absPath), ctx.dataDir, workerDefer ? { workerOnly: true } : {}); } catch {} }
           finalDecision = workerDefer
             ? applyNativeVerificationToDecision({ ...decision, passed: true, violations: [], auditDeferredToParent: true, receiptText: `[완료 검증 통과 (감사 부모 이관)] 위험 등급 ${decision.tier}, 워커 검증(R1~R8) 확인 완료.` }, nativeRes)

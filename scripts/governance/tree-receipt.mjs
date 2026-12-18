@@ -336,9 +336,29 @@ export function sessionWritesIn(baseline, top = null) {
   const list = top ? (writes[top] ? [writes[top]] : []) : Object.values(writes);
   return { files: [...new Set(list.flatMap((w) => w.files))], lastAtMs: Math.max(0, ...list.map((w) => w.lastAtMs)), sideAtMs: Math.max(0, ...list.map((w) => w.sideAtMs)) };
 }
-// 같은 저장소에서 살아 있는 다른 세션이 쓴 것으로 기록된 파일(저장소 기준 경로)
+// 완료 검증을 통과한 세션이 쓴 파일과 그때의 내용 상태. 그 세션의 기준선이 Stop에서 지워진 뒤에도 남고, 12시간 지나면 버린다.
+const VERIFIED_WRITES_TTL_MS = 12 * 3600e3, MAX_VERIFIED_WRITES = 2000;
+const verifiedWritesPath = (repoTop, dataDir) => join(resolve(dataDir), "verified-writes", `${sha256(String(repoTop))}.json`);
+const liveVerifiedWrites = (p, now) => Object.entries(readJsonSafe(p, null)?.files ?? {}).filter(([rel, e]) => rel && typeof e?.state === "string" && now - Number(e.atMs) < VERIFIED_WRITES_TTL_MS);
+export function recordVerifiedWrites(cid, repoTop, rels = [], dataDir = defaultDataDir()) {
+  const list = [...new Set(rels.filter((r) => typeof r === "string" && r && !r.startsWith("../") && !r.startsWith("/")))];
+  const p = verifiedWritesPath(repoTop, dataDir);
+  if (!cid || !repoTop || !list.length || isSymlink(p)) return false;
+  try {
+    return withFileLock(`${p}.lock`, () => {
+      const now = Date.now(), by = sha256(String(cid)), files = new Map(liveVerifiedWrites(p, now));
+      for (const rel of list) { files.delete(rel); files.set(rel, { state: computeIgnoredFileState(join(repoTop, rel)), by, atMs: now }); }
+      writeJsonAtomic(p, { files: Object.fromEntries([...files].slice(-MAX_VERIFIED_WRITES)) }, 0o600);
+      return true;
+    });
+  } catch { return false; }
+}
+// 같은 저장소에서 다른 세션이 쓴 파일(저장소 기준 경로): 살아 있는 세션의 쓰기 기록과, 다른 세션이 검증한 내용 그대로 남은 파일
 export function foreignSessionFiles(cid, repoTop, dataDir = defaultDataDir()) {
-  const out = new Set();
+  const out = new Set(), self = sha256(String(cid)), p = verifiedWritesPath(repoTop, dataDir);
+  if (cid && repoTop && existsSync(p) && !isSymlink(p)) {
+    for (const [rel, e] of liveVerifiedWrites(p, Date.now())) if (e.by !== self && computeIgnoredFileState(join(repoTop, rel)) === e.state) out.add(rel);
+  }
   for (const rec of liveOtherRepoBaselines(cid, repoTop, dataDir)) for (const f of normalizeWrites(rec.writes)[repoTop]?.files ?? []) out.add(f);
   return out;
 }
@@ -401,7 +421,7 @@ export function diffHeadChangedFiles(cwd, baseHead, curHeadOpt = undefined) {
 }
 export function runStorageGc({ dataDir: explicit = null, env = process.env, dryRun = false, now = Date.now(), baselineTtlMs = 48 * 3600e3, orphanGraceMs = 24 * 3600e3, checkpointTtlMs = 72 * 3600e3, activeBaselineKey = null } = {}) {
   const dataDir = explicit ? resolve(explicit) : defaultDataDir(env);
-  const reclaimed = { turnBaselines: 0, treeReceipts: 0, ledgerCheckpoints: 0, gitObjects: 0, verifyTrees: 0, workerReceipts: 0, tmpFiles: 0 };
+  const reclaimed = { turnBaselines: 0, treeReceipts: 0, verifiedWrites: 0, ledgerCheckpoints: 0, gitObjects: 0, verifyTrees: 0, workerReceipts: 0, tmpFiles: 0 };
   if (existsSync(dataDir) && !hasUnsafePathSymlink(dataDir)) {
     const protectedShas = new Set(activeBaselineKey ? [sha256(String(activeBaselineKey))] : []);
     const sweep = (sub, ttl, key, isDir = false, skipSet = null) => {
@@ -423,6 +443,7 @@ export function runStorageGc({ dataDir: explicit = null, env = process.env, dryR
       }
     }
     sweep("tree-receipts", baselineTtlMs, "treeReceipts", null);
+    sweep("verified-writes", baselineTtlMs, "verifiedWrites");
     sweep("ledger-checkpoints", checkpointTtlMs, "ledgerCheckpoints");
     sweep("git-objects", orphanGraceMs, "gitObjects", true, protectedShas);
     sweep("verify-trees", orphanGraceMs, "verifyTrees", false, protectedShas);
