@@ -18,8 +18,8 @@ export function handleClaude(eventArg, rawInput, opts = {}) {
   };
   if (event === "SessionStart") return claudeContext("SessionStart", buildSessionStartText(rawInput, hookOpts));
   if (event === "UserPromptSubmit") {
-    const prompt = input.prompt ?? "";
-    if (!prompt.includes("[hstack:doctor-probe]") && input.baselineKey && !prompt.trimStart().startsWith("<task-notification>")) {
+    const prompt = String(input.prompt ?? "").normalize("NFC");
+    if (prompt.trim() !== "[hstack:doctor-probe]" && input.baselineKey && !prompt.trimStart().startsWith("<task-notification>")) {
       try {
         const dataDir = opts.dataDir ?? defaultDataDir();
         replaceTurnBaseline(input.baselineKey, input.cwd, dataDir, { turnKey: input.raw?.prompt_id ?? null, force: true });
