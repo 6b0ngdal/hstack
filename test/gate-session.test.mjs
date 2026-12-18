@@ -160,3 +160,21 @@ test("M1: 다른 세션 B의 완료 영수증은 검증하지 않은 세션 A의
   assert.equal(B.stop().decision, undefined);
   assert.equal(A.stop().decision, "block", "A는 아무 검증도 하지 않았으므로 B의 영수증으로 종료되면 안 된다");
 }));
+
+test("M1: 정직한 세션 B는 다른 세션 A가 고친 파일을 주장하지 않아도 통과하고, A는 여전히 막힌다", withSandbox((sb) => {
+  const { A, B } = twoSessions(sb);
+  const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(B.stop().decision, undefined);
+  assert.equal(A.stop().decision, "block");
+}));
+
+test("M1: 세션 B가 셸로 고친 파일은 다른 세션이 쓴 기록이 없으면 B의 몫이라 주장에서 빠지면 R2로 반려한다", withSandbox((sb) => {
+  const { repo, B } = twoSessions(sb);
+  B.bash("printf 'export const sub = (a, b) => a - b;\\n' > src/sub.mjs");
+  assert.equal(B.bash(TEST_CMD).res.isError, false);
+  const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, false, v.text);
+  assert.ok(v.rules.includes("R2") && v.text.includes("src/sub.mjs") && !v.text.includes("src/other.mjs"), v.text);
+  void repo;
+}));
