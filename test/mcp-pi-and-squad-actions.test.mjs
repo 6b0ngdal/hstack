@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { computeWorkspaceKey, resolveGitRootFast } from "../scripts/core/io.mjs";
+import { userGlobalSquadOff } from "./tiers.mjs";
 import { HOSTS } from "../scripts/host/host.mjs";
 import * as serverMod from "../scripts/mcp/server.mjs";
 import { createMcpServerHandler } from "../scripts/mcp/server.mjs";
@@ -214,7 +215,7 @@ test("S4-4: manage_squad wait는 제한 시간 뒤 done: false와 진행 상황�
       "utf8",
     );
 
-    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI, env: { ...process.env } });
     const waitPromise = handler.callTool(
       "manage_squad",
       { action: "wait", run_id: runId, timeout_ms: 80, since_seq: 0 },
@@ -278,8 +279,13 @@ test("S4-4: manage_squad wait는 제한 시간 뒤 done: false와 진행 상황�
     assert.equal(child.status, 0, child.stderr);
     const parsedRpc = JSON.parse(child.stdout.trim().split(/\r?\n/)[0]);
     assert.equal(parsedRpc.id, 77);
-    assert.notEqual(parsedRpc.result?.isError, true);
-    assert.equal(JSON.parse(parsedRpc.result.content[0].text).done, true);
+    // 하위 프로세스는 사용자 전역 설정을 따른다(전역 squadMode off이면 잠금으로 막힌다)
+    if (userGlobalSquadOff()) {
+      assert.equal(JSON.parse(parsedRpc.result.content[0].text).code, "ERR_SQUAD_DISABLED");
+    } else {
+      assert.notEqual(parsedRpc.result?.isError, true);
+      assert.equal(JSON.parse(parsedRpc.result.content[0].text).done, true);
+    }
 
     // defaults.control 주입과 timeout_ms 클램프(기본 25000, 최소 10, 최대 50000) 검증
     const seenTimeouts = [];
@@ -287,6 +293,7 @@ test("S4-4: manage_squad wait는 제한 시간 뒤 done: false와 진행 상황�
       cwd: repo,
       dataDir,
       host: HOSTS.PI,
+      env: { ...process.env },
       control: {
         waitForRun: async (_dir, opts) => {
           seenTimeouts.push(opts.timeoutMs);
@@ -310,7 +317,7 @@ test("S4-5: manage_squad cancel과 steer가 받은편지함에 형식에 맞는 
   try {
     const runId = "run-ctrl-1";
     const { dir: runDir } = makeRunDir(repo, dataDir, runId);
-    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI, env: { ...process.env } });
     const ctx = { host: HOSTS.PI, conversationId: "conv-ctrl", cwd: repo, dataDir };
 
     const cRes = handler.callTool("manage_squad", { action: "cancel", run_id: runId, reason: "사용자 중단" }, ctx);
@@ -361,7 +368,7 @@ test("S4-6: status가 엔진이 죽은 실행에 대해 state.json을 고치지 
     // 존재하지 않는 PID로 heartbeat를 기록해 dead 상태를 재현한다.
     writeHeartbeat(runDir, { pid: 999999, startTicks: "12345", phase: "executing", ts: new Date().toISOString() });
 
-    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI });
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI, env: { ...process.env } });
     const res = handler.callTool("manage_squad", { action: "status", run_id: runId });
     assert.equal(typeof res?.then, "undefined", "status는 동기 객체여야 한다");
     assert.notEqual(res.isError, true, res?.content?.[0]?.text);
@@ -409,38 +416,27 @@ test("S4-7: 입력 스키마의 action 목록에 새 동작 4개와 관련 인�
       "utf8",
     );
 
-    const cliCancel = spawnSync(
-      process.execPath,
-      [SERVER_PATH, "--cli", "squad", "cancel", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--reason", "cli-stop"],
-      { encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(cliCancel.status, 0, cliCancel.stderr || cliCancel.stdout);
-    assert.equal(JSON.parse(cliCancel.stdout).accepted, true);
-
-    const cliSteer = spawnSync(
-      process.execPath,
-      [SERVER_PATH, "--cli", "squad", "steer", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--text", "조정", "--node-id", "n1", "--restart"],
-      { encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(cliSteer.status, 0, cliSteer.stderr || cliSteer.stdout);
-    assert.equal(JSON.parse(cliSteer.stdout).accepted, true);
-
-    const cliEvents = spawnSync(
-      process.execPath,
-      [SERVER_PATH, "--cli", "squad", "events", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--since-seq", "0", "--limit", "5"],
-      { encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(cliEvents.status, 0, cliEvents.stderr || cliEvents.stdout);
-    assert.equal(JSON.parse(cliEvents.stdout).events.length, 1);
-
+    // 실제 하위 프로세스는 사용자 전역 설정을 따르며 환경변수로 덮어쓸 수 없다. 전역 squadMode off인 컴퓨터에서는 4종 모두 잠금으로 막힌다.
+    const globalOff = userGlobalSquadOff();
+    const cli = (args) => {
+      const r = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", ...args], { encoding: "utf8", timeout: 10_000 });
+      if (globalOff) {
+        assert.equal(r.status, 1, r.stderr || r.stdout);
+        assert.equal(JSON.parse(r.stdout).code, "ERR_SQUAD_DISABLED");
+        return null;
+      }
+      assert.equal(r.status, 0, r.stderr || r.stdout);
+      return JSON.parse(r.stdout);
+    };
+    const cliCancel = cli(["cancel", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--reason", "cli-stop"]);
+    if (cliCancel) assert.equal(cliCancel.accepted, true);
+    const cliSteer = cli(["steer", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--text", "조정", "--node-id", "n1", "--restart"]);
+    if (cliSteer) assert.equal(cliSteer.accepted, true);
+    const cliEvents = cli(["events", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--since-seq", "0", "--limit", "5"]);
+    if (cliEvents) assert.equal(cliEvents.events.length, 1);
     writeDone(runDir, { status: "completed", verdict: "PASS", nodes: { merged: 1, total: 1 }, summary: "cli done" });
-    const cliWait = spawnSync(
-      process.execPath,
-      [SERVER_PATH, "--cli", "squad", "wait", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--until-done", "--timeout-ms", "500"],
-      { encoding: "utf8", timeout: 10_000 },
-    );
-    assert.equal(cliWait.status, 0, cliWait.stderr || cliWait.stdout);
-    assert.equal(JSON.parse(cliWait.stdout).done, true);
+    const cliWait = cli(["wait", "--cwd", repo, "--data-dir", dataDir, "--run-id", runId, "--until-done", "--timeout-ms", "500"]);
+    if (cliWait) assert.equal(cliWait.done, true);
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
@@ -507,8 +503,13 @@ test("S4-7: squadMode off(전역 ~/.hstack/config.json, 프로젝트 설정, 환
     const mcpRunners = handler.callTool("manage_squad", { action: "runners" }, { host: HOSTS.PI, conversationId: "p1", cwd: repo, dataDir });
     assert.notEqual(mcpRunners.isError, true);
 
-    // CLI 서브프로세스 직접 실행 차단 (HSTACK_GLOBAL_CONFIG 경유)
-    const cliEnv = { ...process.env, HOME: fakeHome, HSTACK_GLOBAL_CONFIG: join(fakeHome, ".hstack", "config.json"), HSTACK_DATA_DIR: dataDir };
+    // 엔진 직접 호출도 같은 잠금으로 막힌다 (테스트는 env 객체로 전역 설정을 주입한다)
+    const { runCliUlw } = await import("../scripts/ulw/engine.mjs");
+    const engineBlocked = await runCliUlw(["plan", "--cwd", repo], { silent: true, env });
+    assert.equal(engineBlocked.payload.code, "ERR_SQUAD_DISABLED");
+
+    // CLI 서브프로세스는 전역 설정을 환경변수로 바꿀 수 없으므로 끄는 방향의 HSTACK_SQUAD_MODE=off로 차단을 확인한다
+    const cliEnv = { ...process.env, HSTACK_SQUAD_MODE: "off", HSTACK_DATA_DIR: dataDir };
     const cliBlocked = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", "plan", "--cwd", repo], { encoding: "utf8", env: cliEnv, timeout: 10_000 });
     assert.equal(cliBlocked.status, 1);
     assert.equal(JSON.parse(cliBlocked.stdout).code, "ERR_SQUAD_DISABLED");

@@ -1,7 +1,7 @@
 // hstack 계층형 테스트 러너: fast / full / fault
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainModule } from "../scripts/core/io.mjs";
@@ -40,6 +40,11 @@ export function scrubHostEnv(targetEnv = process.env) {
   targetEnv.HSTACK_NATIVE_BIN = NO_NATIVE_BIN;
   targetEnv.HSTACK_NO_DEFAULT_NATIVE_BIN = "1";
   return targetEnv;
+}
+// 실제 프로세스는 운영체제 사용자 홈의 전역 설정(~/.hstack/config.json)을 따르고 환경변수로 덮어쓸 수 없다.
+// 하위 프로세스로 squad 동작을 확인하는 테스트는 이 값으로 기대 결과(차단/동작)를 정한다.
+export function userGlobalSquadOff() {
+  try { return JSON.parse(readFileSync(join(userInfo().homedir, ".hstack", "config.json"), "utf8"))?.squadMode === "off"; } catch { return false; }
 }
 export function buildTierEnv(baseEnv, home) {
   const env = scrubHostEnv({ ...baseEnv });

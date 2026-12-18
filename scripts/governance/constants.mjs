@@ -102,9 +102,10 @@ export function resolveEffectiveHamMode(config = DEFAULT_CONFIG, env = process.e
   if (envVal === "on" || envVal === "1" || envVal === "true") return "on";
   return String(config?.hamMode ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
 }
+export const SQUAD_DISABLED = Object.freeze({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." });
 export function resolveEffectiveSquadMode(config = DEFAULT_CONFIG, env = process.env) {
   if (String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1") return "off";
-  // 비용 보호 fail-closed: 사용자 설정 파일(.hstack/config.json)이나 환경변수 어느 한쪽이라도 off면 무조건 off 우선
+  // 비용 보호 fail-closed: 설정(loadProjectConfig가 전역·프로젝트 중 하나라도 off면 off로 병합)이나 환경변수 어느 한쪽이라도 off면 off
   if (String(config?.squadMode ?? "on").trim().toLowerCase() === "off") return "off";
   const envVal = String(env?.HSTACK_SQUAD_MODE ?? "").trim().toLowerCase();
   if (envVal === "off" || envVal === "0" || envVal === "false") return "off";

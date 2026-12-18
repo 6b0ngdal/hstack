@@ -233,6 +233,7 @@ test("실제 Git 외부 옆자리 작업방, 동적 출발선, 범위 밖 폐기
     const slowWait = new Promise((res) => { releaseSlow = res; });
     let slowSafety = null;
     const runRes = await runUlwGraph({
+      env: { ...process.env },
       repoRoot: repo,
       runId: "run-frontier",
       goal: "동적 출발선 및 병렬 독립 수정 검증",
@@ -299,6 +300,7 @@ test("실제 Git 외부 옆자리 작업방, 동적 출발선, 범위 밖 폐기
     // amend 부분 재실행: 변경되지 않은 slow-b는 보존(재실행 0회), prompt가 바뀐 fast-a와 후손 after-a만 재실행
     const amendExecuted = [];
     const amended = await amendUlwRun({
+      env: { ...process.env },
       repoRoot: repo,
       runId: "run-frontier",
       dataDir,
@@ -362,6 +364,7 @@ test("결함 주입(fault): 새 출발 복구(동일 오류 2회·ABA 진동·�
     const seenWorktrees = [];
     let attemptNum = 0;
     const hackRun = await runUlwGraph({
+      env: { ...process.env },
       repoRoot: repo,
       runId: "run-clean-slate",
       goal: "눈속임 적발 후 새 출발 복구",
@@ -429,6 +432,7 @@ test("결함 주입(fault): 새 출발 복구(동일 오류 2회·ABA 진동·�
     // 3. retry 부분 재실행: 실패 노드만 재실행하고 기완료 노드 보존
     let failOnce = true;
     const r1 = await runUlwGraph({
+      env: { ...process.env },
       repoRoot: repo,
       runId: "run-retry",
       goal: "실패 노드만 retry",
@@ -451,6 +455,7 @@ test("결함 주입(fault): 새 출발 복구(동일 오류 2회·ABA 진동·�
 
     const retryCalls = [];
     const r2 = await retryUlwRun({
+      env: { ...process.env },
       repoRoot: repo,
       runId: "run-retry",
       dataDir,
@@ -497,7 +502,7 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
       claims: [{ claimId: `c-${i + 1}`, text: i % 10 === 0 ? "공통 발견 항목" : `고유 발견 ${i + 1}` }],
       failures: i === 51 ? [{ reason: "일부 경고 보존" }] : [],
     }));
-    const syn = await runTwoStageLosslessSynthesis({ repoRoot: repo, shards: validShards, clusterSize: 10 });
+    const syn = await runTwoStageLosslessSynthesis({ env: { ...process.env }, repoRoot: repo, shards: validShards, clusterSize: 10 });
     assert.equal(syn.ok, true);
     assert.equal(syn.status, "complete");
     assert.equal(syn.totalShards, 52);
@@ -511,6 +516,7 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     const forgedCheck = verifyCitationSpans(repo, [{ path: "src/alpha.mjs", startLine: 1, endLine: 999 }]);
     assert.equal(forgedCheck.ok, false);
     const badSyn = await runTwoStageLosslessSynthesis({
+      env: { ...process.env },
       repoRoot: repo,
       shards: [{ shardId: "bad", citations: [{ path: "src/no-such-file.mjs", startLine: 1, endLine: 1 }], claims: [] }],
     });
@@ -549,7 +555,7 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     assert.equal(deleteGraphTemplate({ name: "module-audit", cwd: repo }).removed, true);
 
     // 4. MCP manage_squad(및 manage_ulw 하위 호환) + 상시 ham-mode + /squad 및 구 슬래시 호환 + 3대 요원 + inspectUlwReadiness
-    const mcp = createMcpServerHandler({ cwd: REPO_ROOT, dataDir });
+    const mcp = createMcpServerHandler({ cwd: REPO_ROOT, dataDir, env: { ...process.env } });
     const squadRunnersRes = mcp.callTool("manage_squad", { action: "runners" });
     assert.notEqual(squadRunnersRes.isError, true);
     assert.ok(squadRunnersRes.content[0].text.includes("gpt-6.3-astra"));
@@ -558,16 +564,16 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     assert.ok(runnersRes.content[0].text.includes("gpt-6.3-astra"));
 
     // 상시 ham-mode 기본 구동 (SessionStart 양 호스트 + 일반 PreInvocation)
-    const ssAgy = handleSessionStart({ cwd: REPO_ROOT }, { dataDir });
+    const ssAgy = handleSessionStart({ cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const ssAgyMsg = String(ssAgy?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(ssAgyMsg.includes("skills/ham-mode/SKILL.md"));
     assert.ok(ssAgyMsg.includes("ham-challenger") && ssAgyMsg.includes("squad") && ssAgyMsg.includes("ham-agent") && ssAgyMsg.includes("ham-auditor"));
 
-    const ssClaude = handleClaude("SessionStart", { hook_event_name: "SessionStart", session_id: "s-ham", cwd: REPO_ROOT }, { dataDir });
+    const ssClaude = handleClaude("SessionStart", { hook_event_name: "SessionStart", session_id: "s-ham", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const ssClaudeMsg = String(ssClaude?.hookSpecificOutput?.additionalContext ?? "");
     assert.ok(ssClaudeMsg.includes("skills/ham-mode/SKILL.md"));
 
-    const plainPrompt = handlePreInvocation({ prompt: "인증 모듈과 결제 모듈을 함께 손봐 줘", cwd: REPO_ROOT }, { dataDir });
+    const plainPrompt = handlePreInvocation({ prompt: "인증 모듈과 결제 모듈을 함께 손봐 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const plainMsg = String(plainPrompt?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(plainMsg.includes("[ham-mode 상시 지휘]"));
 
@@ -576,48 +582,48 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     assert.equal(String(offEnvSs?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[상시 ham-mode 총감독 활성]"), false);
     const offEnvPre = handlePreInvocation({ prompt: "인증 모듈 손봐 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env, HSTACK_HAM_MODE: "off" } });
     assert.equal(String(offEnvPre?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[ham-mode 상시 지휘]"), false);
-    const workerPre = handlePreInvocation({ conversationId: "w1", rootConversationId: "r1", prompt: "단위 작업", cwd: REPO_ROOT }, { dataDir });
+    const workerPre = handlePreInvocation({ conversationId: "w1", rootConversationId: "r1", prompt: "단위 작업", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     assert.equal(String(workerPre?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[ham-mode 상시 지휘]"), false);
     const ulwWorkerPre = handlePreInvocation({ prompt: "단위 작업", cwd: REPO_ROOT }, { dataDir, env: { ...process.env, HSTACK_ULW_WORKER: "1" } });
     assert.equal(String(ulwWorkerPre?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[ham-mode 상시 지휘]"), false);
 
     mkdirSync(join(repo, ".hstack"), { recursive: true });
     writeFileSync(join(repo, ".hstack/config.json"), JSON.stringify({ hamMode: "off" }));
-    const offCfgSs = handleSessionStart({ cwd: repo }, { dataDir });
+    const offCfgSs = handleSessionStart({ cwd: repo }, { dataDir, env: { ...process.env } });
     assert.equal(String(offCfgSs?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[상시 ham-mode 총감독 활성]"), false);
-    const offCfgPre = handlePreInvocation({ prompt: "일반 수정", cwd: repo }, { dataDir });
+    const offCfgPre = handlePreInvocation({ prompt: "일반 수정", cwd: repo }, { dataDir, env: { ...process.env } });
     assert.equal(String(offCfgPre?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("[ham-mode 상시 지휘]"), false);
 
     // /squad 수동 호출 및 구 명령어(/preflight, /loop2, /handoff, /ulw-dag) 하위 호환 라우팅
-    const routedSquad = handlePreInvocation({ prompt: "/squad 대규모 다중 모듈 병렬 구현해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedSquad = handlePreInvocation({ prompt: "/squad 대규모 다중 모듈 병렬 구현해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const routedSquadMsg = String(routedSquad?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(routedSquadMsg.includes("skills/squad/SKILL.md"));
     assert.ok(routedSquadMsg.includes("manage_squad"));
 
-    const routedSquadKo = handlePreInvocation({ prompt: "squad로 병렬 실행해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedSquadKo = handlePreInvocation({ prompt: "squad로 병렬 실행해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     assert.ok(String(routedSquadKo?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("skills/squad/SKILL.md"));
 
-    const routed = handlePreInvocation({ prompt: "/ham-mode 대규모 다중 모듈 병렬 구현해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routed = handlePreInvocation({ prompt: "/ham-mode 대규모 다중 모듈 병렬 구현해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const routedMsg = String(routed?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(routedMsg.includes("skills/ham-mode/SKILL.md"));
     assert.ok(routedMsg.includes("ham-agent"));
 
-    const routedCompat = handlePreInvocation({ prompt: "통합 작업 지휘로 병렬 처리해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedCompat = handlePreInvocation({ prompt: "통합 작업 지휘로 병렬 처리해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     assert.ok(String(routedCompat?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("skills/ham-mode/SKILL.md"));
 
-    const routedPreflight = handlePreInvocation({ prompt: "/preflight 설계 검토해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedPreflight = handlePreInvocation({ prompt: "/preflight 설계 검토해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const preflightMsg = String(routedPreflight?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(preflightMsg.includes("ham-challenger") && !preflightMsg.includes("skills/preflight/SKILL.md"));
 
-    const routedLoop2 = handlePreInvocation({ prompt: "/loop2 점검해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedLoop2 = handlePreInvocation({ prompt: "/loop2 점검해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const loop2Msg = String(routedLoop2?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(loop2Msg.includes("skills/ham-mode/SKILL.md") && !loop2Msg.includes("skills/loop2/SKILL.md"));
 
-    const routedHandoff = handlePreInvocation({ prompt: "/handoff 저장해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedHandoff = handlePreInvocation({ prompt: "/handoff 저장해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     const handoffMsg = String(routedHandoff?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
     assert.ok(handoffMsg.includes("manage_handoff") && handoffMsg.includes("ham-agent") && !handoffMsg.includes("skills/handoff/SKILL.md"));
 
-    const routedUlwCompat = handlePreInvocation({ prompt: "/ulw-dag 실행해 줘", cwd: REPO_ROOT }, { dataDir });
+    const routedUlwCompat = handlePreInvocation({ prompt: "/ulw-dag 실행해 줘", cwd: REPO_ROOT }, { dataDir, env: { ...process.env } });
     assert.ok(String(routedUlwCompat?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("skills/squad/SKILL.md"));
 
     // 전담 요원 3종(ham-agent, ham-auditor, ham-challenger) 1순위 인식 + 구 이름 하위 호환
@@ -682,6 +688,7 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     assert.throws(() => siblingWorktreePath(repo, "../../escape", "n1", 1), (e) => e?.code === "ERR_INVALID_ID");
     assert.ok(intersectGlobPatterns("src/auth.v2", "src/auth.v2/login.mjs") !== null, "점 포함 디렉터리 겹침 탐지 필수");
     const badClaimSyn = await runTwoStageLosslessSynthesis({
+      env: { ...process.env },
       repoRoot: repo,
       shards: [{ shardId: "s1", citations: [], claims: [{ claimId: "c1", text: "허위", citations: [{ path: "src/ghost.mjs", startLine: 1, endLine: 1 }] }] }],
     });

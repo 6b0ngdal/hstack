@@ -1,9 +1,9 @@
 // 계층 2 거버넌스: 선언적 쉘 명령 분류기, Git 원장, 증분 체크포인트 트랜스크립트 팩트 원장, 설정 로더
 import { closeSync, constants as fsConst, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultDataDir, isSymlink, normalizeRelPath, readJsonSafe, resolveGitRootFast, resolvePathRealOrMissing, runGit, safeParseJson, sha256, writeFileAtomic } from "../core/io.mjs";
-import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_CONFIG, isExemptDocOrAssetPath, MARKERS, READ_TOOL_NAMES, RUN_CHECKS_TOOL_NAMES, sanitizePlainObject, SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES, VERIFICATION_TOOL_NAMES, WRITE_TOOL_NAMES } from "./constants.mjs";
+import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_CONFIG, isExemptDocOrAssetPath, resolveEffectiveSquadMode, MARKERS, READ_TOOL_NAMES, RUN_CHECKS_TOOL_NAMES, sanitizePlainObject, SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES, VERIFICATION_TOOL_NAMES, WRITE_TOOL_NAMES } from "./constants.mjs";
 import { extractFilePathsFromToolArgs, extractWriteOperations, findSubagentPrompt, findSubagentType, MAX_TRANSCRIPT_BYTES, normalizeToolName, parseClaudeTranscript, resolveToolArgBaseDir, unwrapLazyMcpCall } from "../host/host.mjs";
 import { isPiSessionHeader, parsePiSessionTranscript } from "../host/pi-transcript.mjs";
 import { detectDestructiveEdit } from "./decide-gate.mjs";
@@ -193,15 +193,20 @@ export function isStrictlyReadOnlyShell(cmd) {
   const { segs, hasHazard } = analyzeShell(cmd.trim().replace(SAFE_REDIR_RE, " ").trim());
   return segs.length > 0 && !hasHazard && segs.every(isReadOnlyPart);
 }
+// 전역 설정은 실제 프로세스에서 항상 운영체제 사용자 홈(os.userInfo)에서 읽는다. HOME·HSTACK_GLOBAL_CONFIG·NODE_TEST_CONTEXT
+// 환경변수는 호출자가 바꿀 수 있으므로 무시하고, 테스트가 process.env가 아닌 env 객체를 직접 넘길 때만 덮어쓰기를 허용한다.
+function userConfigPath() {
+  let home = "";
+  try { home = userInfo().homedir; } catch {}
+  return join(resolve(home || homedir()), CONFIG_DIR_NAME, CONFIG_FILE_NAME);
+}
 function resolveGlobalConfigPath(env = process.env) {
-  const explicit = typeof env?.HSTACK_GLOBAL_CONFIG === "string" ? env.HSTACK_GLOBAL_CONFIG.trim() : "";
+  if (!env || env === process.env) return userConfigPath();
+  const explicit = typeof env.HSTACK_GLOBAL_CONFIG === "string" ? env.HSTACK_GLOBAL_CONFIG.trim() : "";
   if (explicit) return resolve(explicit);
-  if (env === process.env) {
-    if (env?.NODE_TEST_CONTEXT) return null;
-    return join(resolve(env?.HOME?.trim() || homedir()), CONFIG_DIR_NAME, CONFIG_FILE_NAME);
-  }
-  const h = typeof env?.HOME === "string" ? env.HOME.trim() : "";
-  return h ? join(resolve(h), CONFIG_DIR_NAME, CONFIG_FILE_NAME) : null;
+  if (env.NODE_TEST_CONTEXT) return null;
+  const h = typeof env.HOME === "string" ? env.HOME.trim() : "";
+  return h ? join(resolve(h), CONFIG_DIR_NAME, CONFIG_FILE_NAME) : userConfigPath();
 }
 export function loadProjectConfig(cwd = process.cwd(), knownRoot = null, env = process.env) {
   const root = knownRoot || resolveGitRootFast(cwd) || resolve(cwd), p = join(root, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
@@ -211,18 +216,27 @@ export function loadProjectConfig(cwd = process.cwd(), knownRoot = null, env = p
   const hasG = Boolean(gRaw && typeof gRaw === "object" && !Array.isArray(gRaw));
   const hasP = Boolean(pRaw && typeof pRaw === "object" && !Array.isArray(pRaw));
   if (!hasG && !hasP) return { ...DEFAULT_CONFIG, _configPath: null };
-  const c = { ...(hasG ? sanitizePlainObject(gRaw) : {}), ...(hasP ? sanitizePlainObject(pRaw) : {}) }, nt = Number(c.nativeVerifyTimeoutMs);
+  const g = hasG ? sanitizePlainObject(gRaw) : {}, pc = hasP ? sanitizePlainObject(pRaw) : {};
+  const c = { ...g, ...pc }, nt = Number(c.nativeVerifyTimeoutMs);
+  // 비용 잠금: 전역이든 프로젝트든 한쪽이라도 off면 off. 프로젝트 설정은 끄는 방향으로만 작동한다.
+  const squadOff = g.squadMode === "off" || pc.squadMode === "off";
   return {
     ...DEFAULT_CONFIG, ...c,
     auditMode: ["auto", "always", "off"].includes(c.auditMode) ? c.auditMode : DEFAULT_CONFIG.auditMode,
     hamMode: ["on", "off"].includes(c.hamMode) ? c.hamMode : DEFAULT_CONFIG.hamMode,
-    squadMode: ["on", "off"].includes(c.squadMode) ? c.squadMode : DEFAULT_CONFIG.squadMode,
+    squadMode: squadOff ? "off" : DEFAULT_CONFIG.squadMode,
     language: typeof c.language === "string" && c.language.trim() ? c.language.trim() : DEFAULT_CONFIG.language,
     proseMode: ["advisory", "strict", "off"].includes(c.proseMode) ? c.proseMode : DEFAULT_CONFIG.proseMode,
     sensitivePaths: Array.isArray(c.sensitivePaths) ? c.sensitivePaths.filter((x) => typeof x === "string" && x.trim()) : [],
     ...(Number.isFinite(nt) && nt >= 1000 ? { nativeVerifyTimeoutMs: Math.floor(nt) } : {}),
     _configPath: hasP ? p : gp,
   };
+}
+// squad 비용 잠금의 단일 판정: 주어진 폴더 중 하나라도 설정(전역·프로젝트)이나 환경변수로 off면 true.
+export function isSquadDisabled(dirs, env = process.env) {
+  const list = new Set(dirs.filter(Boolean).map((d) => resolve(String(d))));
+  if (!list.size) list.add(resolve(process.cwd()));
+  return [...list].some((d) => resolveEffectiveSquadMode(loadProjectConfig(d, null, env), env) === "off");
 }
 export function readGitLedger(cwd = process.cwd()) {
   const root = resolveGitRootFast(cwd);

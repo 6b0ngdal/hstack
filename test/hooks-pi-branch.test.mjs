@@ -184,7 +184,7 @@ test("S3-3: Pi에서 hstack 게이트 도구 호출은 토큰 발급이나 _sess
       tool_name: tool,
       tool_use_id: `tc-${tool}`,
       tool_input: { self_assessment: "ok" },
-    }, { dataDir });
+    }, { dataDir, env: { ...process.env } });
     assert.equal(res, undefined, `${tool} should return undefined for Pi`);
   }
   assert.equal(existsSync(join(dataDir, "mcp-context")), false, "Pi에서는 1회용 MCP 토큰 저장소가 생성되지 않아야 한다");

@@ -9,7 +9,9 @@ import {
   openNoFollowRead, readJsonSafe, readProcessStartTicks, resolveGitRootFast, runSubprocessAsync,
   safeParseJson, sha256, writeFileAtomic, writeJsonAtomic,
 } from "../core/io.mjs";
+import { SQUAD_DISABLED } from "../governance/constants.mjs";
 import { isSensitivePath } from "../governance/decide-gate.mjs";
+import { isSquadDisabled } from "../governance/fact-ledger.mjs";
 import {
   probeNativeQuotaAsync, resolveNativeHarnessBinary, runNativeVerifyAsync,
 } from "../governance/native-harness.mjs";
@@ -38,6 +40,11 @@ import {
   inspectAndScrubWorktreeScope, provisionReviewWorktree, provisionSiblingWorktree, runGitIsolated, safeNodeDirSlug,
   sealWorktreeToCommit, SingleMergeQueue, validateExclusiveWriteScopes,
 } from "./worktree.mjs";
+
+// squad 비용 잠금: 모델을 부르는 모든 실행 진입점은 이 판정을 먼저 통과한다(입구의 훅·서버 검사와 별개로).
+function squadLock(repoRoot, env) {
+  return isSquadDisabled([repoRoot, process.cwd()], env) ? { ...SQUAD_DISABLED } : null;
+}
 
 export const RUN_LIMITS = Object.freeze({
   maxExtendRounds: 2,
@@ -428,6 +435,8 @@ export async function runTwoStageLosslessSynthesis({
   env = process.env,
   customExecutor = null,
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const list = Array.isArray(shards) ? shards : [];
   if (!list.length) return { ok: false, code: "ERR_SYNTHESIS_EMPTY", error: "취합할 조사 샤드가 없습니다." };
   const cap = Math.max(2, Number(clusterSize) || 12);
@@ -604,6 +613,8 @@ export async function runCrossFamilyReviewGate({
   signal = null,
   steeringNotes = [],
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const reviewers = selectCrossFamilyReviewers(producerAssignments, { availableRunners, quotaStatus, confidentialMode });
   const structuredMode = Boolean(reviewWorktree);
   const workCwd = reviewWorktree || repoRoot;
@@ -1076,6 +1087,8 @@ export async function runUlwGraph({
   preserveCompletedNodeIds = null,
   signal = null,
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   if (hasUnsafePathSymlink(absRepo)) {
     return { ok: false, code: "ERR_SYMLINK_FORBIDDEN", error: "심볼릭 링크 저장소 경로는 허용되지 않습니다." };
@@ -2501,6 +2514,8 @@ export async function retryUlwRun({
   enableCrossReview = true,
   autoLand = true,
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
@@ -2560,6 +2575,8 @@ export async function amendUlwRun({
   enableCrossReview = true,
   autoLand = true,
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
@@ -2652,6 +2669,8 @@ export function spawnDetachedUlwRun({
   dataDir = defaultDataDir(),
   env = process.env,
 } = {}) {
+  const locked = squadLock(repoRoot, env);
+  if (locked) return locked;
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const paths = runStorePaths(absRepo, runId, dataDir);
   ensureDir(paths.dir, 0o700);
@@ -2737,6 +2756,8 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
   }
   const root = resolve(cwd), dDir = resolve(dataDir);
   if (hasUnsafePathSymlink(root) || hasUnsafePathSymlink(dDir)) return emit({ ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." }, 1);
+  const locked = sub === "runners" ? null : squadLock(root, env);
+  if (locked) return emit(locked, 1);
 
   try {
     if (sub === "runners") {

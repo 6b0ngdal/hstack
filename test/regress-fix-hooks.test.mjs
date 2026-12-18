@@ -168,8 +168,8 @@ function r2Fixture() {
 function r2Verdicts(repo, dataDir, tp) {
   return (row) => {
     const [cwd, command] = row.startsWith("@build ") ? [join(repo, "build"), row.slice(7)] : row.startsWith("@hstack ") ? [HSTACK_ROOT, row.slice(8)] : [repo, row.replaceAll("ABS/", `${repo}/`)];
-    const c = handleClaude("PreToolUse", { session_id: "sv", transcript_path: tp, cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: `v-${++seq}`, tool_input: { command } }, { dataDir });
-    const a = handlePreToolGate({ conversationId: "av", cwd, stepIdx: ++seq, toolCall: { name: "run_command", args: { CommandLine: command } } }, { dataDir });
+    const c = handleClaude("PreToolUse", { session_id: "sv", transcript_path: tp, cwd, hook_event_name: "PreToolUse", tool_name: "Bash", tool_use_id: `v-${++seq}`, tool_input: { command } }, { dataDir, env: { ...process.env } });
+    const a = handlePreToolGate({ conversationId: "av", cwd, stepIdx: ++seq, toolCall: { name: "run_command", args: { CommandLine: command } } }, { dataDir, env: { ...process.env } });
     return { claude: c.hookSpecificOutput?.permissionDecision === "deny" ? "deny" : "allow", agy: a.decision === "deny" ? "deny" : "allow", reason: a.reason ?? c.hookSpecificOutput?.permissionDecisionReason ?? "" };
   };
 }
