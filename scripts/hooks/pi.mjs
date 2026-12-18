@@ -17,7 +17,7 @@ import { isRunNotified, markNotified, readDone, readLiveness } from "../ulw/cont
 import { HAM_AGENT_TOOL_SCHEMA, runHamAgentForeground } from "./pi-agent.mjs";
 
 const DEFAULT_PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const MIN_SETTLE_PI_VERSION = [1, 5, 0];
+const PI_PACKAGE_NAMES = ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"];
 
 // Pi에 등록하는 모든 이름의 유일한 출처. 진단과 테스트가 이 상수를 읽는다.
 export const PI_RESERVED_NAMES = Object.freeze({
@@ -56,13 +56,14 @@ function parseSemver(raw) {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
 }
 
-function isVersionAtLeast(ver, minVer) {
-  if (!ver) return true;
-  for (let i = 0; i < 3; i++) {
-    if (ver[i] > minVer[i]) return true;
-    if (ver[i] < minVer[i]) return false;
+async function readRunningPiVersion() {
+  for (const name of PI_PACKAGE_NAMES) {
+    try {
+      const ver = parseSemver((await import(name)).VERSION);
+      if (ver) return ver;
+    } catch {}
   }
-  return true;
+  return null;
 }
 
 function extractContextText(res) {
@@ -106,8 +107,8 @@ export function createPiAdapter(opts = {}) {
     cwd: process.cwd(),
     turnModified: false,
     settleBlocks: 0,
-    settleSupported: true,
-    versionWarned: false,
+    settleSeen: false,
+    settleWarned: false,
     watchedRuns: new Map(), // runId -> { runId, runDir, cwd, notified }
     watchTimer: null,
     lastCtx: null,
@@ -193,14 +194,6 @@ export function createPiAdapter(opts = {}) {
 
   async function onSessionStart(event, ctx) {
     const info = sessionInfo(ctx);
-    const piVer = parseSemver(event?.piVersion ?? ctx?.piVersion ?? env?.PI_VERSION);
-    if (piVer && !isVersionAtLeast(piVer, MIN_SETTLE_PI_VERSION)) {
-      state.settleSupported = false;
-      if (!state.versionWarned) {
-        state.versionWarned = true;
-        ctx?.ui?.notify?.("[hstack] 현재 Pi 버전은 agent_before_settle을 지원하지 않아 완료 게이트가 비활성화됩니다.", "warning");
-      }
-    }
     // 변형 Pi는 getEntries()가 Promise를 돌려줄 수 있으므로 항상 await 처리 (10-2절 6번)
     let entries = [];
     try {
@@ -296,8 +289,9 @@ export function createPiAdapter(opts = {}) {
   }
 
   async function onAgentBeforeSettle(event, ctx) {
+    state.settleSeen = true;
     const info = sessionInfo(ctx);
-    if (!state.settleSupported || isPiSubSession(env)) return undefined;
+    if (isPiSubSession(env)) return undefined;
     if (state.settleBlocks >= 3) return undefined;
     const stopEv = normalizePiEvent("Stop", event, { ...info, lastAssistantText: event?.lastAssistantText ?? "" });
     const res = handlers.handleStop(stopEv, { host: HOSTS.PI, dataDir, env });
@@ -315,7 +309,13 @@ export function createPiAdapter(opts = {}) {
     return undefined;
   }
 
-  async function onAgentSettled(_event, _ctx) {
+  // Pi 이벤트와 ctx에는 버전이 없다. Pi는 중단되지 않은 실행마다 agent_settled 전에 agent_before_settle을 보내므로
+  // (0.87.0부터), 그것 없이 끝난 실행을 보면 완료 게이트가 돌지 않았다고 한 번 알린다.
+  async function onAgentSettled(event, ctx) {
+    if (!state.settleSeen && !state.settleWarned && event?.aborted !== true && !isPiSubSession(env)) {
+      state.settleWarned = true;
+      ctx?.ui?.notify?.("[hstack] 이번 실행은 Pi가 agent_before_settle을 보내지 않아 완료 점검 없이 끝났습니다. 이 Pi가 그 이벤트를 지원하지 않으면 완료 게이트가 동작하지 않습니다. 도구 전 차단은 그대로 유지됩니다.", "warning");
+    }
     state.turnModified = false;
     state.settleBlocks = 0;
   }
