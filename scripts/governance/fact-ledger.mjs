@@ -588,7 +588,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
               ok = !hasFailSection && !zeroTests && (Boolean(passedSummary && Number(passedSummary[1]) > 0 && passedSummary[1] === passedSummary[2]) || /\b\[PASS\b/.test(out));
             }
             if (loaded.host !== "antigravity" || tn !== "run_command" || failed || ec !== null) applyShell(cmd, kind, ok ? "pass" : "fail", ev.stepIndex, sk, pk);
-          }
+          } else if (ev.monitor) applyShell(cmd, kind, "running", ev.stepIndex, sk, pk);
         }
       } else if (VERIFICATION_TOOL_NAMES.has(tn)) {
         base.lastGateStepIndex = ev.stepIndex;

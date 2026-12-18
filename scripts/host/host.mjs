@@ -325,7 +325,7 @@ export function parseClaudeTranscript(transcriptPath) {
         const args = name === "invoke_subagent" ? { TypeName: inp.subagent_type ?? inp.TypeName ?? "", Role: inp.description ?? inp.Role ?? "", Prompt: inp.prompt ?? inp.Prompt ?? "" }
           : (name === "run_command" ? { ...inp, CommandLine: inp.command ?? inp.CommandLine ?? "" } : { ...inp, ...(inp.file_path || inp.notebook_path ? { Path: inp.file_path ?? inp.notebook_path } : {}) });
         const call = { id: b.id, name, args };
-        calls.set(b.id, { call, uuid: row.uuid });
+        calls.set(b.id, { call, uuid: row.uuid, monitor: b.name === "Monitor" });
         toolCalls.push(call);
       }
       const u = row.message.usage;
@@ -342,10 +342,12 @@ export function parseClaudeTranscript(transcriptPath) {
         const isAsync = m.call.name === "invoke_subagent" && !failed && (tur?.isAsync === true || tur?.status === "async_launched");
         if (m.call.name === "invoke_subagent" && asyncId && tur?.status !== "completed") asyncSub.set(asyncId, m.call.id);
         const bgId = typeof tur?.backgroundTaskId === "string" ? tur.backgroundTaskId : "";
-        const isBg = m.call.name === "run_command" && !failed && (m.call.args?.run_in_background === true || Boolean(bgId));
+        const isBg = m.call.name === "run_command" && !failed && !m.monitor && (m.call.args?.run_in_background === true || Boolean(bgId));
         if (isBg) { bgShell.add(m.call.id); if (bgId) bgById.set(bgId, m.call.id); }
         if (m.call.name === "invoke_subagent" && !isAsync) out = stripTrailer(out);
-        events.push({ type: "TOOL_RESULT", stepIndex, toolUseId: m.call.id, toolName: m.call.name, status: failed ? "ERROR" : (isBg || isAsync ? "RUNNING" : "DONE"), content: out.slice(0, 16_000), ...(failed && /denied|blocked|reject|차단|거부/i.test(out) ? { error: "tool call denied by pre-tool hook" } : {}) });
+        // Monitor는 명령을 배경에서 감시만 시작하고 결과에는 작업 번호만 남긴다. 끝났다는 알림도 종료 코드를 싣지 않으므로 늘 실행 중으로 둔다.
+        const watch = m.monitor && !failed;
+        events.push({ type: "TOOL_RESULT", stepIndex, toolUseId: m.call.id, toolName: m.call.name, status: failed ? "ERROR" : (isBg || isAsync || watch ? "RUNNING" : "DONE"), ...(watch ? { monitor: true } : {}), content: out.slice(0, 16_000), ...(failed && /denied|blocked|reject|차단|거부/i.test(out) ? { error: "tool call denied by pre-tool hook" } : {}) });
       }
     } else if (row.origin?.kind === "task-notification" && typeof content === "string") {
       if (!hasHeader) continue;

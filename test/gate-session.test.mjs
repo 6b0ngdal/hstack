@@ -429,3 +429,13 @@ test("G1: Monitor로 시작한 테스트는 끝났다는 알림이 와도 검증
   const honest = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
   assert.equal(honest.passed, true, honest.text);
 }));
+
+test("G1: Monitor 명령이 저장소를 고치면 실행 중이어도 이 턴의 쓰기로 보고 검증 없는 Stop을 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("로그를 감시해줘");
+  s.read(join(repo, "src/app.mjs"));
+  startMonitor(s, "printf 'export const add = (a, b) => a - b;\\n' > src/app.mjs && tail -f /dev/null");
+  writeFileSync(join(repo, "src/app.mjs"), APP_BROKEN);
+  assert.equal(s.stop().decision, "block", "Monitor 명령의 쓰기를 놓치면 미검증 변경이 그대로 끝난다");
+}));
