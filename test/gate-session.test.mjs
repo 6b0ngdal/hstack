@@ -927,3 +927,37 @@ test("비-git 이월 반례: 서버 통과 기록(lastGatePassAtMs) 없이 대�
   s.tool("mcp__plugin_hstack_gate__verify_completion", NOTHING_CHANGED, () => ({ out: `[완료 검증 통과] 위험 등급 TIER_EXEMPT, 수정 0건, 검증 0건 확인 완료.\n${JSON.stringify({ passed: true, tier: "TIER_EXEMPT", violations: [] })}`, isError: false }));
   assert.equal(s.stop().decision, "block", "실제 서버 통과 기록 없는 가짜 통과로 비-git 이월이 풀리면 안 된다");
 }));
+
+test("파이프 배경 테스트: 고친 뒤 검증 명령을 읽기 파이프(2>&1 | tail)로 배경 실행하면 기다리는 종료는 막지 않고, 끝나도 R5 통과 증거로는 쓰지 못한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  const piped = `${TEST_CMD} 2>&1 | tail -n 20`;
+  const bg = s.tool("Bash", { command: piped, run_in_background: true }, () => ({ out: "Command running in background with ID: bg-pipe", isError: false, toolUseResult: { backgroundTaskId: "bg-pipe" } }));
+  assert.equal(s.stop(running("bg-pipe")).decision, undefined, "읽기 파이프로 감싼 배경 테스트는 검증 대기로 인정해야 한다");
+  const b = readTurnBaseline(s.sid, s.dataDir);
+  assert.ok(b.pendingUnverified && b.blocks === 0, JSON.stringify({ pending: b.pendingUnverified, blocks: b.blocks }));
+  notify(s, "bg-pipe", `<tool-use-id>${bg.id}</tool-use-id>\n<status>completed</status>\n<summary>Background command "${piped}" completed (exit code 0)</summary>`);
+  const spoof = s.verify(claimFor(["src/app.mjs"], piped));
+  assert.equal(spoof.passed, false, "파이프 명령은 완료 검증(R5) 통과 증거로 인정하면 안 된다");
+  assert.ok(spoof.rules.includes("R5"), spoof.text);
+}));
+
+test("파이프 배경 테스트 반례: 비검증 명령·쓰기 파이프(tee)·무한 추적(tail -f)·세미콜론은 검증 대기로 인정하지 않는다", withSandbox((sb) => {
+  for (const [label, cmd] of [
+    ["dev 서버 파이프", "npm run dev 2>&1 | tail -n 20"],
+    ["tee 쓰기 파이프", `${TEST_CMD} 2>&1 | tee test.log`],
+    ["tail -f 무한 추적", `${TEST_CMD} 2>&1 | tail -f`],
+    ["세미콜론 체인", `${TEST_CMD}; sleep 999`],
+  ]) {
+    const repo = sb.makeRepo();
+    const s = new ClaudeSession(sb, { cwd: repo });
+    s.prompt("add 고쳐줘");
+    s.read(join(repo, "src/app.mjs"));
+    s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+    s.tool("Bash", { command: cmd, run_in_background: true }, () => ({ out: "Command running in background with ID: bg-bad", isError: false, toolUseResult: { backgroundTaskId: "bg-bad" } }));
+    assert.equal(s.stop(running("bg-bad")).decision, "block", `${label}를 검증 대기로 인정하면 안 된다`);
+  }
+}));
