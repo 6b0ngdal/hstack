@@ -58,7 +58,7 @@ function walkFiles(root, dir = root, out = []) {
 export function runDeclarativeRules(repoRoot, rulesOverride = null) {
   const root = resolve(repoRoot);
   if (hasUnsafePathSymlink(root)) return { passed: false, totalRules: 0, violations: [{ ruleId: "symlink", file: root, message: "심볼릭 링크 저장소 금지" }] };
-  const rules = [];
+  const rules = [], violations = [];
   if (Array.isArray(rulesOverride)) {
     rules.push(...rulesOverride);
   } else {
@@ -67,12 +67,12 @@ export function runDeclarativeRules(repoRoot, rulesOverride = null) {
       for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         if (!e.isFile() || !e.name.endsWith(".json") || e.isSymbolicLink()) continue;
         const parsed = readJsonSafe(join(dir, e.name), null);
-        if (parsed) rules.push(parsed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) rules.push(parsed);
+        else violations.push({ ruleId: e.name.replace(/\.json$/, ""), file: `${RULES_REL_DIR}/${e.name}`, message: "규칙 파일을 JSON 객체로 읽을 수 없습니다." });
       }
     }
   }
   const allFiles = rules.length ? walkFiles(root) : [];
-  const violations = [];
   for (const rule of rules) {
     const check = validateDeclarativeRule(rule);
     if (!check.valid) { violations.push({ ruleId: String(rule?.id ?? "unknown"), file: RULES_REL_DIR, message: check.reason }); continue; }
