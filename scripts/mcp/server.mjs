@@ -153,17 +153,18 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   return { curTop, fpUnavail, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines };
 }
 function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = [], transcriptPath = "", curTop = null, curCwd = null, curLedger = null, claimedModRaw = [], dataDir }) {
-  const claimBase = curTop || curCwd || process.cwd();
+  // 상대 경로 주장은 세션 작업 폴더 기준과 저장소 기준 해석을 모두 소유 후보로 본다(소유를 넓히는 쪽이 보수적이다).
+  const claimBases = [...new Set([curCwd, curTop].filter(Boolean))];
+  if (!claimBases.length) claimBases.push(process.cwd());
   const inRepoClaimed = (repoTop) => {
     if (!repoTop) return [];
-    return (Array.isArray(claimedModRaw) ? claimedModRaw : [])
-      .map((f) => {
+    return [...new Set((Array.isArray(claimedModRaw) ? claimedModRaw : [])
+      .flatMap((f) => {
         const s = String(f ?? "").trim();
-        if (!s) return "";
-        const abs = isAbsolute(s) ? s : resolve(claimBase, s);
-        return normalizeRelPath(abs, repoTop);
+        if (!s) return [];
+        return (isAbsolute(s) ? [s] : claimBases.map((b) => resolve(b, s))).map((abs) => normalizeRelPath(abs, repoTop));
       })
-      .filter((r) => r && !isAbsolute(r) && !r.startsWith("/") && r !== ".." && !r.startsWith("../"));
+      .filter((r) => r && !isAbsolute(r) && !r.startsWith("/") && r !== ".." && !r.startsWith("../")))];
   };
   const repoLedgerCache = new Map();
   const ledgerForExtraRepo = (repoTop) => {
@@ -280,7 +281,7 @@ export function createMcpServerHandler(defaults = {}) {
       const effGit = untouchedCurRepo
         ? (gitLedger?.available ? { ...gitLedger, modifiedFiles: [], untrackedFiles: [], allDirtyFiles: [], diffStatLines: 0 } : gitLedger)
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
-      const decision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra });
+      const decision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd });
       const workerDefer = !decision.passed && isWorker && decision.violations.length > 0 && decision.violations.every((v) => v.rule === "R9");
       let finalDecision = decision;
       if (decision.passed || workerDefer) {
@@ -627,7 +628,7 @@ function runCliVerify(argv) {
     ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir }).filteredExtraUnrec
     : extraUnrec;
   const extraVs = cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : [];
-  const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra });
+  const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra, cwd: rCwd });
   const vs = [...(decision.violations ?? []), ...extraVs, ...(nativeFail ? [{ rule: nativeFail.rule || "R7", message: formatNativeFailureMessage(nativeFail) }] : [])];
   const ok = decision.passed && !extraVs.length && !fpUnavail && !nativeFail;
   const defer = !ok && !extraVs.length && !fpUnavail && !nativeFail && isWorker && vs.length > 0 && vs.every((v) => v.rule === "R9");

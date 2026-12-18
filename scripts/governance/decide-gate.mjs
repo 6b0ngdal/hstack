@@ -1,5 +1,5 @@
 // 계층 2 거버넌스: 위험도 분류기, 파괴적 편집 탐지기, 완료 검증 게이트(R1~R9), 네이티브 영수증 결합
-import { posix } from "node:path";
+import { isAbsolute, posix, resolve } from "node:path";
 import { DEFAULT_CONFIG, DEFAULT_SENSITIVE_PATTERNS, isExemptDocOrAssetPath, isSafeCustomRegex, MARKERS, RISK_REASON_LABELS } from "./constants.mjs";
 import { normalizeRelPath } from "../core/io.mjs";
 import { classifyCommand, splitShellSegments, stripLeadingEnv, tokenizeShellSegment } from "./fact-ledger.mjs";
@@ -62,14 +62,22 @@ function cmdKeys(cmd) {
 }
 const matchesVerify = (claimed, exec) => { const ek = cmdKeys(exec), ck = cmdKeys(claimed); return ck.length > 0 && (ck.every((k) => ek.includes(k)) || ek.includes(normCmd(claimed))); };
 
-export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null } = {}) {
+// 주장 경로의 상대 경로는 세션 작업 폴더 기준으로 먼저 풀고, 그 해석이 실제 기록에 없고 저장소 기준 해석이 있으면 저장소 기준으로 돌아간다.
+export function resolveClaimedPath(file, { root, cwd = null, known = new Set() } = {}) {
+  const s = String(file ?? "").trim(), rootRel = normalizeRelPath(s, root);
+  if (!s || isAbsolute(s) || !cwd || resolve(cwd) === resolve(root)) return rootRel;
+  const cwdRel = normalizeRelPath(resolve(cwd, s), root);
+  return known.has(cwdRel) || !known.has(rootRel) ? cwdRel : rootRel;
+}
+export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null } = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }, root = gitLedger?.gitRoot || ledger?.cwd || process.cwd();
   const normList = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((f) => normalizeRelPath(f, root)).filter(Boolean))];
-  const claimedMod = normList(claim.modified_files), claimedIns = normList(claim.inspected_files);
   const runs = Array.isArray(claim.verification_runs) ? claim.verification_runs : [];
   const ledgerMod = normList(ledger?.modifiedFiles ?? []), baseNonEx = normList(baselineChangedFiles).filter((f) => !isExemptDocOrAssetPath(f));
   const actualMod = normList([...ledgerMod, ...(gitLedger?.allDirtyFiles ?? []), ...baselineChangedFiles]);
   const actualIns = normList(ledger?.inspectedFiles ?? []);
+  const claimList = (arr, known) => [...new Set((Array.isArray(arr) ? arr : []).map((f) => resolveClaimedPath(f, { root, cwd: cwd ?? ledger?.cwd ?? null, known })).filter(Boolean))];
+  const claimedMod = claimList(claim.modified_files, new Set(actualMod)), claimedIns = claimList(claim.inspected_files, new Set([...actualIns, ...actualMod]));
   const actualVerify = ledger?.verificationCommands ?? [], actualFail = ledger?.failedVerifyCommands ?? [];
   const violations = [], add = (rule, message) => violations.push({ rule, message });
 
