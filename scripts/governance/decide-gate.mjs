@@ -88,15 +88,16 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const foreign = new Set(normList(foreignFiles)), notForeign = (f) => !foreign.has(f);
   const reqMod = [...new Set([...ledgerMod, ...[...baseNonEx, ...(fingerprintUnavailable ? normList(gitLedger?.allDirtyFiles ?? []).filter((f) => !isExemptDocOrAssetPath(f)) : [])].filter(notForeign)])];
   const unrep = reqMod.filter((f) => !claimedMod.includes(f));
+  const claimedNonEx = claimedMod.filter((f) => !isExemptDocOrAssetPath(f));
   if (unrep.length) add("R2", `실제 수정된 파일이 modified_files에서 누락되었습니다: ${unrep.slice(0, 8).join(", ")}`);
   else if (fingerprintUnavailable && ledger?.available && ledger.lastWriteStepIndex >= 0 && !claimedMod.length) add("R2", "셸 변경 명령이 실행되었으나 modified_files가 비어 있습니다.");
-  else if (carriedUnverifiedWrite && !claimedMod.length) add("R2", "이전 턴에서 이어진 미검증 변경이 있으나 modified_files가 비어 있습니다.");
+  else if (carriedUnverifiedWrite && !claimedNonEx.length) add("R2", "이전 턴에서 이어진 미검증 변경이 있으나 비면제 수정 파일이 modified_files에 없습니다.");
   if ((ledger?.available || gitLedger?.available) && !(carriedUnverifiedWrite && !baseNonEx.length && !ledgerMod.length)) {
     const fab = claimedMod.filter((f) => !actualMod.includes(f));
     if (fab.length) add("R3", `실제 변경 기록에 없는 파일이 modified_files에 포함되었습니다: ${fab.slice(0, 8).join(", ")}`);
   }
   const nonExMod = [...new Set([...reqMod, ...claimedMod])].filter((f) => !isExemptDocOrAssetPath(f));
-  if (nonExMod.length && !claimedIns.length && !ledger?.turnWorkerCompleted) add("R4", "코드 수정 근거로 직접 열람한 파일을 inspected_files에 기재해야 합니다.");
+  if ((nonExMod.length || carriedUnverifiedWrite) && !claimedIns.length && !ledger?.turnWorkerCompleted) add("R4", "코드 수정 근거로 직접 열람한 파일을 inspected_files에 기재해야 합니다.");
   if (ledger?.available && !ledger?.turnWorkerCompleted && claimedIns.length) {
     const unins = claimedIns.filter((f) => !actualIns.includes(f) && !actualMod.includes(f));
     if (unins.length) add("R4", `inspected_files에 실제 열람 기록이 없는 파일이 포함되었습니다: ${unins.slice(0, 5).join(", ")}`);
@@ -135,7 +136,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   if (runs.some((r) => r?.outcome === "fail" && !isRedRun(r))) add("R7", "실패(fail) 상태인 검증 항목이 남아 있습니다.");
   const passCmds = runs.filter((r) => r?.outcome === "pass" && String(r.command ?? "").trim()).map((r) => String(r.command).trim());
   if (testInfra?.detected && passCmds.length && passCmds.every(isSyntaxOnlyVerifyChain)) add("R8", `테스트 인프라 감지됨: 단순 구문 검사(${passCmds.join(", ")}) 대신 실제 테스트를 실행하세요.`);
-  if (nonExMod.length && !hasPass && !hasRed && hasNa && testInfra?.detected) add("R8", `테스트 인프라(${testInfra.runners.join(", ")})가 감지되었습니다. 실제 검증을 실행하세요.`);
+  if ((nonExMod.length || carriedUnverifiedWrite) && !hasPass && !hasRed && hasNa && testInfra?.detected) add("R8", `테스트 인프라(${testInfra.runners.join(", ")})가 감지되었습니다. 실제 검증을 실행하세요.`);
   const risk = classifyRisk({ modifiedFiles: nonExMod, diffStatLines: gitLedger?.diffStatLines ?? 0, customSensitivePatterns: cfg.sensitivePaths, destructiveSignals: ledger?.destructiveSignals ?? [] });
   const needAudit = cfg.auditMode === "always" || (cfg.auditMode !== "off" && (risk.tier === "TIER_0" || risk.tier === "TIER_1"));
   if (needAudit && nonExMod.length && ledger?.available) {

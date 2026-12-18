@@ -176,7 +176,8 @@ export function handleStop(rawInput, opts = {}) {
       if (baseline.isGitRepo && !bt) failedTops.add(baseline.cwdTop || baseline.top || input.cwd);
       else if (!baseline.isGitRepo && !failedTops.size) {
         nonGitReason = ledgerUnverifiedReason();
-        if (!nonGitReason && baseline.carried) {
+        const nonGitCarriedCleared = (baseline.lastGatePassAtMs ?? 0) > 0 && (baseline.lastGatePassAtMs ?? 0) >= sessionWritesIn(baseline).lastAtMs;
+        if (!nonGitReason && baseline.carried && !nonGitCarriedCleared) {
           nonGitReason = "[완료 검증 누락] 이전 턴에서 이어진 미검증 변경이 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 기록이 없습니다. 검증 명령을 실행하고 완료 검증을 통과한 뒤 응답을 마무리하세요.";
         }
         if (!nonGitReason) return null;

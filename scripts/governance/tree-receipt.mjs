@@ -261,7 +261,9 @@ export function recordTurnGateOutcome(cid, outcome = {}, dataDir = defaultDataDi
       const r = readJsonSafe(p, null);
       if (!r) return false;
       const passAtMs = outcome.passed ? Math.max(Date.now(), sessionWritesIn(r).lastAtMs) : undefined;
-      writeJsonAtomic(p, { ...r, ...(outcome.passed ? { lastGatePassAtMs: passAtMs } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
+      const isNonGit = !r.top && !Object.keys(r.trees ?? {}).length && !(r.failedTrees?.length);
+      const clearNonGitCarried = outcome.passed && isNonGit ? { pendingUnverified: false, carried: false } : {};
+      writeJsonAtomic(p, { ...r, ...clearNonGitCarried, ...(outcome.passed ? { lastGatePassAtMs: passAtMs } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
       return true;
     });
   } catch { return false; }

@@ -205,21 +205,20 @@ export function classifyCommand(cmd) {
   return segs.every(isReadOnlyPart) ? "readonly" : "mutation";
 }
 // Stop의 배경 검증 대기 판정 전용(R5 완료 증거와 별개): 안전한 검증 명령 뒤에 읽기 전용 파이프(tail·head·grep 등)가 붙은 경우만 대기로 인정한다.
-function isSafePipeFilterPart(part) {
-  if (!isReadOnlyPart(part) || segHazard(part)) return false;
+function isTailFollowPart(part) {
   const toks = tokenizeShellSegment(stripLeadingEnv(part) || part);
-  if (!toks.length) return false;
-  if (basename(toks[0]) === "tail") {
-    for (const t of toks.slice(1)) {
-      if (t === "--") break;
-      if (/^--(?:follow(?:=.*)?|retry)$/.test(t) || /^-[a-zA-Z]*[fF]/.test(t)) return false;
-    }
+  if (!toks.length || basename(toks[0]) !== "tail") return false;
+  for (const t of toks.slice(1)) {
+    if (t === "--") break;
+    if (/^--(?:follow(?:=.*)?|retry)$/.test(t) || /^-[a-zA-Z]*[fF]/.test(t)) return true;
   }
-  return true;
+  return false;
+}
+function isSafePipeFilterPart(part) {
+  return isReadOnlyPart(part) && !segHazard(part) && !isTailFollowPart(part);
 }
 export function isPendingVerifyCommand(cmd) {
   if (typeof cmd !== "string" || !cmd.trim()) return false;
-  if (classifyCommand(cmd) === "verification") return true;
   const cleaned = cmd.trim().replace(SAFE_REDIR_RE, " ").trim();
   if (!cleaned) return false;
   const chains = [];
@@ -253,7 +252,7 @@ export function isPendingVerifyCommand(cmd) {
   chains.push(curPipe);
   let hasVerify = false;
   for (const pipe of chains) {
-    if (pipe.some(segHazard)) return false;
+    if (pipe.some((s) => segHazard(s) || isTailFollowPart(s))) return false;
     const head = pipe[0];
     const headClean = stripLeadingEnv(tokenizeShellSegment(head).join(" ") || head);
     const headIsVerify = isVerifyPart(head) && !VERIFY_WRITE_RE.test(headClean);
