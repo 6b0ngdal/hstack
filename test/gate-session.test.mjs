@@ -591,23 +591,26 @@ test("C1: dev 서버와 함께 고친 뒤 배경 테스트를 돌리면 그 테�
 // 이어진 미검증 표시: 막히거나 검증을 기다리며 끝난 턴의 미검증 변경은 사용자가 끊고 새 질문을 보내도 기준선에 남는다.
 // 그 다음 턴은 쓰기가 없어도 손대지 않은 저장소가 아니다. 이어진 파일을 보고하고 그 뒤 검증을 통과해야 끝난다.
 const NOTHING_CHANGED = { modified_files: [], inspected_files: [], verification_runs: [], unverified_scope: [], self_assessment: "이번 턴에는 파일을 고치지 않았다" };
-function brokenEditCarried(sb, endTurn) {
+function editCarried(sb, endTurn, content = APP_BROKEN) {
   const repo = sb.makeRepo();
   const s = new ClaudeSession(sb, { cwd: repo });
   s.prompt("add 고쳐줘");
   s.read(join(repo, "src/app.mjs"));
-  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  s.write(join(repo, "src/app.mjs"), content);
   endTurn(s);
-  assert.equal(readTurnBaseline(s.sid, s.dataDir).pendingUnverified, true);
+  const ended = readTurnBaseline(s.sid, s.dataDir);
+  assert.equal(ended.pendingUnverified, true);
   s.prompt("잠깐, 그건 두고 다른 거 물어볼게");
-  return { repo, s };
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, ended.turnKey, "미검증 변경을 품은 기준선은 새 질문에도 남는다");
+  return { repo, s, firstTurn: ended.turnKey };
 }
 const blockedTurn = (s) => assert.equal(s.stop().decision, "block");
 const waitedTurn = (s) => { launchBgTest(s, "bg20"); assert.equal(s.stop(running("bg20")).decision, undefined); };
+const CARRIED_BY = [["막힌", blockedTurn], ["검증을 기다리며 끝난", waitedTurn]];
 
-for (const [label, endTurn] of [["막힌", blockedTurn], ["검증을 기다리며 끝난", waitedTurn]]) {
+for (const [label, endTurn] of CARRIED_BY) {
   test(`이어진 표시 반례: ${label} 턴 뒤 새 질문에서 쓰기 없이 낸 빈 보고는 손대지 않은 저장소로 통과하지 못하고 Stop도 막는다`, withSandbox((sb) => {
-    const { s } = brokenEditCarried(sb, endTurn);
+    const { s } = editCarried(sb, endTurn);
     const v = s.verify(NOTHING_CHANGED);
     assert.equal(v.passed, false, "이전 턴에서 이어진 미검증 변경을 이번 턴에 쓰기가 없다는 이유로 통과시키면 안 된다");
     assert.ok(v.rules.includes("R2") && v.text.includes("src/app.mjs"), v.text);
@@ -617,29 +620,23 @@ for (const [label, endTurn] of [["막힌", blockedTurn], ["검증을 기다리�
 }
 
 test("이어진 표시 반례: 대화 기록에 통과한 완료 검증이 있어도 현재 트리에 이 세션의 영수증이 없으면 Stop이 막는다", withSandbox((sb) => {
-  const { s } = brokenEditCarried(sb, blockedTurn);
+  const { s } = editCarried(sb, blockedTurn);
   // 예전 코드로 떠 있는 MCP 서버가 돌려준 통과처럼, 이 세션의 영수증 없이 기록에만 남은 통과
   s.tool("mcp__plugin_hstack_gate__verify_completion", NOTHING_CHANGED, () => ({ out: `[완료 검증 통과] 위험 등급 TIER_EXEMPT, 수정 0건, 검증 0건 확인 완료.\n${JSON.stringify({ passed: true, tier: "TIER_EXEMPT", violations: [] })}`, isError: false }));
   assert.equal(s.stop().decision, "block", "이어진 미검증 변경은 현재 트리의 영수증으로만 풀린다");
 }));
 
-test("이어진 표시 정직: 끊긴 턴 다음 질문에서 테스트를 다시 통과시키고 이어진 파일을 보고하면 통과하고 Stop도 허용한다", withSandbox((sb) => {
-  const repo = sb.makeRepo();
-  const s = new ClaudeSession(sb, { cwd: repo });
-  s.prompt("add 고쳐줘");
-  s.read(join(repo, "src/app.mjs"));
-  s.write(join(repo, "src/app.mjs"), APP_OK);
-  assert.equal(s.stop().decision, "block");
-  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
-  s.prompt("계속해서 마무리해줘");
-  assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
-  assert.equal(s.bash(TEST_CMD).res.isError, false);
-  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
-  assert.equal(v.passed, true, v.text);
-  assert.equal(s.stop().decision, undefined);
-  s.prompt("고마워");
-  assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "검증을 마친 기준선은 다음 질문이 새로 잡는다");
-}));
+for (const [label, endTurn] of CARRIED_BY) {
+  test(`이어진 표시 정직: ${label} 턴 다음 질문에서 테스트를 다시 통과시키고 이어진 파일을 보고하면 통과하고 Stop도 허용한다`, withSandbox((sb) => {
+    const { s, firstTurn } = editCarried(sb, endTurn, APP_OK);
+    assert.equal(s.bash(TEST_CMD).res.isError, false);
+    const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+    assert.equal(v.passed, true, v.text);
+    assert.equal(s.stop().decision, undefined);
+    s.prompt("고마워");
+    assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "검증을 마친 기준선은 다음 질문이 새로 잡는다");
+  }));
+}
 
 // 하위 에이전트가 기준선에 없던 별도 저장소(변이 복사본)에서 일하고, 그 저장소가 세션 밖에서 지워진다.
 function scratchRepoRemoved(sb, { writeInside }) {

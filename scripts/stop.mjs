@@ -12,7 +12,7 @@ import { resetSessionFieldIfPresent, updateSessionState } from "./governance/han
 import {
   clearTurnBaseline, computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffTreesChangedFiles,
   filterGitIgnoredFiles, findUnverifiedIgnoredWrites, hasConcurrentRepoBaseline, hasTreeReceipt, hasWorkerTreeReceipt,
-  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead, sessionWritesIn, setTurnBaselinePending,
+  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead, SESSION_CHANGE, sessionChangeState, sessionWritesIn, setTurnBaselinePending,
 } from "./governance/tree-receipt.mjs";
 import { listUnnotifiedFinishedRuns, markNotified } from "./ulw/control.mjs";
 
@@ -148,15 +148,25 @@ export function handleStop(rawInput, opts = {}) {
       if (wl?.available && !wl.hasNonExemptWrite && wl.lastWriteStepIndex < 0) return null;
     }
     const turnLedger = input.transcriptPath ? getLedger() : null;
-    const sideRepo = (top) => sessionWritesIn(baseline, top).sideAtMs > 0;
-    // 이전 턴에서 미검증 변경을 남긴 채 이어진 기준선이면 이번 턴에 쓰기가 없어도 무변경 지름길을 쓰지 않는다.
-    const carried = baseline.pendingUnverified;
-    if (!isWorker && turnLedger?.available) {
-      // 본 대화창이 마지막 쓰기 이후 이미 완료 검증 게이트를 통과했다면 타 세션의 후속 편집으로 중복 재차단하지 않음
-      if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex && baseline.lastGatePassAtMs >= sideAtMs) return null;
-      // 본 대화창이 읽기·조회 도구만 실행하고 쓰기는 0건이면 타 세션의 cwd 변경에 오염되지 않고 즉시 통과
-      if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs && !carried) return null;
-    }
+    const cwdGitTop = resolveGitRootFast(input.cwd);
+    const repoStates = new Map();
+    const repoState = (top) => {
+      if (!repoStates.has(top)) {
+        const meta = resolveGitPathsAndHead(top);
+        repoStates.set(top, { meta, tree: computeWorktreeFingerprint(top, dataDir, meta ? { scopeKey: key, gitPaths: meta } : { scopeKey: key }) });
+      }
+      return repoStates.get(top);
+    };
+    // 세션 전체를 볼 때 이어진 표시는 작업 폴더 저장소의 현재 트리 영수증으로만 덮인다. 완료 검증이 영수증을 쓰는 트리가 그것이다.
+    const changeIn = (ledger, repoTop = null) => sessionChangeState({
+      key, ledger, baseline, repoTop, dataDir,
+      currentTree: () => { const top = repoTop ?? cwdGitTop; return top ? repoState(top).tree : null; },
+    });
+    const sessionChange = !isWorker && turnLedger?.available ? changeIn(turnLedger) : SESSION_CHANGE.UNVERIFIED;
+    // 마지막 쓰기 뒤 게이트를 통과했으면 다른 세션의 후속 편집으로 다시 막지 않는다.
+    if (sessionChange === SESSION_CHANGE.VERIFIED) return null;
+    // 읽기·조회 도구만 쓴 턴은 다른 세션의 변경에 물들지 않고 통과한다.
+    if (sessionChange === SESSION_CHANGE.UNTOUCHED && turnLedger.hasToolActivity) return null;
     if (!baseline.exists) return null;
     const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
     const failedTops = new Set((baseline.failedTrees ?? []).filter((t) => typeof t === "string" && t));
@@ -169,13 +179,11 @@ export function handleStop(rawInput, opts = {}) {
         if (!nonGitReason) return null;
       } else if (bt) repoEntries.push([input.cwd, bt]);
     }
-    if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs && !carried
-      && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
+    if (sessionChange === SESSION_CHANGE.UNTOUCHED && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
       return null;
     }
     let unverified = nonGitReason ? "NON_GIT_UNVERIFIED" : null;
     let fpUnavail = failedTops.size > 0;
-    const cwdGitTop = resolveGitRootFast(input.cwd);
     const repoLedgerCache = new Map();
     const ledgerForRepo = (repoTop) => {
       if (!turnLedger?.available || !input.transcriptPath) return null;
@@ -194,13 +202,12 @@ export function handleStop(rawInput, opts = {}) {
         break;
       }
       const rl = ledgerForRepo(repoTop);
-      if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop) && !carried
+      if (!isWorker && changeIn(rl, repoTop) === SESSION_CHANGE.UNTOUCHED
         && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
         continue;
       }
       inspectedOwnedRepo = true;
-      const meta = resolveGitPathsAndHead(repoTop);
-      const repoTree = computeWorktreeFingerprint(repoTop, dataDir, meta ? { scopeKey: key, gitPaths: meta } : { scopeKey: key });
+      const { meta, tree: repoTree } = repoState(repoTop);
       if (!repoTree) { fpUnavail = true; failedTops.add(repoTop); continue; }
       if (accepted(repoTree)) continue;
       if (repoTree === baseTree) {

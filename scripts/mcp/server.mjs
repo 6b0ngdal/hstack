@@ -28,7 +28,8 @@ import { assertSafeId } from "../ulw/worktree.mjs";
 import {
   computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffStatLinesForTrees, diffTreesChangedFiles,
   findUnverifiedIgnoredWrites, foreignSessionFiles, hasTreeReceipt, markIgnoredWritesVerified, readLatestVerifyTree, readTurnBaseline,
-  readVerifyTree, recordTurnGateOutcome, recordVerifiedWrites, resolveGitPathsAndHead, runStorageGc, sessionWritesIn, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
+  readVerifyTree, recordTurnGateOutcome, recordVerifiedWrites, resolveGitPathsAndHead, runStorageGc, SESSION_CHANGE, sessionChangeState, sessionWritesIn,
+  writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
 } from "../governance/tree-receipt.mjs";
 
 const SERVER_INFO = { name: "hstack-gate", version: "0.1.1" };
@@ -179,11 +180,9 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
     if (!repoLedgerCache.has(repoTop)) repoLedgerCache.set(repoTop, readTurnLedger(transcriptPath, repoTop, { dataDir }));
     return repoLedgerCache.get(repoTop);
   };
-  const activeExtraRepos = extraRepos.filter((r) => {
-    const rl = ledgerForExtraRepo(r.repoTop);
-    if (!rl?.available) return true;
-    return Boolean(rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(r.repoTop).length > 0 || sessionWritesIn(baseline, r.repoTop).sideAtMs > 0);
-  });
+  // 이 세션의 변경이 남았거나(Stop과 같은 판정) 보고에 그 저장소 파일을 적었으면 그 저장소의 현재 트리는 이 세션의 몫이다.
+  const ownsRepo = (repoTop) => sessionChangeState({ ledger: ledgerForExtraRepo(repoTop), baseline, repoTop, dataDir }) !== SESSION_CHANGE.UNTOUCHED || inRepoClaimed(repoTop).length > 0;
+  const activeExtraRepos = extraRepos.filter((r) => ownsRepo(r.repoTop));
   const activeExtraTops = new Set(activeExtraRepos.map((r) => r.repoTop));
   const extraIgnPaths = new Set((extraIgn ?? []).map((e) => e.absPath));
   const filteredExtraUnrec = extraUnrec.filter((p) => {
@@ -195,7 +194,7 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
   });
   // 기준선에 기록된 다른 저장소에 마지막으로 쓴 단계: 검증·감사가 낡았는지 볼 때 이 저장소의 쓰기와 함께 센다.
   const extraRepoWriteStepIndex = Math.max(-1, ...activeExtraRepos.map((r) => ledgerForExtraRepo(r.repoTop)?.lastInRepoWriteStepIndex ?? -1));
-  return { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex };
+  return { inRepoClaimed, ledgerForExtraRepo, ownsRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex };
 }
 export async function delegateFreshRpc(msg, { host = "" } = {}) {
   try {
@@ -243,23 +242,15 @@ export function createMcpServerHandler(defaults = {}) {
       const isWorker = ctx.host === HOSTS.ANTIGRAVITY && Boolean(baseKey && ctx.conversationId && ctx.conversationId !== baseKey);
       const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, missingTops, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
       const claimedModRaw = Array.isArray(args?.modified_files) ? args.modified_files : [];
-      const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex } = filterOwnedExtraRepos({
+      const { inRepoClaimed, ledgerForExtraRepo, ownsRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex } = filterOwnedExtraRepos({
         extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir, baseline,
       });
       const activeExtraTopSet = new Set(activeExtraRepos.map((r) => r.repoTop));
-      const ownedExtraFailed = (extraFailedTops ?? []).some((ft) => {
-        if (activeExtraTopSet.has(ft)) return true;
-        if (!existsSync(ft)) return false;
-        const rl = ledgerForExtraRepo(ft);
-        return Boolean(!rl?.available || rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(ft).length > 0 || sessionWritesIn(baseline, ft).sideAtMs > 0);
-      });
+      const ownedExtraFailed = (extraFailedTops ?? []).some((ft) => activeExtraTopSet.has(ft) || (existsSync(ft) && ownsRepo(ft)));
       const fpUnavail = Boolean(curFpUnavail || ownedExtraFailed);
       const curClaimedInRepo = inRepoClaimed(curTop);
-      // 하위 에이전트·작업원이 이 저장소에 쓴 기록이 있으면 부모 대화 기록에 쓰기가 없어도 손대지 않은 저장소가 아니다.
-      const untouchedCurRepo = Boolean(
-        ledger?.available && curTop && !ledger.hasInRepoNonExemptWrite && ledger.lastInRepoWriteStepIndex < 0 && curClaimedInRepo.length === 0 && localIgn.length === 0
-        && sessionWritesIn(baseline, curTop).sideAtMs === 0,
-      );
+      // 하위 에이전트의 쓰기 기록이나 이전 턴에서 이어진 미검증 표시가 있으면 이번 턴 대화 기록에 쓰기가 없어도 손대지 않은 저장소가 아니다.
+      const untouchedCurRepo = Boolean(curTop) && !ownsRepo(curTop) && localIgn.length === 0;
       const preVKeys = [...new Set([ledger?.lastFailedVerifyKey, ledger?.lastFailedPlannerVerifyKey, ledger?.lastPassVerifyKey, ledger?.lastPassPlannerVerifyKey, ledger?.lastVerifyKey].filter(Boolean))];
       const preLastFail = (ledger?.lastFailedVerifyStepIndex ?? -1) >= 0 && (ledger?.lastFailedVerifyStepIndex ?? -1) >= (ledger?.lastVerifyStepIndex ?? -1);
       const preHasPassExec = Boolean(ledger?.available && (ledger.verificationCommands?.length ?? 0) > 0 && !preLastFail);

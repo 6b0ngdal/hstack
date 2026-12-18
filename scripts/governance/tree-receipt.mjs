@@ -211,8 +211,12 @@ export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turn
     return withFileLock(baseLock(cid, dataDir), () => {
       const cur = readTurnBaseline(cid, dataDir);
       if (!force && cur.exists && cur.turnKey !== null && turnKey !== null && cur.turnKey === turnKey) return false;
-      // 배경 작업을 기다리며 미검증 변경을 남기고 끝난 기준선은 새 질문이 와도 바꾸지 않는다(그 변경이 새 기준선에 묻히지 않도록).
-      if (cur.pendingUnverified) return false;
+      // 미검증 변경을 남기고 끝난 기준선은 새 질문이 와도 바꾸지 않는다(그 변경이 새 기준선에 묻히지 않도록).
+      // 새 턴의 대화 기록에는 그 쓰기가 없으므로, 변경이 새 턴으로 이어졌다는 표시가 그 변경의 유일한 근거가 된다.
+      if (cur.pendingUnverified) {
+        if (!cur.carried) writeJsonAtomic(p, { ...readJsonSafe(p, {}), carried: true }, 0o600);
+        return false;
+      }
       try { rmSync(join(resolve(dataDir), "git-objects", sha256(cid)), { recursive: true, force: true }); } catch {}
       try { unlinkSync(verifyTreesPath(cid, dataDir)); } catch {}
       try { rmSync(join(resolve(dataDir), "worker-receipts", sha256(cid)), { recursive: true, force: true }); } catch {}
@@ -223,7 +227,7 @@ export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turn
   } catch { return false; }
 }
 export function readTurnBaseline(cid, dataDir = defaultDataDir(), cwd = null) {
-  const empty = { exists: false, tree: null, top: null, head: null, trees: {}, heads: {}, failedTrees: [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, writes: {}, turnKey: null, blocks: 0, lastGateFailure: null, lastGatePassAtMs: 0, pendingUnverified: false, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
+  const empty = { exists: false, tree: null, top: null, head: null, trees: {}, heads: {}, failedTrees: [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, writes: {}, turnKey: null, blocks: 0, lastGateFailure: null, lastGatePassAtMs: 0, pendingUnverified: false, carried: false, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
   if (!cid) return empty;
   const p = baselinePath(cid, dataDir);
   if (!existsSync(p) || isSymlink(p)) return empty;
@@ -231,7 +235,7 @@ export function readTurnBaseline(cid, dataDir = defaultDataDir(), cwd = null) {
   if (!o || typeof o !== "object") return empty;
   const trees = { ...(o.trees ?? {}) }, heads = { ...(o.heads ?? {}) }, legacy = isValidTreeOid(o.tree) ? o.tree : null;
   if (legacy && o.top && !trees[o.top]) { trees[o.top] = legacy; if (isValidTreeOid(o.head)) heads[o.top] = o.head; }
-  const base = { ...empty, exists: true, tree: legacy, top: o.top ?? null, head: isValidTreeOid(o.head) ? o.head : null, trees, heads, failedTrees: Array.isArray(o.failedTrees) ? o.failedTrees : [], ignoredSnapshots: o.ignoredSnapshots ?? {}, verifiedIgnoredSnapshots: o.verifiedIgnoredSnapshots ?? {}, workerVerifiedIgnoredSnapshots: o.workerVerifiedIgnoredSnapshots ?? {}, writes: normalizeWrites(o.writes), turnKey: o.turnKey ?? null, blocks: Math.max(0, Number(o.blocks) || 0), lastGateFailure: o.lastGateFailure ?? null, lastGatePassAtMs: Math.max(0, Number(o.lastGatePassAtMs) || 0), pendingUnverified: o.pendingUnverified === true, matchedTree: legacy, matchedHead: isValidTreeOid(o.head) ? o.head : null, isGitRepo: Boolean(o.top || legacy || o.failedTrees?.length) };
+  const base = { ...empty, exists: true, tree: legacy, top: o.top ?? null, head: isValidTreeOid(o.head) ? o.head : null, trees, heads, failedTrees: Array.isArray(o.failedTrees) ? o.failedTrees : [], ignoredSnapshots: o.ignoredSnapshots ?? {}, verifiedIgnoredSnapshots: o.verifiedIgnoredSnapshots ?? {}, workerVerifiedIgnoredSnapshots: o.workerVerifiedIgnoredSnapshots ?? {}, writes: normalizeWrites(o.writes), turnKey: o.turnKey ?? null, blocks: Math.max(0, Number(o.blocks) || 0), lastGateFailure: o.lastGateFailure ?? null, lastGatePassAtMs: Math.max(0, Number(o.lastGatePassAtMs) || 0), pendingUnverified: o.pendingUnverified === true, carried: o.pendingUnverified === true && o.carried === true, matchedTree: legacy, matchedHead: isValidTreeOid(o.head) ? o.head : null, isGitRepo: Boolean(o.top || legacy || o.failedTrees?.length) };
   if (!cwd) return base;
   const top = resolveGitTopFast(cwd) ?? resolveGitPathsAndHead(cwd)?.top ?? null;
   if (!top) return { ...base, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
@@ -258,9 +262,10 @@ export function setTurnBaselinePending(cid, pending, dataDir = defaultDataDir())
   if (!cid || !existsSync(p) || isSymlink(p)) return false;
   try {
     return withFileLock(baseLock(cid, dataDir), () => {
-      const r = readJsonSafe(p, null);
-      if (!r || (r.pendingUnverified === true) === Boolean(pending)) return false;
-      writeJsonAtomic(p, { ...r, pendingUnverified: Boolean(pending) }, 0o600);
+      // 표시를 지우면 새 턴으로 이어졌다는 표시도 지운다. 그 뒤 같은 턴에 다시 남는 표시는 이번 턴 대화 기록이 근거를 갖는다.
+      const r = readJsonSafe(p, null), next = pending ? { pendingUnverified: true } : { pendingUnverified: false, carried: false };
+      if (!r || Object.entries(next).every(([k, v]) => (r[k] === true) === v)) return false;
+      writeJsonAtomic(p, { ...r, ...next }, 0o600);
       return true;
     });
   } catch { return false; }
@@ -335,6 +340,24 @@ export function sessionWritesIn(baseline, top = null) {
   const writes = baseline?.writes ?? {};
   const list = top ? (writes[top] ? [writes[top]] : []) : Object.values(writes);
   return { files: [...new Set(list.flatMap((w) => w.files))], lastAtMs: Math.max(0, ...list.map((w) => w.lastAtMs)), sideAtMs: Math.max(0, ...list.map((w) => w.sideAtMs)) };
+}
+// 이 세션이 남긴 변경의 상태. Stop과 완료 검증은 손대지 않은 저장소와 검증을 마친 변경을 이 판정 하나로 가른다.
+//   근거: 이번 턴 부모 대화 기록의 쓰기, 하위 에이전트·작업원의 쓰기 기록, 새 질문을 넘어 이어진 미검증 표시
+//   untouched   근거가 하나도 없다
+//   verified    근거가 모두 덮였다: 대화 기록의 마지막 쓰기 뒤 게이트 통과, 하위 쓰기 뒤의 통과 시각, 이어진 표시는 현재 트리에 대한 이 세션의 영수증
+//   unverified  덮이지 않은 근거가 있거나 대화 기록을 읽을 수 없다
+// repoTop을 주면 ledger는 그 저장소 기준 원장이어야 하고 그 저장소의 쓰기만 본다. 없으면 세션 전체를 본다.
+// currentTree는 게이트 통과가 이어진 표시를 덮는지 볼 때만 부른다.
+export const SESSION_CHANGE = Object.freeze({ UNTOUCHED: "untouched", VERIFIED: "verified", UNVERIFIED: "unverified" });
+export function sessionChangeState({ key, ledger, baseline, repoTop = null, currentTree = () => null, dataDir = defaultDataDir() }) {
+  if (!ledger?.available) return SESSION_CHANGE.UNVERIFIED;
+  const lastWrite = repoTop ? ledger.lastInRepoWriteStepIndex : ledger.lastWriteStepIndex;
+  const wrote = Boolean(repoTop ? ledger.hasInRepoNonExemptWrite : ledger.hasNonExemptWrite) || lastWrite >= 0;
+  const { sideAtMs } = sessionWritesIn(baseline, repoTop);
+  const carried = Boolean(baseline?.carried);
+  if (!wrote && !sideAtMs && !carried) return SESSION_CHANGE.UNTOUCHED;
+  const gateCovers = ledger.lastGatePassed && ledger.lastGateStepIndex >= lastWrite && (baseline?.lastGatePassAtMs ?? 0) >= sideAtMs;
+  return gateCovers && (!carried || hasTreeReceipt(key, currentTree(), dataDir)) ? SESSION_CHANGE.VERIFIED : SESSION_CHANGE.UNVERIFIED;
 }
 // 완료 검증을 통과한 세션이 쓴 파일과 그때의 내용 상태. 그 세션의 기준선이 Stop에서 지워진 뒤에도 남고, 12시간 지나면 버린다.
 const VERIFIED_WRITES_TTL_MS = 12 * 3600e3, MAX_VERIFIED_WRITES = 2000;
