@@ -950,6 +950,8 @@ test("파이프 배경 테스트 반례: 비검증 명령·쓰기 파이프(tee)
     ["dev 서버 파이프", "npm run dev 2>&1 | tail -n 20"],
     ["tee 쓰기 파이프", `${TEST_CMD} 2>&1 | tee test.log`],
     ["tail -f 무한 추적", `${TEST_CMD} 2>&1 | tail -f`],
+    ["&& 뒤 tail -f 무한 추적", `${TEST_CMD} && tail -f /dev/null`],
+    ["파이프 뒤 && tail -f 무한 추적", `${TEST_CMD} 2>&1 | head -n 5 && tail -f /dev/null`],
     ["세미콜론 체인", `${TEST_CMD}; sleep 999`],
   ]) {
     const repo = sb.makeRepo();
@@ -960,4 +962,44 @@ test("파이프 배경 테스트 반례: 비검증 명령·쓰기 파이프(tee)
     s.tool("Bash", { command: cmd, run_in_background: true }, () => ({ out: "Command running in background with ID: bg-bad", isError: false, toolUseResult: { backgroundTaskId: "bg-bad" } }));
     assert.equal(s.stop(running("bg-bad")).decision, "block", `${label}를 검증 대기로 인정하면 안 된다`);
   }
+}));
+
+test("감사 회귀 1: 비-git 셸 쓰기 이월 시 면제 파일(README.md)과 not_applicable 가짜 보고로 완료 검증을 우회할 수 없다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("셸로 add 고쳐줘");
+  s.read(join(dir, "src/app.mjs"));
+  s.bash(`node -e 'import("node:fs").then(fs => fs.writeFileSync("src/app.mjs", ${JSON.stringify(APP_BROKEN)}))'`);
+  s.prompt("문서만 바꿨어");
+  const spoof = s.verify({
+    modified_files: ["README.md"],
+    inspected_files: [],
+    verification_runs: [{ command: "none", outcome: "not_applicable", reason_if_na: "문서만 수정하여 검증 생략" }],
+    unverified_scope: [],
+    self_assessment: "문서만 고쳐서 검증이 필요 없다",
+  });
+  assert.equal(spoof.passed, false, "비-git 셸 이월 시 면제 파일 가짜 보고로 통과하면 안 된다");
+  assert.ok(spoof.rules.includes("R2") && spoof.rules.includes("R4") && spoof.rules.includes("R8"), spoof.text);
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("감사 회귀 3: 비-git 이월을 2턴에서 정직하게 통과한 뒤 Stop 전 인터럽트되어 3턴으로 넘어가도 오탐 차단하지 않는다", withSandbox((sb) => {
+  const dir = makePlainDir(sb);
+  const s = new ClaudeSession(sb, { cwd: dir });
+  s.prompt("add 고쳐줘");
+  s.read(join(dir, "src/app.mjs"));
+  s.write(join(dir, "src/app.mjs"), APP_OK);
+  assert.equal(s.stop().decision, "block");
+  s.prompt("테스트 돌리고 검증해줘");
+  const secondTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(dir, "src/app.mjs"));
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  // Stop 전에 사용자가 인터럽트하고 3턴 새 질문을 보낸다.
+  s.prompt("고마워, 이제 다른 질문할게");
+  const b3 = readTurnBaseline(s.sid, s.dataDir);
+  assert.notEqual(b3.turnKey, secondTurn, "이미 완료 검증을 통과한 비-git 이월은 다음 질문에서 새 기준선으로 넘어가야 한다");
+  assert.equal(b3.carried, false);
+  assert.equal(s.stop().decision, undefined, "이미 통과한 비-git 작업 뒤 3턴 읽기 질문은 차단되면 안 된다");
 }));
