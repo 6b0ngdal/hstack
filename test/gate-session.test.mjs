@@ -179,6 +179,39 @@ test("M1: 세션 B가 셸로 고친 파일은 다른 세션이 쓴 기록이 없
   assert.ok(v.rules.includes("R2") && v.text.includes("src/sub.mjs") && !v.text.includes("src/other.mjs"), v.text);
 }));
 
+// A가 고친 파일을 A가 검증하고 끝내면 A의 기준선은 지워진다. 그 뒤에도 B는 A가 검증한 그대로 남은 파일을 떠안지 않는다.
+const OTHER_VERIFIED = "export const mul = (a, b) => a * b * 1;\n";
+function otherVerifiedAndStopped(sb) {
+  const { repo, A, B } = twoSessions(sb);
+  assert.equal(A.bash(TEST_CMD).res.isError, false);
+  const va = A.verify(claimFor(["src/other.mjs"], TEST_CMD));
+  assert.equal(va.passed, true, va.text);
+  assert.equal(A.stop().decision, undefined);
+  return { repo, A, B };
+}
+
+test("C3: 다른 세션 A가 고치고 검증한 뒤 끝났어도 B는 A의 파일을 주장하지 않고 통과한다", withSandbox((sb) => {
+  const { B } = otherVerifiedAndStopped(sb);
+  const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(B.stop().decision, undefined);
+}));
+
+test("C3: A가 검증한 뒤 그 파일이 다시 바뀌었으면 B가 보고해야 한다", withSandbox((sb) => {
+  const { repo, B } = otherVerifiedAndStopped(sb);
+  writeFileSync(join(repo, "src/other.mjs"), `${OTHER_VERIFIED}// 검증 뒤 누군가 고침\n`);
+  const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.ok(!v.passed && v.rules.includes("R2") && v.text.includes("src/other.mjs"), v.text);
+}));
+
+test("C3: A가 검증 없이 차단 상한으로 끝났으면 A의 파일은 검증되지 않았으므로 B가 보고해야 한다", withSandbox((sb) => {
+  const { A, B } = twoSessions(sb);
+  for (let i = 0; i < 3; i++) assert.equal(A.stop().decision, "block");
+  assert.equal(A.stop().decision, undefined, "상한 초과로 종료 허용");
+  const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.ok(!v.passed && v.rules.includes("R2") && v.text.includes("src/other.mjs"), v.text);
+}));
+
 // 부모가 add를 보고 하위 에이전트에게 수정을 맡긴다.
 function delegatedEdit(sb, subagentType, content = APP_BROKEN) {
   const repo = sb.makeRepo();
