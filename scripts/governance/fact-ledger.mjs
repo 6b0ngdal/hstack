@@ -204,6 +204,69 @@ export function classifyCommand(cmd) {
   if (!hasNonAnd && segs.some(isVerifyPart) && segs.every((p) => isVerifyPart(p) || isReadOnlyPart(p) || SAFE_CD_RE.test(tokenizeShellSegment(p).join(" ") || p))) return "verification";
   return segs.every(isReadOnlyPart) ? "readonly" : "mutation";
 }
+// Stop의 배경 검증 대기 판정 전용(R5 완료 증거와 별개): 안전한 검증 명령 뒤에 읽기 전용 파이프(tail·head·grep 등)가 붙은 경우만 대기로 인정한다.
+function isSafePipeFilterPart(part) {
+  if (!isReadOnlyPart(part) || segHazard(part)) return false;
+  const toks = tokenizeShellSegment(stripLeadingEnv(part) || part);
+  if (!toks.length) return false;
+  if (basename(toks[0]) === "tail") {
+    for (const t of toks.slice(1)) {
+      if (t === "--") break;
+      if (/^--(?:follow(?:=.*)?|retry)$/.test(t) || /^-[a-zA-Z]*[fF]/.test(t)) return false;
+    }
+  }
+  return true;
+}
+export function isPendingVerifyCommand(cmd) {
+  if (typeof cmd !== "string" || !cmd.trim()) return false;
+  if (classifyCommand(cmd) === "verification") return true;
+  const cleaned = cmd.trim().replace(SAFE_REDIR_RE, " ").trim();
+  if (!cleaned) return false;
+  const chains = [];
+  let curPipe = [], cur = "", q = "";
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i], nx = cleaned[i + 1];
+    if (q) {
+      if (q === '"' && ((ch === "$" && nx === "(") || ch === "`")) return false;
+      cur += ch;
+      if (ch === "\\" && q === '"' && i + 1 < cleaned.length) cur += cleaned[++i];
+      else if (ch === q) q = "";
+      continue;
+    }
+    if (ch === "'" || ch === '"') { q = ch; cur += ch; continue; }
+    if (ch === "\\" && i + 1 < cleaned.length) { cur += ch + cleaned[++i]; continue; }
+    if (ch === "`" || (ch === "$" && nx === "(") || ch === "(" || ch === ")" || ch === "\r" || ch === "\n" || ch === ">" || (ch === "<" && nx === "<") || ch === ";") return false;
+    if (ch === "&" && nx === "&") {
+      if (!cur.trim()) return false;
+      curPipe.push(cur.trim()); chains.push(curPipe); curPipe = []; cur = ""; i++; continue;
+    }
+    if (ch === "&") return false;
+    if (ch === "|" && nx === "|") return false;
+    if (ch === "|") {
+      if (!cur.trim()) return false;
+      curPipe.push(cur.trim()); cur = ""; continue;
+    }
+    cur += ch;
+  }
+  if (q || !cur.trim()) return false;
+  curPipe.push(cur.trim());
+  chains.push(curPipe);
+  let hasVerify = false;
+  for (const pipe of chains) {
+    if (pipe.some(segHazard)) return false;
+    const head = pipe[0];
+    const headClean = stripLeadingEnv(tokenizeShellSegment(head).join(" ") || head);
+    const headIsVerify = isVerifyPart(head) && !VERIFY_WRITE_RE.test(headClean);
+    if (headIsVerify) hasVerify = true;
+    if (pipe.length === 1) {
+      if (!headIsVerify && !isReadOnlyPart(head) && !SAFE_CD_RE.test(tokenizeShellSegment(head).join(" ") || head)) return false;
+    } else {
+      if (!headIsVerify && !isReadOnlyPart(head)) return false;
+      if (!pipe.slice(1).every(isSafePipeFilterPart)) return false;
+    }
+  }
+  return hasVerify;
+}
 // 셸 명령이 파일을 바꿀 수 있는가: 변경 명령, 쓰기 옵션을 단 검증 명령(--fix, -u, ruff format), 위험 조각이 든 명령.
 // git add·commit만 있는 명령과 로컬 주소 읽기 curl은 작업 트리를 바꾸지 않는다.
 export function isShellWriteCommand(cmd, kind = classifyCommand(cmd)) {
@@ -661,11 +724,11 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
   base.hasInRepoNonExemptWrite = base.inRepoModifiedFiles.some((f) => !isExemptDocOrAssetPath(f));
   base.hasToolActivity = turnCalls.length > 0;
   base.hasPendingAsyncWork = loaded.host === "claude" ? Boolean(loaded.hasPendingAsyncWork) : (pendingSubs.size > 0 || [...bgTasks.values()].some((t) => t.turnIndex === base.turnIndex));
-  // 이번 턴에 시작해 아직 끝나지 않은 검증 작업(배경 하위 에이전트, 검증으로 분류되는 배경 셸) 중 가장 늦게 시작한 단계. dev 서버·감시기는 기다릴 검증이 아니다.
+  // 이번 턴에 시작해 아직 끝나지 않은 검증 작업(배경 하위 에이전트, 검증 또는 읽기 파이프 검증 배경 셸) 중 가장 늦게 시작한 단계. dev 서버·감시기는 기다릴 검증이 아니다.
   const pendingVerifyLaunches = loaded.host === "claude"
-    ? (Array.isArray(loaded.pendingLaunches) ? loaded.pendingLaunches.filter((p) => p.command === null || classifyCommand(p.command) === "verification").map((p) => p.stepIndex) : [])
+    ? (Array.isArray(loaded.pendingLaunches) ? loaded.pendingLaunches.filter((p) => p.command === null || isPendingVerifyCommand(p.command)).map((p) => p.stepIndex) : [])
     : [...[...pendingSubs].map((id) => subLaunches.get(id)).filter((l) => l?.turnIndex === base.turnIndex).map((l) => l.stepIndex),
-      ...[...bgTasks.values()].filter((t) => t.turnIndex === base.turnIndex && t.kind === "verification").map((t) => t.stepIndex)];
+      ...[...bgTasks.values()].filter((t) => t.turnIndex === base.turnIndex && isPendingVerifyCommand(t.cmd)).map((t) => t.stepIndex)];
   base.lastPendingVerifyLaunchStepIndex = Math.max(-1, ...pendingVerifyLaunches.filter(Number.isFinite));
   base.isThrashing = base.consecutiveVerifyFailures >= 2 || base.consecutiveGateDenials >= 2;
   if (cpFile && !loaded.unchanged && loaded.host === "antigravity" && loaded.fileMeta) {
