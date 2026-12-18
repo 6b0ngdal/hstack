@@ -5,7 +5,7 @@ import {
   formatProseFeedback, resolveEffectiveProseMode,
 } from "./core/guard.mjs";
 import { claudeStopBlock, HOSTS, normalizeHookInput, translateHostToolNames } from "./host/host.mjs";
-import { isExemptDocOrAssetPath } from "./governance/constants.mjs";
+import { isExemptDocOrAssetPath, resolveEffectiveSquadMode } from "./governance/constants.mjs";
 import { loadProjectConfig, readGitLedger, readTurnLedger } from "./governance/fact-ledger.mjs";
 import { resetSessionFieldIfPresent, updateSessionState } from "./governance/handoff-store.mjs";
 import {
@@ -66,7 +66,10 @@ export function handleStop(rawInput, opts = {}) {
         lines.push(`- 실행 ${runId} (${status}): ${summary || "배경 분업 실행이 끝났습니다."}`);
       } else {
         const phase = String(item?.liveness?.phase ?? "실행 중").trim();
-        lines.push(`- 실행 ${runId} (중단 감지, 단계: ${phase}): 엔진 프로세스가 응답하지 않아 중단된 상태입니다. 필요하면 \`manage_squad\`의 \`retry\`로 이어서 재시도하세요.`);
+        const squadOff = resolveEffectiveSquadMode(loadProjectConfig(input.cwd, null, env), env) === "off";
+        lines.push(squadOff
+          ? `- 실행 ${runId} (중단 감지, 단계: ${phase}): 엔진 프로세스가 응답하지 않아 중단된 상태입니다.`
+          : `- 실행 ${runId} (중단 감지, 단계: ${phase}): 엔진 프로세스가 응답하지 않아 중단된 상태입니다. 필요하면 \`manage_squad\`의 \`retry\`로 이어서 재시도하세요.`);
       }
     }
     if (!lines.length) return null;
@@ -76,7 +79,7 @@ export function handleStop(rawInput, opts = {}) {
     const noticeBlock = checkUnnotifiedSquad();
     if (noticeBlock) return noticeBlock;
     if (isWorker || isBusy) return allow();
-    const cfg = loadProjectConfig(input.cwd);
+    const cfg = loadProjectConfig(input.cwd, null, env);
     if (cfg.language !== "ko") return allow();
     const l = getLedger();
     const reply = typeof input.raw?.last_assistant_message === "string" && input.raw.last_assistant_message.trim()

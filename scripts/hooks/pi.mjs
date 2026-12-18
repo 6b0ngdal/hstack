@@ -10,6 +10,8 @@ import { handlePreToolGate } from "../pre-tool-gate.mjs";
 import { handlePreToolUse } from "../pre-tool-use.mjs";
 import { handleStop } from "../stop.mjs";
 import { createMcpServerHandler, TOOLS } from "../mcp/server.mjs";
+import { resolveEffectiveSquadMode } from "../governance/constants.mjs";
+import { loadProjectConfig } from "../governance/fact-ledger.mjs";
 import { replaceTurnBaseline } from "../governance/tree-receipt.mjs";
 import { isRunNotified, markNotified, readDone, readLiveness } from "../ulw/control.mjs";
 import { HAM_AGENT_TOOL_SCHEMA, runHamAgentForeground } from "./pi-agent.mjs";
@@ -72,6 +74,13 @@ const PI_AGENTS_SECTION_TEXT = [
   "- 착수 전 사전 반론(읽기 전용): `ham_agent` 도구에 `role: \"ham-challenger\"`로 호출한다.",
   "- 완료 전 독립 감사(읽기 전용): `ham_agent` 도구에 `role: \"ham-auditor\"`로 호출한다.",
   "- 격리 단위 실행: 짧은 작업은 `ham_agent`(`role: \"ham-agent\"`), 다중 파일 병렬 작업은 `manage_squad`를 사용한다.",
+  "- 완료 검증은 `verify_completion`, 기억 인계는 `manage_handoff`를 직접 호출한다.",
+].join("\n");
+const PI_AGENTS_SECTION_TEXT_NO_SQUAD = [
+  "[hstack Pi 전담 요원 안내]",
+  "- 착수 전 사전 반론(읽기 전용): `ham_agent` 도구에 `role: \"ham-challenger\"`로 호출한다.",
+  "- 완료 전 독립 감사(읽기 전용): `ham_agent` 도구에 `role: \"ham-auditor\"`로 호출한다.",
+  "- 격리 단위 실행: `ham_agent`(`role: \"ham-agent\"`)를 사용한다 (`manage_squad` 합동 분업은 비활성 상태이므로 호출 금지).",
   "- 완료 검증은 `verify_completion`, 기억 인계는 `manage_handoff`를 직접 호출한다.",
 ].join("\n");
 
@@ -236,7 +245,10 @@ export function createPiAdapter(opts = {}) {
     const sessionText = handlers.buildSessionStartText(sessionEv, { host: HOSTS.PI, dataDir, env });
     const hstackSections = {};
     if (sessionText) hstackSections["hstack-session"] = sessionText;
-    if (!subSession) hstackSections["hstack-agents"] = PI_AGENTS_SECTION_TEXT;
+    if (!subSession) {
+      const squadOff = resolveEffectiveSquadMode(loadProjectConfig(info.cwd, null, env), env) === "off";
+      hstackSections["hstack-agents"] = squadOff ? PI_AGENTS_SECTION_TEXT_NO_SQUAD : PI_AGENTS_SECTION_TEXT;
+    }
 
     const promptEv = normalizePiEvent("UserPromptSubmit", event, info);
     const turnText = extractContextText(handlers.handlePreInvocation(promptEv, { host: HOSTS.PI, dataDir, env, skipStaticAnchor: Boolean(sessionText) }));

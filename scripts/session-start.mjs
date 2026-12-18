@@ -1,6 +1,9 @@
 import { isMainModule, runHookCli } from "./core/io.mjs";
 import { agyContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
-import { ANCHOR_KO_THINKING, HAM_MODE_SESSION_CONTEXT, resolveEffectiveHamMode, SESSION_AUTONOMOUS_CONTRACT } from "./governance/constants.mjs";
+import {
+  ANCHOR_KO_THINKING, HAM_MODE_SESSION_CONTEXT, HAM_MODE_SESSION_CONTEXT_NO_SQUAD,
+  resolveEffectiveHamMode, resolveEffectiveSquadMode, SESSION_AUTONOMOUS_CONTRACT,
+} from "./governance/constants.mjs";
 import { loadProjectConfig } from "./governance/fact-ledger.mjs";
 import { formatNativeDoctorDriftNotice } from "./governance/native-harness.mjs";
 import { maybeRunThrottledStorageGc } from "./governance/tree-receipt.mjs";
@@ -20,11 +23,14 @@ export function buildSessionStartText(rawInput, opts = {}) {
     String(env.HSTACK_ULW_WORKER ?? "").trim() === "1"
     || Boolean(String(env.PI_SUBAGENT_PARENT_SESSION ?? "").trim())
   );
-  const cfg = loadProjectConfig(input.cwd);
+  const cfg = loadProjectConfig(input.cwd, null, env);
+  const squadOff = resolveEffectiveSquadMode(cfg, env) === "off";
   const parts = [];
   if (cfg.language === "ko") parts.push(ANCHOR_KO_THINKING);
   parts.push(input.host === HOSTS.PI ? PI_SESSION_AUTONOMOUS_CONTRACT : SESSION_AUTONOMOUS_CONTRACT);
-  if (!isWorker && !isPiSub && resolveEffectiveHamMode(cfg, env) !== "off") parts.push(HAM_MODE_SESSION_CONTEXT);
+  if (!isWorker && !isPiSub && resolveEffectiveHamMode(cfg, env) !== "off") {
+    parts.push(squadOff ? HAM_MODE_SESSION_CONTEXT_NO_SQUAD : HAM_MODE_SESSION_CONTEXT);
+  }
   try {
     const driftNotice = formatNativeDoctorDriftNotice({
       root: input.cwd,

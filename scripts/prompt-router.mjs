@@ -1,7 +1,10 @@
 // 계층 3 훅: PreInvocation / UserPromptSubmit 라우터 (한국어 사고 규칙, 고위험 사전 검토 지시, Doctor 탐침)
 import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
 import { agyContext, claudeContext, HOSTS, normalizeHookInput, translateHostToolNames } from "./host/host.mjs";
-import { ANCHOR_KO_THINKING, HAM_MODE_TURN_REMINDER, resolveEffectiveHamMode } from "./governance/constants.mjs";
+import {
+  ANCHOR_KO_THINKING, HAM_MODE_TURN_REMINDER, HAM_MODE_TURN_REMINDER_NO_SQUAD,
+  resolveEffectiveHamMode, resolveEffectiveSquadMode,
+} from "./governance/constants.mjs";
 import { buildDiscourseBlueprintHint } from "./core/guard.mjs";
 import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
 import { readTurnBaseline, replaceTurnBaseline } from "./governance/tree-receipt.mjs";
@@ -22,7 +25,8 @@ export function handlePreInvocation(rawInput, opts = {}) {
     String(env.HSTACK_ULW_WORKER ?? "").trim() === "1"
     || Boolean(String(env.PI_SUBAGENT_PARENT_SESSION ?? "").trim())
   );
-  const cfg = loadProjectConfig(input.cwd);
+  const cfg = loadProjectConfig(input.cwd, null, env);
+  const squadOff = resolveEffectiveSquadMode(cfg, env) === "off";
   const prompt = input.prompt ?? "";
   // Doctor 라이브 탐침 응답
   if (prompt.includes("[hstack:doctor-probe]")) {
@@ -72,7 +76,7 @@ export function handlePreInvocation(rawInput, opts = {}) {
     }
   }
   if (!isWorker && !isPiSub && resolveEffectiveHamMode(cfg, env) !== "off") {
-    parts.push(HAM_MODE_TURN_REMINDER);
+    parts.push(squadOff ? HAM_MODE_TURN_REMINDER_NO_SQUAD : HAM_MODE_TURN_REMINDER);
   }
   const challengerRef = input.host === HOSTS.PI
     ? "`ham_agent`(`role: \"ham-challenger\"`)"
@@ -90,11 +94,13 @@ export function handlePreInvocation(rawInput, opts = {}) {
   if (EXPLICIT_HANDOFF_SLASH_RE.test(prompt)) {
     parts.push("기억 인수인계·격리 위임 요청(`ham-mode` 내장 구 `/handoff` 호환)이다. `skills/ham-mode/SKILL.md` 절차에 따라 `manage_handoff`(또는 `server.mjs --cli handoff|relay`)로 검증된 사실을 저장·복원하고 격리 실행은 `ham-agent`에게 위임한다.");
   }
-  if (EXPLICIT_SQUAD_RE.test(prompt)) {
+  if (EXPLICIT_SQUAD_RE.test(prompt) && !squadOff) {
     parts.push("정예 합동 분업(`/squad`) 요청이다. `skills/squad/SKILL.md` 절차에 따라 `manage_squad`(또는 `server.mjs --cli squad`) 및 `ham-agent` 작업원으로 5대 모델 파레토 최적 배정, 외부 옆자리 임시 작업방 격리, `genius-harness` 실물 검문, 타사 교차 검수, 단일 직렬 합류까지 일괄 수행한다.");
   }
   if (EXPLICIT_HAM_MODE_RE.test(prompt)) {
-    parts.push("상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
+    parts.push(squadOff
+      ? "상시 총괄 지휘(`/ham-mode`) 요청이다. 합동 분업(squad)은 사용자 설정으로 비활성(off) 상태이므로 절대 호출하지 말고, 사전 반론(`ham-challenger`), 최상위 단일 모델 직행, 기본 내장 격리 작업원 위임, 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다."
+      : "상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
   }
   if (isAuditOrBugHuntPrompt(prompt)) {
     try {

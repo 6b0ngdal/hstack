@@ -1,5 +1,6 @@
 // 계층 2 거버넌스: 선언적 쉘 명령 분류기, Git 원장, 증분 체크포인트 트랜스크립트 팩트 원장, 설정 로더
 import { closeSync, constants as fsConst, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { defaultDataDir, isSymlink, normalizeRelPath, readJsonSafe, resolveGitRootFast, resolvePathRealOrMissing, runGit, safeParseJson, sha256, writeFileAtomic } from "../core/io.mjs";
 import { CONFIG_DIR_NAME, CONFIG_FILE_NAME, DEFAULT_CONFIG, isExemptDocOrAssetPath, MARKERS, READ_TOOL_NAMES, RUN_CHECKS_TOOL_NAMES, sanitizePlainObject, SHELL_TOOL_NAMES, SUBAGENT_TOOL_NAMES, VERIFICATION_TOOL_NAMES, WRITE_TOOL_NAMES } from "./constants.mjs";
@@ -192,20 +193,35 @@ export function isStrictlyReadOnlyShell(cmd) {
   const { segs, hasHazard } = analyzeShell(cmd.trim().replace(SAFE_REDIR_RE, " ").trim());
   return segs.length > 0 && !hasHazard && segs.every(isReadOnlyPart);
 }
-export function loadProjectConfig(cwd = process.cwd(), knownRoot = null) {
+function resolveGlobalConfigPath(env = process.env) {
+  const explicit = typeof env?.HSTACK_GLOBAL_CONFIG === "string" ? env.HSTACK_GLOBAL_CONFIG.trim() : "";
+  if (explicit) return resolve(explicit);
+  if (env === process.env) {
+    if (env?.NODE_TEST_CONTEXT) return null;
+    return join(resolve(env?.HOME?.trim() || homedir()), CONFIG_DIR_NAME, CONFIG_FILE_NAME);
+  }
+  const h = typeof env?.HOME === "string" ? env.HOME.trim() : "";
+  return h ? join(resolve(h), CONFIG_DIR_NAME, CONFIG_FILE_NAME) : null;
+}
+export function loadProjectConfig(cwd = process.cwd(), knownRoot = null, env = process.env) {
   const root = knownRoot || resolveGitRootFast(cwd) || resolve(cwd), p = join(root, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
-  const raw = readJsonSafe(p, null);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_CONFIG, _configPath: null };
-  const c = sanitizePlainObject(raw), nt = Number(c.nativeVerifyTimeoutMs);
+  const gp = resolveGlobalConfigPath(env);
+  const gRaw = gp && gp !== p ? readJsonSafe(gp, null) : null;
+  const pRaw = readJsonSafe(p, null);
+  const hasG = Boolean(gRaw && typeof gRaw === "object" && !Array.isArray(gRaw));
+  const hasP = Boolean(pRaw && typeof pRaw === "object" && !Array.isArray(pRaw));
+  if (!hasG && !hasP) return { ...DEFAULT_CONFIG, _configPath: null };
+  const c = { ...(hasG ? sanitizePlainObject(gRaw) : {}), ...(hasP ? sanitizePlainObject(pRaw) : {}) }, nt = Number(c.nativeVerifyTimeoutMs);
   return {
     ...DEFAULT_CONFIG, ...c,
     auditMode: ["auto", "always", "off"].includes(c.auditMode) ? c.auditMode : DEFAULT_CONFIG.auditMode,
     hamMode: ["on", "off"].includes(c.hamMode) ? c.hamMode : DEFAULT_CONFIG.hamMode,
+    squadMode: ["on", "off"].includes(c.squadMode) ? c.squadMode : DEFAULT_CONFIG.squadMode,
     language: typeof c.language === "string" && c.language.trim() ? c.language.trim() : DEFAULT_CONFIG.language,
     proseMode: ["advisory", "strict", "off"].includes(c.proseMode) ? c.proseMode : DEFAULT_CONFIG.proseMode,
     sensitivePaths: Array.isArray(c.sensitivePaths) ? c.sensitivePaths.filter((x) => typeof x === "string" && x.trim()) : [],
     ...(Number.isFinite(nt) && nt >= 1000 ? { nativeVerifyTimeoutMs: Math.floor(nt) } : {}),
-    _configPath: p,
+    _configPath: hasP ? p : gp,
   };
 }
 export function readGitLedger(cwd = process.cwd()) {

@@ -3,7 +3,7 @@ import { posix } from "node:path";
 export const DATA_DIR_ENV = "HSTACK_DATA_DIR";
 export const CONFIG_DIR_NAME = ".hstack";
 export const CONFIG_FILE_NAME = "config.json";
-export const DEFAULT_CONFIG = Object.freeze({ auditMode: "auto", hamMode: "on", language: "ko", proseMode: "advisory", sensitivePaths: [] });
+export const DEFAULT_CONFIG = Object.freeze({ auditMode: "auto", hamMode: "on", squadMode: "on", language: "ko", proseMode: "advisory", sensitivePaths: [] });
 export const MARKERS = Object.freeze({
   PREFLIGHT_VERDICT_PASS: "[사전검토 판정: 진행 가능]",
   PREFLIGHT_VERDICT_CONDITIONAL: "[사전검토 판정: 조건부 진행]",
@@ -92,11 +92,20 @@ export const HANDOFF_COPY = Object.freeze({
 export const ANCHOR_KO_THINKING = '모국어 한국어 사고 및 인간 전문가 일상 한국어 규칙: 모든 내부 추론 문단 첫 문장은 "이 추론과 생각 요약은 반드시 한국어로만 작성한다."로 시작하세요. 한국어로 사고하되 한국어와 한글을 구별하여, 영어 문장·영어 절 추론은 금하고 아라비아 숫자·버전·영문 고유명사·약어·파일명·식별자는 억지 한글 음차 없이 원래 표기 그대로 자연스럽게 쓰세요. 사용자는 코드를 직접 보지 않는 바이브 코더이므로, 최종 응답·진행 단계·도구 요약·질문에서는 요청 없는 개발자 전문 용어·코드 블록·명령어·함수/변수명을 쓰지 말고 비전공자도 한눈에 이해하는 쉬운 일상 한국어로 결과와 의미만 간결하게 설명하세요(명시적 요청 시에만 코드/명령어 제공). 주어·목적어가 생략된 모호한 한국어 지시는 성급히 되묻지 말고 첫 속생각 문단에서 직전 맥락으로 대상과 목표를 스스로 복원하고, 마지막 속생각 문장에서 질문 무게에 맞는 답변 그릇(두세 문장 단문·두괄식 문단·비교 표·번호 절차)과 독립 질문 문단을 먼저 설계하세요. 첫 줄 접대성 맞장구와 끝 줄 고객센터 인사말 없이 첫 문장부터 결론으로 들어가고, 긴 줄표(—)·세미콜론(;)·본문 화살표(→)·줄마다 굵은 라벨 목록·부정 대조("단순히 A가 아니라 B")·영어 직역 어휘·과도한 괄호 영문 병기 대신 마침표와 쉼표 중심의 단정한 한국어 평서문으로 작성하세요.';
 export const SESSION_AUTONOMOUS_CONTRACT = "무조작 자율 실행 계약: 고위험 변경은 1배 과금 내장 research(agents/ham-auditor.md 또는 agents/ham-challenger.md 포인터) 또는 self(Workspace: share, agents/ham-agent.md 포인터)로 검증하고, 변경 없는 봉인 트리는 재감사하지 않는다.";
 export const HAM_MODE_SESSION_CONTEXT = '[상시 ham-mode 총감독 활성] 별도 호출이 없어도 skills/ham-mode/SKILL.md 기준에 따라 매 요청에서 4가지를 스스로 판단해 자율 수행한다: (1) 위험·대규모 구조 변경은 수정 전 ham-challenger 사전 반론으로 최대 2회 자율 재설계 수렴, (2) 다중 파일 복합 과제·대규모 조사는 skills/squad/SKILL.md(manage_squad / --cli squad) 5대 모델 분업으로 실행하되 1~2개 파일 단순 작업·긴 단일 문서·강결합 단일 난제는 최상위 적합 단일 모델로 직행, (3) 장기 대화(150k 자동 스냅샷·380k --cli relay 세대 교체) 및 격리 작업은 manage_handoff와 ham-agent로 문맥 분리, (4) 점검·마무리는 .hstack/seal.json 무변경 시 0초 수렴하고 변경분은 실물 검증·고위험 ham-auditor 독립 감사·verify_completion 통과로 마감한다. Pi 호스트에서는 전담 요원을 ham_agent로 호출한다. (.hstack/config.json hamMode:"off" 또는 HSTACK_HAM_MODE=off 시 비활성)';
+export const HAM_MODE_SESSION_CONTEXT_NO_SQUAD = '[상시 ham-mode 총감독 활성 (squad 비활성)] 별도 호출이 없어도 매 요청에서 3가지를 스스로 판단해 자율 수행한다: (1) 위험·대규모 구조 변경은 수정 전 ham-challenger 사전 반론으로 최대 2회 자율 재설계 수렴, (2) 합동 분업(squad)은 사용자 설정으로 완전히 꺼져 있으므로(manage_squad / --cli squad 호출 금지) 최상위 단일 모델 직행과 기본 내장 서브에이전트 위임으로만 실행, (3) 장기 대화(150k 자동 스냅샷·380k --cli relay 세대 교체)는 manage_handoff와 기본 내장 격리 작업원으로 문맥을 분리하고, 점검·마무리는 .hstack/seal.json 무변경 시 0초 수렴하며 변경분은 실물 검증·고위험 ham-auditor 독립 감사·verify_completion 통과로 마감한다. Pi 호스트에서는 전담 요원을 ham_agent로 호출한다.';
 export const HAM_MODE_TURN_REMINDER = "[ham-mode 상시 지휘] 요청의 위험도·복잡도·문맥 길이를 판단해 단독 직행, ham-challenger 사전 반론, squad(skills/squad/SKILL.md) 5대 모델 분업, ham-agent 격리 인계, 봉인 점검·ham-auditor 감사를 자율 적용하라.";
+export const HAM_MODE_TURN_REMINDER_NO_SQUAD = "[ham-mode 상시 지휘] 합동 분업(squad)은 비활성(off) 상태이므로 절대 호출하지 말고, 요청의 위험도·복잡도·문맥 길이를 판단해 단독 직행, ham-challenger 사전 반론, 기본 내장 격리 작업원 인계, 봉인 점검·ham-auditor 감사를 자율 적용하라.";
 export function resolveEffectiveHamMode(config = DEFAULT_CONFIG, env = process.env) {
   if (String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1") return "off";
   const envVal = String(env?.HSTACK_HAM_MODE ?? "").trim().toLowerCase();
   if (envVal === "off" || envVal === "0" || envVal === "false") return "off";
   if (envVal === "on" || envVal === "1" || envVal === "true") return "on";
   return String(config?.hamMode ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
+}
+export function resolveEffectiveSquadMode(config = DEFAULT_CONFIG, env = process.env) {
+  if (String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1") return "off";
+  const envVal = String(env?.HSTACK_SQUAD_MODE ?? "").trim().toLowerCase();
+  if (envVal === "off" || envVal === "0" || envVal === "false") return "off";
+  if (envVal === "on" || envVal === "1" || envVal === "true") return "on";
+  return String(config?.squadMode ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
 }

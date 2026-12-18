@@ -446,3 +446,78 @@ test("S4-7: 입력 스키마의 action 목록에 새 동작 4개와 관련 인�
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("S4-7: squadMode off(전역 ~/.hstack/config.json, 프로젝트 설정, 환경변수)에서 모든 squad 유도·도구·CLI 실행이 차단되고 runners 진단만 허용된다", async () => {
+  const { buildSessionStartText } = await import("../scripts/session-start.mjs");
+  const { handlePreInvocation } = await import("../scripts/prompt-router.mjs");
+  const { handlePreToolGate } = await import("../scripts/pre-tool-gate.mjs");
+  const repo = makeTempGitRepo();
+  const dataDir = makeTempDir("hstack-s4-off-data-");
+  const fakeHome = makeTempDir("hstack-s4-off-home-");
+  try {
+    mkdirSync(join(fakeHome, ".hstack"), { recursive: true });
+    writeFileSync(join(fakeHome, ".hstack", "config.json"), JSON.stringify({ squadMode: "off" }), "utf8");
+    const env = { HOME: fakeHome };
+
+    const sessText = buildSessionStartText({ conversationId: "c1", cwd: repo }, { dataDir, env });
+    assert.doesNotMatch(sessText, /skills\/squad\/SKILL\.md/);
+    assert.match(sessText, /squad 비활성/);
+
+    const promptRes = handlePreInvocation({ conversationId: "c1", cwd: repo, prompt: "/squad 이거 분업해서 처리해줘" }, { dataDir, env });
+    const promptText = promptRes?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.doesNotMatch(promptText, /정예 합동 분업\(`\/squad`\) 요청이다/);
+    assert.doesNotMatch(promptText, /skills\/squad\/SKILL\.md/);
+
+    // PreToolGate 차단 (Antigravity / Claude / Pi + 셸 --cli squad)
+    const agyDeny = handlePreToolGate({
+      conversationId: "c1",
+      cwd: repo,
+      toolCall: { name: "mcp_hstack_gate_manage_squad", args: { action: "plan", spec: {} } },
+    }, { dataDir, env });
+    assert.equal(agyDeny.decision, "deny");
+
+    const piDeny = handlePreToolGate({
+      sessionId: "p1",
+      cwd: repo,
+      toolName: "manage_squad",
+      toolArgs: { action: "start_detached", spec: {} },
+    }, { host: HOSTS.PI, dataDir, env });
+    assert.equal(piDeny.block, true);
+
+    const shellDeny = handlePreToolGate({
+      conversationId: "c1",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: `node ${SERVER_PATH} --cli squad run --cwd ${repo} --spec s.json` } },
+    }, { dataDir, env });
+    assert.equal(shellDeny.decision, "deny");
+
+    const shellRunnersAllow = handlePreToolGate({
+      conversationId: "c1",
+      cwd: repo,
+      toolCall: { name: "run_command", args: { CommandLine: `node ${SERVER_PATH} --cli squad runners --cwd ${repo}` } },
+    }, { dataDir, env });
+    assert.notEqual(shellRunnersAllow.decision, "deny");
+
+    // MCP 서버 직접 호출 차단 (단 runners 진단은 통과)
+    const handler = createMcpServerHandler({ cwd: repo, dataDir, host: HOSTS.PI, env });
+    const mcpPlan = handler.callTool("manage_squad", { action: "plan", spec: {} }, { host: HOSTS.PI, conversationId: "p1", cwd: repo, dataDir });
+    assert.equal(mcpPlan.isError, true);
+    assert.equal(JSON.parse(mcpPlan.content[0].text).code, "ERR_SQUAD_DISABLED");
+
+    const mcpRunners = handler.callTool("manage_squad", { action: "runners" }, { host: HOSTS.PI, conversationId: "p1", cwd: repo, dataDir });
+    assert.notEqual(mcpRunners.isError, true);
+
+    // CLI 서브프로세스 직접 실행 차단 (HSTACK_GLOBAL_CONFIG 경유)
+    const cliEnv = { ...process.env, HOME: fakeHome, HSTACK_GLOBAL_CONFIG: join(fakeHome, ".hstack", "config.json"), HSTACK_DATA_DIR: dataDir };
+    const cliBlocked = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", "plan", "--cwd", repo], { encoding: "utf8", env: cliEnv, timeout: 10_000 });
+    assert.equal(cliBlocked.status, 1);
+    assert.equal(JSON.parse(cliBlocked.stdout).code, "ERR_SQUAD_DISABLED");
+
+    const cliRunners = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", "runners", "--no-quota-guard", "--cwd", repo], { encoding: "utf8", env: cliEnv, timeout: 10_000 });
+    assert.equal(cliRunners.status, 0);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveGitRootFast, resolveSharedHandoffBaseDir, runSubprocessAsync, safeParseJson, writeFileAtomic } from "../core/io.mjs";
 import { consumeMcpContext, HOSTS, translateHostToolNames } from "../host/host.mjs";
-import { isExemptDocOrAssetPath } from "../governance/constants.mjs";
+import { isExemptDocOrAssetPath, resolveEffectiveSquadMode } from "../governance/constants.mjs";
 import { classifyCommand, detectTestInfrastructure, loadProjectConfig, readGitLedger, readTurnLedger } from "../governance/fact-ledger.mjs";
 import { clearHandoffSnapshots, computeWorkspaceKey, listHandoffSnapshots, loadHandoffSnapshot, saveHandoffSnapshot, setHandoffPin } from "../governance/handoff-store.mjs";
 import { applyNativeVerificationToDecision, decideVerificationGate } from "../governance/decide-gate.mjs";
@@ -224,7 +224,8 @@ export function createMcpServerHandler(defaults = {}) {
     const ctx = resolveCallContext(name, args, defaults, callContext);
     if (ctx.error) return textResult(`[MCP 컨텍스트 거부] ${ctx.error}`, true, defaults.host ?? HOSTS.ANTIGRAVITY);
     if (name === "verify_completion") {
-      const cfg = loadProjectConfig(ctx.cwd), gitLedger = readGitLedger(ctx.cwd), testInfra = detectTestInfrastructure(ctx.cwd);
+      const sEnv = defaults.env ?? process.env;
+      const cfg = loadProjectConfig(ctx.cwd, null, sEnv), gitLedger = readGitLedger(ctx.cwd), testInfra = detectTestInfrastructure(ctx.cwd);
       const ledger = ctx.transcriptPath ? readTurnLedger(ctx.transcriptPath, ctx.cwd, { dataDir: ctx.dataDir }) : null;
       const baseKey = ctx.baselineKey || ctx.conversationId, baseline = baseKey ? readTurnBaseline(baseKey, ctx.dataDir, ctx.cwd) : null;
       const objOpts = baseKey ? { scopeKey: baseKey } : { ephemeral: true };
@@ -380,8 +381,12 @@ export function createMcpServerHandler(defaults = {}) {
     }
     if (name === "manage_squad" || name === "manage_ulw") {
       const act = String(args.action ?? "");
+      const sEnv = defaults.env ?? process.env;
       try {
-        if (act === "runners") return textResult(JSON.stringify(inspectUlwReadiness({ env: defaults.env ?? process.env, root: ctx.cwd }), null, 2), false, ctx.host);
+        if (act === "runners") return textResult(JSON.stringify(inspectUlwReadiness({ env: sEnv, root: ctx.cwd }), null, 2), false, ctx.host);
+        if (resolveEffectiveSquadMode(loadProjectConfig(ctx.cwd, null, sEnv), sEnv) === "off") {
+          return textResult(JSON.stringify({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." }), true, ctx.host);
+        }
         if (act === "plan") {
           const res = planUlwRun({ ...(args.spec ?? {}), env: defaults.env ?? process.env });
           return textResult(JSON.stringify(res, null, 2), !res.ok, ctx.host);
@@ -766,6 +771,11 @@ if (isMainModule(import.meta.url)) {
     if (sub === "relay") process.exit(await runCliRelay(argv));
     if (sub === "loop2") { const { runCliLoop2 } = await import("../loop2/runner.mjs"); process.exit((await runCliLoop2(argv)).code ?? 1); }
     if (sub === "squad" || sub === "ham" || sub === "ulw") {
+      let cliCwd = process.cwd();
+      for (let i = 0; i < argv.length - 1; i++) { if (argv[i] === "--cwd") { cliCwd = argv[i + 1]; break; } }
+      if (argv[0] !== "runners" && resolveEffectiveSquadMode(loadProjectConfig(resolve(cliCwd), null, process.env), process.env) === "off") {
+        process.exit(outJson({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." }, 1));
+      }
       if (["wait", "events", "cancel", "steer"].includes(argv[0])) process.exit(await runCliSquadControl(argv));
       const { runCliUlw } = await import("../ulw/engine.mjs");
       process.exit((await runCliUlw(argv)).code ?? 1);

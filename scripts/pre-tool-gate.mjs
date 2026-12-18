@@ -6,7 +6,7 @@ import {
   extractFilePathsFromToolArgs, extractWriteOperations, formatPreToolResponse, HOSTS, issueMcpContext,
   normalizeHookInput, resolveToolArgBaseDir, shortMcpToolName,
 } from "./host/host.mjs";
-import { ALL_HSTACK_MCP_TOOLS, isExemptDocOrAssetPath, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
+import { ALL_HSTACK_MCP_TOOLS, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
 import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
@@ -632,11 +632,35 @@ function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
   }
   return { ledger, deny: null };
 }
+function isBlockedSquadCliCommand(cmd) {
+  let blocked = false;
+  walkShellSegments(String(cmd ?? ""), process.cwd(), ({ tokens, idx }) => {
+    if (blocked || idx >= tokens.length) return;
+    for (let i = idx; i < tokens.length - 1; i++) {
+      if (tokens[i] === "--cli" && /^(?:squad|ulw|ham)$/.test(tokens[i + 1] ?? "")) {
+        const hasServerRef = tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t));
+        const act = tokens[i + 2] ?? "";
+        if (hasServerRef && act !== "runners") blocked = true;
+      }
+    }
+  });
+  return blocked;
+}
 export function handlePreToolGate(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host), dataDir = opts.dataDir ?? defaultDataDir();
+  const env = opts.env ?? process.env;
   const toolName = input.toolName, rawName = input.rawToolName;
   const uiDenied = checkUiLabelsForInput(input, { dataDir });
   if (uiDenied) return uiDenied;
+  if (ULW_TOOL_NAMES.has(toolName) || ULW_TOOL_NAMES.has(rawName)) {
+    const cfg = loadProjectConfig(input.cwd, null, env);
+    if (resolveEffectiveSquadMode(cfg, env) === "off" && String(input.toolArgs?.action ?? "").trim() !== "runners") {
+      return formatPreToolResponse({
+        decision: "deny",
+        reason: "[squad 비활성] 합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 호출할 수 없습니다. 현재 모델과 기본 내장 에이전트로 직접 처리하세요.",
+      }, input.host);
+    }
+  }
   if (ALL_HSTACK_MCP_TOOLS.has(toolName) || ALL_HSTACK_MCP_TOOLS.has(rawName)) {
     if (input.host === HOSTS.PI) return formatPreToolResponse({ decision: "allow" }, input.host);
     if (input.host === HOSTS.CLAUDE && input.conversationId && input.transcriptPath) {
@@ -653,12 +677,25 @@ export function handlePreToolGate(rawInput, opts = {}) {
   }
   const isShell = SHELL_TOOL_NAMES.has(toolName) || SHELL_TOOL_NAMES.has(rawName);
   const isWrite = WRITE_TOOL_NAMES.has(toolName) || WRITE_TOOL_NAMES.has(rawName);
-  const env = opts.env ?? process.env;
   if (String(env.HSTACK_READONLY_AGENT ?? "") === "1" && (isWrite || isShell)) {
     return formatPreToolResponse({
       decision: "deny",
       reason: "[읽기 전용 요원 보호] 읽기 전용 전담 요원은 파일 수정이나 셸 명령을 실행할 수 없습니다.",
     }, input.host);
+  }
+  if (isShell) {
+    const shellItems = RUN_CHECKS_TOOL_NAMES.has(toolName) && Array.isArray(input.toolArgs?.commands)
+      ? input.toolArgs.commands.map((c) => String(c?.command ?? ""))
+      : [String(input.toolArgs?.CommandLine ?? input.toolArgs?.command ?? "")];
+    if (shellItems.some(isBlockedSquadCliCommand)) {
+      const cfg = loadProjectConfig(input.cwd, null, env);
+      if (resolveEffectiveSquadMode(cfg, env) === "off") {
+        return formatPreToolResponse({
+          decision: "deny",
+          reason: "[squad 비활성] 합동 분업(squad) CLI 실행이 사용자 설정으로 비활성화(off)되어 차단되었습니다. 현재 모델과 기본 내장 에이전트로 직접 처리하세요.",
+        }, input.host);
+      }
+    }
   }
   const isDryRun = isWrite && input.toolArgs?.dryRun === true;
   const shell = isShell ? resolveShellCwds(toolName, input.toolArgs, input.cwd) : null;
@@ -715,7 +752,7 @@ export function handlePreToolGate(rawInput, opts = {}) {
     }
     if (targets.size) {
       const cfgCache = new Map();
-      const getCfg = (d) => { const k = resolve(d || input.cwd); if (!cfgCache.has(k)) cfgCache.set(k, loadProjectConfig(k)); return cfgCache.get(k); };
+      const getCfg = (d) => { const k = resolve(d || input.cwd); if (!cfgCache.has(k)) cfgCache.set(k, loadProjectConfig(k, null, env)); return cfgCache.get(k); };
       const { deny } = policyDeny(input, [...targets.values()], { dataDir, getCfg, shell: true });
       if (deny) return deny;
     }
@@ -725,7 +762,7 @@ export function handlePreToolGate(rawInput, opts = {}) {
     const defGit = resolveGitRootFast(effBase) || resolveGitRootFast(input.cwd) || effBase;
     const fileCache = new Map(), cfgCache = new Map();
     const readCur = (abs) => { if (!fileCache.has(abs)) { let s = ""; try { s = openNoFollowRead(abs, 512 * 1024) ?? ""; } catch {} fileCache.set(abs, s); } return fileCache.get(abs); };
-    const getCfg = (d) => { const k = resolve(d || input.cwd); if (!cfgCache.has(k)) cfgCache.set(k, loadProjectConfig(k)); return cfgCache.get(k); };
+    const getCfg = (d) => { const k = resolve(d || input.cwd); if (!cfgCache.has(k)) cfgCache.set(k, loadProjectConfig(k, null, env)); return cfgCache.get(k); };
     const edits = extractWriteOperations(toolName, input.toolArgs, input.cwd).map((op) => {
       const abs = resolve(effBase, op.path), res = resolvePathRealOrMissing(abs, 64);
       if (res.unresolvable || !res.realAbs) return { path: normalizeRelPath(abs, defGit), rawPath: normalizeRelPath(abs, defGit), gitRoot: defGit, unresolvable: true };
