@@ -117,6 +117,42 @@ test("H5-3: 주장한 테스트는 통과했어도 그 뒤 실행한 다른 검�
   assert.ok(v.rules.includes("R6"), v.text);
 }));
 
+// 테스트 뒤 저장소 밖 임시 폴더만 만지는 셸 명령은 테스트를 낡게 만들지 않는다. 저장소 안이나 기록된 다른 저장소에 쓰면 다시 돌려야 한다.
+test("C4: 테스트 뒤 저장소 밖에만 쓰는 명령(mkdir·출력 저장)은 마지막 수정으로 치지 않는다", withSandbox((sb) => {
+  const { repo, s } = passedBeforeEdit(sb);
+  const scratch = join(sb.root, "scratch-out");
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.bash(`mkdir -p ${scratch}`).res.isError, false);
+  assert.equal(s.bash("node --check src/app.mjs").res.isError, false);
+  const both = s.verify(claimFor(["src/app.mjs"], TEST_CMD, { verification_runs: [{ command: TEST_CMD, outcome: "pass" }, { command: "node --check src/app.mjs", outcome: "pass" }] }));
+  assert.equal(both.passed, true, both.text);
+  assert.equal(s.bash(`printf done > ${scratch}/done.txt`).res.isError, false);
+  const testOnly = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(testOnly.passed, true, testOnly.text);
+}));
+
+test("C4: 테스트 뒤 저장소 안에 쓰는 셸 명령은 마지막 수정이라 다시 돌리지 않은 테스트를 반려한다", withSandbox((sb) => {
+  const { repo, s } = passedBeforeEdit(sb);
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.bash("mkdir -p src/extra && touch src/extra/keep.mjs").res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs", "src/extra/keep.mjs"], TEST_CMD));
+  assert.ok(!v.passed && v.rules.includes("R6"), v.text);
+}));
+
+test("C4: 테스트 뒤 기준선에 기록된 다른 저장소에 쓰면 그 쓰기도 마지막 수정으로 친다", withSandbox((sb) => {
+  const { repo, s } = passedBeforeEdit(sb);
+  const other = sb.makeRepo();
+  s.read(join(other, "src/app.mjs"));
+  s.write(join(other, "src/app.mjs"), APP_OK);
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.bash(`touch ${other}/src/late.mjs`).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs", join(other, "src/app.mjs"), join(other, "src/late.mjs")], TEST_CMD, { inspected_files: ["src/app.mjs"] }));
+  assert.ok(!v.passed && v.rules.includes("R6"), v.text);
+}));
+
 test("L6: 하위 폴더에서 시작한 세션은 자기 폴더 기준 상대 경로, 저장소 기준 경로, 절대 경로 주장이 모두 통과한다", withSandbox((sb) => {
   const repo = sb.makeRepo();
   const cwd = join(repo, "src");
