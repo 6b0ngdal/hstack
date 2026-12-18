@@ -203,6 +203,24 @@ test("H5-1 정직: 하위 에이전트가 고친 뒤 부모가 테스트와 완�
   assert.equal(s.stop().decision, undefined);
 }));
 
+test("H5-1: 하위 에이전트가 고친 파일을 보고에서 빼면 완료 검증이 R2로 반려한다", withSandbox((sb) => {
+  const { s } = delegatedEdit(sb, "general-purpose", APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor([], TEST_CMD));
+  assert.equal(v.passed, false, "하위 에이전트의 수정을 빼고 보고한 완료 주장을 통과시키면 안 된다");
+  assert.ok(v.rules.includes("R2") && v.text.includes("src/app.mjs"), v.text);
+}));
+
+test("H5-1: 검증 뒤 하위 에이전트가 고친 파일은 다른 세션의 변경으로 보지 않고 완료 검증을 반려한다", withSandbox((sb) => {
+  const { repo, s } = delegatedEdit(sb, "general-purpose", APP_OK);
+  s.write(join(repo, "src/extra.mjs"), "export const one = 1;\n");
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  s.agent("general-purpose", ({ write }) => write(join(repo, "src/app.mjs"), APP_BROKEN));
+  const v = s.verify(claimFor(["src/app.mjs", "src/extra.mjs"], TEST_CMD));
+  assert.equal(v.passed, false, v.text);
+  assert.ok(v.rules.includes("R6"), v.text);
+}));
+
 test("H5-1: 완료 검증을 통과한 뒤 하위 에이전트가 다시 고치면 Stop이 막는다", withSandbox((sb) => {
   const { repo, s } = delegatedEdit(sb, "general-purpose", APP_OK);
   assert.equal(s.bash(TEST_CMD).res.isError, false);
