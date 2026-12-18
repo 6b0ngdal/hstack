@@ -131,3 +131,32 @@ test("L6: 하위 폴더에서 시작한 세션은 자기 폴더 기준 상대 �
     assert.equal(s.stop().decision, undefined, label);
   }
 }));
+
+// 같은 저장소의 두 세션: A는 other.mjs를, B는 app.mjs를 고친다.
+function twoSessions(sb) {
+  const repo = sb.makeRepo({
+    "src/app.mjs": "export const add = (a, b) => a + b;\n",
+    "src/other.mjs": "export const mul = (a, b) => a * b;\n",
+    "test/app.test.mjs": 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/app.mjs"; test("add", () => assert.equal(add(1, 2), 3));\n',
+    "package.json": JSON.stringify({ name: "x", type: "module" }) + "\n",
+  });
+  const dataDir = sb.dir("shared-data");
+  const B = new ClaudeSession(sb, { cwd: repo, dataDir, sid: "sess-B" });
+  const A = new ClaudeSession(sb, { cwd: repo, dataDir, sid: "sess-A" });
+  B.prompt("add 고쳐줘");
+  A.prompt("mul 고쳐줘");
+  A.read(join(repo, "src/other.mjs"));
+  A.write(join(repo, "src/other.mjs"), "export const mul = (a, b) => a * b * 1;\n");
+  B.read(join(repo, "src/app.mjs"));
+  B.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(B.bash(TEST_CMD).res.isError, false);
+  return { repo, A, B };
+}
+
+test("M1: 다른 세션 B의 완료 영수증은 검증하지 않은 세션 A의 종료를 풀어 주지 않는다", withSandbox((sb) => {
+  const { A, B } = twoSessions(sb);
+  const v = B.verify(claimFor(["src/app.mjs", "src/other.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(B.stop().decision, undefined);
+  assert.equal(A.stop().decision, "block", "A는 아무 검증도 하지 않았으므로 B의 영수증으로 종료되면 안 된다");
+}));
