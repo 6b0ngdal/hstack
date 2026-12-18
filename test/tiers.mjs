@@ -23,6 +23,7 @@ const V011_TESTS = [
 const GUARD_TESTS = [
   "squad-lock-execution.test.mjs", "tool-guard-coverage.test.mjs", "hook-entry-fail-closed.test.mjs",
   "doctor-pi-manifest.test.mjs", "pi-settle-version.test.mjs", "gate-session.test.mjs",
+  "regress-fullstack-audit.test.mjs",
 ];
 export const TIERS = Object.freeze({
   fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS, ...GUARD_TESTS],
