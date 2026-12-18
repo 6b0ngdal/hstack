@@ -371,8 +371,12 @@ export function parseClaudeTranscript(transcriptPath) {
   }
   if (!isClaude) return null;
   if (malformed) return { available: false, events: [] };
-  const pending = [...asyncSub.values(), ...bgShell];
-  return { available: hasHeader, events, hasPendingAsyncWork: pending.length > 0, lastPendingLaunchStepIndex: Math.max(-1, ...pending.map((id) => launchedAt.get(id) ?? -1)) };
+  // 아직 끝나지 않은 배경 작업마다 시작 단계와 셸 명령(하위 에이전트는 null)을 돌려준다.
+  const pendingLaunches = [
+    ...[...asyncSub.values()].map((id) => ({ stepIndex: launchedAt.get(id) ?? -1, command: null })),
+    ...[...bgShell].map((id) => ({ stepIndex: launchedAt.get(id) ?? -1, command: String(calls.get(id)?.call.args?.CommandLine ?? "") })),
+  ];
+  return { available: hasHeader, events, hasPendingAsyncWork: pendingLaunches.length > 0, pendingLaunches };
 }
 export const findSubagentType = (a = {}) => String(a?.TypeName ?? a?.subagent_type ?? a?.typeName ?? "").trim();
 export const findSubagentPrompt = (a = {}) => String(a?.Prompt ?? a?.prompt ?? "").trim();

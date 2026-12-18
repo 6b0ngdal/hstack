@@ -228,8 +228,8 @@ export function handleStop(rawInput, opts = {}) {
     const ownUnverified = Boolean(turnLedger?.available && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0)
       && !(turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex));
     if (!ownUnverified) return allow();
-    // 마지막 수정 뒤에 시작한 배경 작업(감사관·테스트)을 기다리는 종료는 막지도 세지도 않는다. 미검증 변경은 기준선에 남아 기다릴 것이 없는 다음 종료가 막는다.
-    if (turnLedger.lastPendingLaunchStepIndex > turnLedger.lastWriteStepIndex) return allow();
+    // 마지막 수정 뒤에 시작한 검증 작업(감사관·테스트)을 기다리는 종료는 막지도 세지도 않는다. 미검증 변경은 기준선에 남아 기다릴 것이 없는 다음 종료가 막는다.
+    if (turnLedger.lastPendingVerifyLaunchStepIndex > turnLedger.lastWriteStepIndex) return allow();
   }
   if (!isWorker) {
     if (baseline.blocks >= 3) {
