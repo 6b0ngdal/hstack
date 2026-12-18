@@ -157,6 +157,7 @@ test("AUDIT-PROMPTS-05: pstack 미설치 환경의 작업원 지시문은 없는
     assert.ok(brief.includes("TASK: fix"));
     const skills = join(home, ".gemini", "config", "plugins", "pstack", "skills");
     mkdirSync(join(skills, "poteto-mode"), { recursive: true });
+    writeFileSync(join(skills, "poteto-mode", "SKILL.md"), "---\nname: poteto-mode\n---\n");
     writeFileSync(join(skills, "poteto-mode", "worker.md"), "# worker\n");
     const withPstack = buildWorkerDirectivePrompt({ node, assignment: { model: "claude-opus-5-5" }, env });
     assert.equal(withPstack.split("\n")[0], `Read ${join(skills, "poteto-mode", "worker.md")} before anything else.`);
