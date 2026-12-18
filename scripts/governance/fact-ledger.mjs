@@ -191,6 +191,15 @@ export function classifyCommand(cmd) {
   if (!hasNonAnd && segs.some(isVerifyPart) && segs.every((p) => isVerifyPart(p) || isReadOnlyPart(p) || SAFE_CD_RE.test(tokenizeShellSegment(p).join(" ") || p))) return "verification";
   return segs.every(isReadOnlyPart) ? "readonly" : "mutation";
 }
+// 셸 명령이 파일을 바꿀 수 있는가: 변경 명령, 쓰기 옵션을 단 검증 명령(--fix, -u, ruff format), 위험 조각이 든 명령.
+// git add·commit만 있는 명령과 로컬 주소 읽기 curl은 작업 트리를 바꾸지 않는다.
+export function isShellWriteCommand(cmd, kind = classifyCommand(cmd)) {
+  const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim(), parts = stripped ? splitShellSegments(stripped) : [];
+  if (!stripped || isLoopbackReadOnlyCurl(stripped)) return false;
+  if (parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p))) return false;
+  const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(stripLeadingEnv(tokenizeShellSegment(p).join(" ") || p)));
+  return kind === "mutation" || verifyWrites || parts.some(segHazard);
+}
 export function isStrictlyReadOnlyShell(cmd) {
   if (typeof cmd !== "string" || !cmd.trim()) return false;
   const { segs, hasHazard } = analyzeShell(cmd.trim().replace(SAFE_REDIR_RE, " ").trim());
@@ -458,11 +467,8 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
   };
   const applyShell = (cmd, kind, outcome, stepIndex, vk = null, pk = null) => {
     base.hasShellExecution = true;
-    const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim(), parts = stripped ? splitShellSegments(stripped) : [];
-    const gitCommitOnly = parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p));
-    const loopbackRo = isLoopbackReadOnlyCurl(stripped);
-    const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(stripLeadingEnv(tokenizeShellSegment(p).join(" ") || p)));
-    if (stripped && !gitCommitOnly && !loopbackRo && (kind === "mutation" || verifyWrites || parts.some(segHazard))) {
+    if (isShellWriteCommand(cmd, kind)) {
+      const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim();
       lastShellWrite = Math.max(lastShellWrite, stepIndex);
       if (!shellTouchesOutsideOnly(stripped, cwd, gitRoot)) lastInRepoShellWrite = Math.max(lastInRepoShellWrite, stepIndex);
     }

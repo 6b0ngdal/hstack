@@ -10,7 +10,7 @@ import {
   normalizeHookInput, queueAgyContext, resolveToolArgBaseDir, shortMcpToolName,
 } from "./host/host.mjs";
 import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
-import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, shellTouchesOutsideOnly, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
+import { classifyCommand, isShellWriteCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, shellTouchesOutsideOnly, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
 import {
@@ -870,7 +870,7 @@ function decidePreToolGate(input, opts, dataDir) {
       // 하위 호출의 셸 변경은 대상을 모르더라도 그 저장소에 쓴 것으로 남긴다(부모 기록이 보지 못하므로).
       if (sideCall) {
         for (const { cmd, base } of shell.items) {
-          if (isStrictlyReadOnlyShell(cmd) || classifyCommand(cmd) !== "mutation") continue;
+          if (isStrictlyReadOnlyShell(cmd) || !isShellWriteCommand(cmd)) continue;
           const top = resolveGitTopFast(firstCdCwd(base, cmd)) || resolveGitTopFast(base);
           if (top && !shellTouchesOutsideOnly(cmd, base, top)) entries.push({ top, rel: null, side: true });
         }
