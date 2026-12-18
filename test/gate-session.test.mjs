@@ -3,9 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
-import { rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
+import { handlePreInvocation } from "../scripts/prompt-router.mjs";
+import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
+import { handleStop } from "../scripts/stop.mjs";
 import { APP_BROKEN, APP_OK, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
 
 const withSandbox = (fn) => () => { const sb = createSandbox(); try { fn(sb); } finally { sb.cleanup(); } };
@@ -501,6 +504,36 @@ test("C1: 하위 에이전트가 고친 뒤 배경 테스트를 띄우면 그 �
   assert.equal(s.stop(running("bg11")).decision, undefined);
   const b = readTurnBaseline(s.sid, s.dataDir);
   assert.ok(b.pendingUnverified && b.blocks === 0, JSON.stringify({ pending: b.pendingUnverified, blocks: b.blocks }));
+}));
+
+// Antigravity 루트가 작업원(ham-agent)에게 수정을 맡긴다. 작업원의 쓰기는 루트 대화 기록에 없고 루트 기준선의 세션 쓰기 기록에만 남는다.
+const AGY_WORKER = "agy-worker-0001";
+function agyRootDelegates(sb, { workerReported }) {
+  const repo = sb.makeRepo(), dataDir = sb.dir("data"), tp = join(sb.dir("tr"), "root.jsonl");
+  writeFileSync(tp, [
+    { step_index: 0, type: "USER_INPUT", content: "add 고쳐줘" },
+    { step_index: 1, type: "PLANNER_RESPONSE", content: "작업원에게 맡긴다", tool_calls: [{ id: "sub1", name: "invoke_subagent", args: { TypeName: "ham-agent", Prompt: "add를 고쳐라" } }] },
+    { step_index: 2, type: "GENERIC", tool_call_id: "sub1", status: "DONE", content: `Created the following subagent: {"conversationId": "${AGY_WORKER}"}` },
+  ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  handlePreInvocation({ conversationId: "agy-root", cwd: repo, transcriptPath: tp, invocationNum: 0, prompt: "add 고쳐줘" }, { dataDir });
+  const pre = handlePreToolGate({ conversationId: AGY_WORKER, rootConversationId: "agy-root", cwd: repo, toolCall: { name: "write_to_file", args: { TargetFile: join(repo, "src/app.mjs"), CodeContent: APP_BROKEN } } }, { dataDir });
+  assert.notEqual(pre?.decision, "deny", JSON.stringify(pre));
+  writeFileSync(join(repo, "src/app.mjs"), APP_BROKEN);
+  if (workerReported) appendFileSync(tp, JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE", source: "SYSTEM", content: `[Message] sender=${AGY_WORKER} content=add를 고쳤습니다.` }) + "\n");
+  const stop = (extra = {}) => handleStop({ conversationId: "agy-root", cwd: repo, transcriptPath: tp, terminationReason: "NO_TOOL_CALL", ...extra }, { dataDir });
+  return { stop, blocks: () => readTurnBaseline("agy-root", dataDir).blocks };
+}
+
+test("C1 Antigravity: 루트가 맡긴 작업원이 아직 일하는 동안의 종료는 막지도 세지도 않는다", withSandbox((sb) => {
+  const { stop, blocks } = agyRootDelegates(sb, { workerReported: false });
+  assert.equal(stop({ fullyIdle: false }).decision, undefined);
+  assert.equal(blocks(), 0);
+}));
+
+test("H5-2 Antigravity: 작업원이 고치고 보고를 마친 뒤에는 다른 배경 작업이 돌아도 검증 없는 루트의 종료를 막는다", withSandbox((sb) => {
+  const { stop, blocks } = agyRootDelegates(sb, { workerReported: true });
+  assert.equal(stop({ fullyIdle: false }).decision, "block");
+  assert.equal(blocks(), 1);
 }));
 
 // 검증이 아닌 배경 작업(dev 서버·감시기)은 고친 뒤에 띄워도 기다릴 검증이 아니다.
