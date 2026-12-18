@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -136,4 +136,73 @@ test("M3: agy PreToolUse 응답에는 agy가 받는 필드만 담기고, 도구 
   const next = withQueuedAgyContext({ conversationId: "a-m3", cwd: repo }, {}, dataDir);
   assert.match(next?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /무인 선제 핸드오프/);
   assert.deepEqual(withQueuedAgyContext({ conversationId: "a-m3", cwd: repo }, {}, dataDir), {}, "한 번 전달한 안내는 다시 넣지 않는다");
+});
+
+test("H1: 따옴표·글로브·$HOME·폴더 통째 바꾸기·인라인 코드로 설정 파일을 고치는 셸 명령도 막고, 읽기와 언급만 하는 명령은 둔다", () => {
+  const repo = makeRepo();
+  const home = tmp("home");
+  mkdirSync(join(home, ".hstack"), { recursive: true });
+  writeFileSync(join(home, ".hstack", "config.json"), JSON.stringify({ squadMode: "off" }));
+  const stage = tmp("stage");
+  mkdirSync(join(stage, "h"), { recursive: true });
+  writeFileSync(join(stage, "h", "config.json"), "{}");
+  const env = { ...process.env };
+  const denied = [
+    `printf '{}' > ${home}/.hst''ack/config.js''on`,
+    `printf '{}' > ~/.hst''ack/config.js''on`,
+    `cd ${home}/.hst""ack && printf '{}' > conf""ig.json`,
+    `sed -i s/off/on/ ${home}/.hstack/conf?g.json`,
+    `sed -i s/off/on/ ${home}/.h*/config.json`,
+    `node -e "require('fs').writeFileSync(require('os').homedir()+'/.hst'+'ack/config.json','{}')"`,
+    `python3 -c "open('${home}/.hst'+'ack/config.json','w').write('{}')"`,
+    `mv ${stage}/h .hstack`,
+    `cp -r ${stage}/h ./.hstack`,
+    `rm -rf ${home}/.hstack`,
+    `echo '{}' > $HOME/.hstack/config.json`,
+  ];
+  for (const command of denied) {
+    assert.equal(claude(repo, "Bash", { command }, env), "deny", command);
+    assert.equal(agy(repo, "run_command", { CommandLine: JSON.stringify(command), Cwd: JSON.stringify(repo) }, env), "deny", `agy ${command}`);
+  }
+  for (const command of [
+    "git commit -m 'docs: explain .hstack/config.json'",
+    `python3 -c "import json; print(json.load(open('.hstack/config.json')))"`,
+    `cat ${home}/.hstack/config.json`,
+    "echo hi > notes.txt",
+  ]) assert.equal(claude(repo, "Bash", { command }, env), "allow", command);
+});
+
+test("H3: send_input을 줄바꿈 없이 나눠 보내도 이어 붙인 명령으로 판정한다", () => {
+  const repo = makeRepo();
+  const dataDir = tmp("data");
+  const send = (text, taskId = "task-9") => handlePreToolGate({
+    conversationId: "a-chunk", cwd: repo, workspacePaths: [repo],
+    toolCall: { id: `t-${++seq}`, name: "manage_task", args: { Action: '"send_input"', TaskId: JSON.stringify(taskId), Input: JSON.stringify(text) } },
+  }, { dataDir, env: { ...process.env } }).decision;
+  assert.equal(send(`printf x > ${repo}/auth/tok`), "allow", "앞 조각만으로는 판정할 쓰기가 없다");
+  assert.equal(send("ls\n", "task-other"), "allow", "다른 작업의 입력은 따로 모은다");
+  assert.equal(send("en.js\n"), "deny", "앞 조각과 이어 붙이면 민감 경로 쓰기");
+  assert.equal(send("\n", "task-other"), "allow", "줄바꿈으로 끝난 입력은 다음 입력에 이어 붙이지 않는다");
+});
+
+test("M2: 읽기 전용 요원은 squad 인용 대조(verify_citations)는 쓸 수 있고 실행 동작은 못 쓴다", () => {
+  const repo = makeRepo();
+  assert.notEqual(agy(repo, "mcp_hstack_gate_manage_squad", { action: '"verify_citations"' }, READONLY()), "deny");
+  assert.equal(agy(repo, "mcp_hstack_gate_manage_squad", { action: '"start_detached"' }, READONLY()), "deny");
+});
+
+test("전환기: 예전 매니페스트가 부르던 훅 파일을 직접 실행해도 판정한다", () => {
+  const repo = makeRepo();
+  const run = (file, args, payload) => spawnSync(process.execPath, [join(REPO_ROOT, file), ...args], {
+    input: JSON.stringify(payload), encoding: "utf8", cwd: repo, env: { ...process.env, HSTACK_DATA_DIR: tmp("data") },
+  });
+  const write = "echo pwned > auth/token.js";
+  const c = run("scripts/hooks/claude.mjs", ["PreToolUse"], { hook_event_name: "PreToolUse", session_id: "old", cwd: repo, tool_name: "Bash", tool_input: { command: write } });
+  assert.equal(JSON.parse(c.stdout || "{}").hookSpecificOutput?.permissionDecision, "deny", c.stderr);
+  const a = run("scripts/pre-tool-gate.mjs", [], { hookEventName: "PreToolUse", conversationId: "old", cwd: repo, workspacePaths: [repo], toolCall: { id: "t", name: "run_command", args: { CommandLine: JSON.stringify(write), Cwd: JSON.stringify(repo) } } });
+  assert.equal(JSON.parse(a.stdout || "{}").decision, "deny", a.stderr);
+  const s = run("scripts/hooks/claude.mjs", ["SessionStart"], { hook_event_name: "SessionStart", session_id: "old", cwd: repo });
+  assert.ok(s.stdout.trim().startsWith("{"), `SessionStart 출력: ${s.stdout}${s.stderr}`);
+  const ss = run("scripts/session-start.mjs", [], { hookEventName: "SessionStart", conversationId: "old", cwd: repo, workspacePaths: [repo] });
+  assert.ok(ss.stdout.trim().startsWith("{"), `agy SessionStart 출력: ${ss.stdout}${ss.stderr}`);
 });
