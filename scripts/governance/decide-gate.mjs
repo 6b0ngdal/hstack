@@ -69,8 +69,10 @@ export function resolveClaimedPath(file, { root, cwd = null, known = new Set() }
   const cwdRel = normalizeRelPath(resolve(cwd, s), root);
   return known.has(cwdRel) || !known.has(rootRel) ? cwdRel : rootRel;
 }
-export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [] } = {}) {
+export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [], extraRepoWriteStepIndex = -1 } = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }, root = gitLedger?.gitRoot || ledger?.cwd || process.cwd();
+  // 검증·감사가 낡았는지는 이 저장소와 기준선에 기록된 다른 저장소에 쓴 것만으로 판단한다(임시 폴더 쓰기는 빼고). 저장소 밖 세션은 모든 쓰기를 센다.
+  const lastWrite = gitLedger?.available ? Math.max(ledger?.lastInRepoWriteStepIndex ?? ledger?.lastWriteStepIndex ?? -1, extraRepoWriteStepIndex) : (ledger?.lastWriteStepIndex ?? -1);
   const normList = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((f) => normalizeRelPath(f, root)).filter(Boolean))];
   const runs = Array.isArray(claim.verification_runs) ? claim.verification_runs : [];
   const ledgerMod = normList(ledger?.modifiedFiles ?? []), baseNonEx = normList(baselineChangedFiles).filter((f) => !isExemptDocOrAssetPath(f));
@@ -117,7 +119,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
         const mine = execs.filter((p) => matchesVerify(c, p.command)), last = mine[mine.length - 1];
         if (!mine.some((p) => p.ok)) unmatched.push(c);
         else if (!last.ok) failedLast.push(c);
-        else if (ledger.lastWriteStepIndex >= 0 && last.stepIndex <= ledger.lastWriteStepIndex) stale.push(c);
+        else if (lastWrite >= 0 && last.stepIndex <= lastWrite) stale.push(c);
       }
       if (unmatched.length) add("R5", `보고된 검증 명령의 실제 통과 실행 기록이 일치하지 않습니다: ${unmatched.slice(0, 4).join(", ")}`);
       if (failedLast.length) add("R6", `보고한 검증 명령의 마지막 실행이 실패했습니다: ${failedLast.slice(0, 4).join(", ")}. 원인을 고치고 다시 통과시키세요.`);
@@ -126,7 +128,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
     if (ledger?.available) {
       const lastFail = Number.isFinite(Number(ledger.lastFailedVerifyStepIndex)) ? Number(ledger.lastFailedVerifyStepIndex) : -1;
       if (hasPass && lastFail >= 0 && lastFail >= (ledger.lastVerifyStepIndex ?? -1)) add("R6", "마지막 검증 명령 실행이 실패했습니다. 실패 원인을 수정하고 검증을 다시 통과시키세요.");
-      if (ledger.lastWriteStepIndex >= 0 && hasPass && ledger.lastVerifyStepIndex >= 0 && ledger.lastVerifyStepIndex <= ledger.lastWriteStepIndex) add("R6", "마지막 파일 수정 이후 검증 명령을 재실행하지 않았습니다. 최종 수정 뒤 검증을 다시 실행하세요.");
+      if (lastWrite >= 0 && hasPass && ledger.lastVerifyStepIndex >= 0 && ledger.lastVerifyStepIndex <= lastWrite) add("R6", "마지막 파일 수정 이후 검증 명령을 재실행하지 않았습니다. 최종 수정 뒤 검증을 다시 실행하세요.");
     }
   }
   if (runs.some((r) => r?.outcome === "fail" && !isRedRun(r))) add("R7", "실패(fail) 상태인 검증 항목이 남아 있습니다.");
@@ -137,7 +139,7 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const needAudit = cfg.auditMode === "always" || (cfg.auditMode !== "off" && (risk.tier === "TIER_0" || risk.tier === "TIER_1"));
   if (needAudit && nonExMod.length && ledger?.available) {
     if (ledger.auditVerdict !== "pass") add("R9", `고위험(${risk.tier}: ${risk.reasonLabels.join(", ")}) 변경은 독립 감사관의 '${MARKERS.AUDIT_VERDICT_PASS}' 판정이 필요합니다.`);
-    else if (ledger.lastWriteStepIndex >= 0 && ledger.lastAuditStepIndex >= 0 && ledger.lastAuditStepIndex < ledger.lastWriteStepIndex) add("R9", "마지막 파일 수정 이후 독립 감사관 재감사를 받지 않았습니다.");
+    else if (lastWrite >= 0 && ledger.lastAuditStepIndex >= 0 && ledger.lastAuditStepIndex < lastWrite) add("R9", "마지막 파일 수정 이후 독립 감사관 재감사를 받지 않았습니다.");
   }
   const passed = violations.length === 0;
   const verificationMode = hasPass ? "pass" : (hasRed ? "expected_fail" : (hasNa ? "not_applicable" : "none"));

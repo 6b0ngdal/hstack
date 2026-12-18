@@ -28,6 +28,8 @@ const CURL_SAFE_LONG_FLAGS = new Set(["--silent", "--show-error", "--location", 
 const CURL_NUM_OPT_FLAGS = new Set(["-m", "--max-time", "--connect-timeout"]);
 const CURL_NUM_OPT_EQ_RE = /^--(?:max-time|connect-timeout)=\d+(?:\.\d+)?$/;
 const NUM_SECONDS_RE = /^\d+(?:\.\d+)?$/;
+const FILE_OP_BINS = new Set(["mkdir", "touch", "rm", "rmdir", "cp", "mv", "ln"]);
+const OUTSIDE_REDIR_RE = /(^|\s)(?:\d|&)?>>?\s*(\/[^\s;&|<>`$()'"\\]+)(?=$|\s|;|&|\|)/g;
 
 function isPathInsideRoot(filePath, rootDir) {
   if (!filePath || !rootDir) return false;
@@ -65,13 +67,17 @@ function isLoopbackReadOnlyCurl(cmd) {
 export function shellTouchesOutsideOnly(cmd, baseCwd, gitRoot) {
   if (!cmd || !gitRoot) return false;
   if (isLoopbackReadOnlyCurl(cmd)) return true;
-  const cleaned = String(cmd).trim().replace(SAFE_REDIR_RE, " ").trim();
+  const realGitRoot = resolvePathRealOrMissing(gitRoot).realAbs ?? resolve(gitRoot);
+  // 저장소 안도, 저장소를 품은 상위 폴더도 아닌 경로만 바깥이다.
+  const outside = (abs) => { const r = resolvePathRealOrMissing(abs); return Boolean(!r.unresolvable && r.realAbs && r.realAbs !== realGitRoot && !isPathInsideRoot(r.realAbs, realGitRoot) && !isPathInsideRoot(realGitRoot, r.realAbs)); };
+  // 저장소 밖 절대 경로로 보내는 출력 저장은 떼어 내고 바깥 쓰기로 센다. 그 밖의 출력 저장은 위험 조각으로 남는다.
+  let redirectOutside = false;
+  const cleaned = String(cmd).trim().replace(SAFE_REDIR_RE, " ").replace(OUTSIDE_REDIR_RE, (m, lead, target) => (outside(target) ? ((redirectOutside = true), lead) : m)).trim();
   const { segs, hasHazard } = analyzeShell(cleaned);
   if (!segs.length || hasHazard || cleaned.includes("$")) return false;
-  const realGitRoot = resolvePathRealOrMissing(gitRoot).realAbs ?? resolve(gitRoot);
   if (cleaned.includes(gitRoot) || cleaned.includes(realGitRoot)) return false;
   let curBase = resolvePathRealOrMissing(baseCwd || gitRoot).realAbs ?? resolve(baseCwd || gitRoot);
-  let sawOutsideGit = false;
+  let sawOutsideGit = redirectOutside;
   for (const seg of segs) {
     const toks = tokenizeShellSegment(seg);
     if (!toks.length) continue;
@@ -89,6 +95,13 @@ export function shellTouchesOutsideOnly(cmd, baseCwd, gitRoot) {
       continue;
     }
     if (isReadOnlyPart(seg) || isLoopbackReadOnlyCurlPart(seg)) continue;
+    // 파일 조작 명령은 대상이 모두 저장소 밖일 때만 바깥 쓰기다(옵션이 아닌 인자를 모두 경로로 본다).
+    if (FILE_OP_BINS.has(basename(bin))) {
+      const operands = toks.slice(idx + 1).filter((t) => t !== "--" && !t.startsWith("-"));
+      if (!operands.length || !operands.every((t) => outside(resolve(curBase, t)))) return false;
+      sawOutsideGit = true;
+      continue;
+    }
     if (bin === "git" || bin.endsWith("/git")) {
       if (GIT_CONFIG_EXEC_RE.test(seg) || /\b(?:--work-tree|--git-dir)\b/.test(seg)) return false;
       let targetDir = curBase;

@@ -285,11 +285,10 @@ test("AG-13: 테스트 뒤 실제 수정(셸·도구)은 계속 R6로 반려된�
   assert.equal(toolNoop.r6, true, `도구 쓰기 뒤에는 트리가 같아도 R6 유지: ${toolNoop.text}`);
 });
 
-test("RD-03: 테스트 뒤 조회 전용이 아닌 셸 단계는 트리가 같아도(외부 경로·무시된 파일·비허용 명령) R6로 반려된다", () => {
+test("RD-03: 테스트 뒤 저장소 안을 바꾸는 셸 단계는 트리가 같아도(무시된 파일·비허용 명령) R6로 반려되고, 저장소 밖에만 쓰면 반려하지 않는다(C4)", () => {
   const outside = tmp("rd03-outside");
   try {
     const cases = [
-      ["outside", (repo) => shellRows(repo, `echo x > ${join(outside, "o.txt")}`)],
       ["dotenv", (repo) => shellRows(repo, "echo API_MODE=broken >> .env"), (repo, git) => { writeFileSync(join(repo, ".gitignore"), ".env\n"); git(["add", ".gitignore"]); git(["commit", "-qm", "ignore"]); }],
       ["sort-o", (repo) => shellRows(repo, "sort -o src/app.mjs src/app.mjs")],
     ];
@@ -298,6 +297,8 @@ test("RD-03: 테스트 뒤 조회 전용이 아닌 셸 단계는 트리가 같�
       assert.equal(r.rejected, true, `[${tag}] ${r.text}`);
       assert.equal(r.r6, true, `[${tag}] ${r.text}`);
     }
+    const out = r6Scenario("rd03-outside", (repo) => shellRows(repo, `echo x > ${join(outside, "o.txt")}`));
+    assert.equal(out.r6, false, `[outside] ${out.text}`);
   } finally { rmSync(outside, { recursive: true, force: true }); }
 });
 

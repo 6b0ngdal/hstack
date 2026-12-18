@@ -193,7 +193,9 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
     }
     return true;
   });
-  return { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec };
+  // 기준선에 기록된 다른 저장소에 마지막으로 쓴 단계: 검증·감사가 낡았는지 볼 때 이 저장소의 쓰기와 함께 센다.
+  const extraRepoWriteStepIndex = Math.max(-1, ...activeExtraRepos.map((r) => ledgerForExtraRepo(r.repoTop)?.lastInRepoWriteStepIndex ?? -1));
+  return { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex };
 }
 export async function delegateFreshRpc(msg, { host = "" } = {}) {
   try {
@@ -241,7 +243,7 @@ export function createMcpServerHandler(defaults = {}) {
       const isWorker = ctx.host === HOSTS.ANTIGRAVITY && Boolean(baseKey && ctx.conversationId && ctx.conversationId !== baseKey);
       const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, missingTops, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
       const claimedModRaw = Array.isArray(args?.modified_files) ? args.modified_files : [];
-      const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec } = filterOwnedExtraRepos({
+      const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec, extraRepoWriteStepIndex } = filterOwnedExtraRepos({
         extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir, baseline,
       });
       const activeExtraTopSet = new Set(activeExtraRepos.map((r) => r.repoTop));
@@ -291,7 +293,7 @@ export function createMcpServerHandler(defaults = {}) {
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
       const ownFiles = new Set([...sessionWritesIn(baseline, curTop).files, ...(ledger?.inRepoModifiedFiles ?? []).map((f) => normalizeRelPath(f, curTop))]);
       const foreignFiles = curTop && baseKey ? [...foreignSessionFiles(baseKey, curTop, ctx.dataDir)].filter((f) => !ownFiles.has(f)).map((f) => join(curTop, f)) : [];
-      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles });
+      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles, extraRepoWriteStepIndex });
       // 이 세션이 쓴 저장소가 사라졌으면 그 안의 변경은 확인할 수 없다. unverified_scope에 그 경로를 적어 공개해야 통과한다.
       const scope = (Array.isArray(args?.unverified_scope) ? args.unverified_scope : []).map((x) => String(x ?? ""));
       const missingUndisclosed = missingTops.filter((rt) => (sessionWritesIn(baseline, rt).lastAtMs > 0 || inRepoClaimed(rt).length > 0) && !scope.some((x) => x.includes(rt)));
@@ -639,15 +641,14 @@ function runCliVerify(argv) {
   const ledger = tp
     ? (() => { const r = readTurnLedger(tp, rCwd, { dataDir: dDir }); const next = Math.max(r.lastWriteStepIndex ?? 0, r.lastVerifyStepIndex ?? 0, r.lastFailedVerifyStepIndex ?? 0) + 1; return { ...r, verificationCommands: [...(r.verificationCommands ?? []), { command: verifyCmd, stepIndex: next, outcome: "pass" }], lastVerifyStepIndex: next }; })()
     : { available: true, host: HOSTS.ANTIGRAVITY, cwd: rCwd, modifiedFiles: [...new Set([...mod, ...baseChanged])], inspectedFiles: [...insp], verificationCommands: [{ command: verifyCmd, stepIndex: 2, outcome: "pass" }], failedVerifyCommands: [], destructiveSignals: [], lastWriteStepIndex: 1, lastVerifyStepIndex: 2, lastFailedVerifyStepIndex: -1, auditVerdict: null, lastAuditStepIndex: -1 };
-  const cliExtraUnrec = tp
-    ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir, baseline }).filteredExtraUnrec
-    : extraUnrec;
+  const owned = tp ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir, baseline }) : null;
+  const cliExtraUnrec = owned ? owned.filteredExtraUnrec : extraUnrec;
   const missingWritten = missingTops.filter((rt) => sessionWritesIn(baseline, rt).lastAtMs > 0);
   const extraVs = [
     ...(cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : []),
     ...missingWritten.map((rt) => ({ rule: "R6", message: `이 세션이 쓴 저장소가 디스크에서 사라졌습니다: ${rt}. 그 안에서 바꾼 내용은 확인할 수 없습니다.` })),
   ];
-  const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra, cwd: rCwd });
+  const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra, cwd: rCwd, extraRepoWriteStepIndex: owned?.extraRepoWriteStepIndex ?? -1 });
   const vs = [...(decision.violations ?? []), ...extraVs, ...(nativeFail ? [{ rule: nativeFail.rule || "R7", message: formatNativeFailureMessage(nativeFail) }] : [])];
   const ok = decision.passed && !extraVs.length && !fpUnavail && !nativeFail;
   const defer = !ok && !extraVs.length && !fpUnavail && !nativeFail && isWorker && vs.length > 0 && vs.every((v) => v.rule === "R9");

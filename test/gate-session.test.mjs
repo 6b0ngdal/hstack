@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
 import { rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
 import { APP_BROKEN, APP_OK, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
 
@@ -151,6 +151,15 @@ test("C4: 테스트 뒤 저장소 안에 쓰는 셸 명령은 마지막 수정�
   assert.equal(s.bash(TEST_CMD).res.isError, false);
   assert.equal(s.bash("mkdir -p src/extra && touch src/extra/keep.mjs").res.isError, false);
   const v = s.verify(claimFor(["src/app.mjs", "src/extra/keep.mjs"], TEST_CMD));
+  assert.ok(!v.passed && v.rules.includes("R6"), v.text);
+}));
+
+test("C4: 테스트 뒤 저장소를 품은 상위 폴더를 건드리는 명령은 저장소 쓰기로 친다", withSandbox((sb) => {
+  const { repo, s } = passedBeforeEdit(sb);
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.bash(`touch ${dirname(repo)}`).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
   assert.ok(!v.passed && v.rules.includes("R6"), v.text);
 }));
 
