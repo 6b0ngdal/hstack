@@ -238,9 +238,10 @@ function manifestHashes(root, recSym = false) {
   return map;
 }
 
+// allowedTop이 null이면 최상위 이름은 보지 않는다. Pi가 git·npm으로 받은 사본은 .git, test/ 같은 항목을 더 가진다.
 function matchManifest(srcH, dstRoot, allowedTop) {
   if (!existsSync(dstRoot) || isSymlink(dstRoot)) return false;
-  for (const n of readdirSync(dstRoot)) if (!allowedTop.has(n) && !isHostOwned(n)) return false;
+  if (allowedTop) for (const n of readdirSync(dstRoot)) if (!allowedTop.has(n) && !isHostOwned(n)) return false;
   const dstH = manifestHashes(dstRoot, true);
   if (srcH.size !== dstH.size) return false;
   for (const [k, v] of srcH.entries()) if (dstH.get(k) !== v) return false;
@@ -577,8 +578,11 @@ export function runDoctor(opts = {}) {
   const agyOk = existsSync(join(agyDst, "scripts", "prompt-router.mjs")) && !isSymlink(agyDst) && (resolve(root) === resolve(agyDst) || matchManifest(srcH, agyDst, allowedTop));
   const { valid: cValid, broken: cBroken } = inspectClaudeInstalls(env);
   const claudeOk = !cBroken.length && cValid.length > 0 && cValid.every((p) => resolve(root) === resolve(p) || matchManifest(srcH, p, allowedTop));
-  const piPkg = hosts.pi.resolvedRoot ? readJsonSafe(join(hosts.pi.resolvedRoot, "package.json"), null) : null;
-  const piOk = Boolean(hosts.pi.present && hosts.pi.declared && piPkg?.version && rootPkg?.version && piPkg.version === rootPkg.version);
+  const piRoot = hosts.pi.resolvedRoot;
+  const piPkg = piRoot ? readJsonSafe(join(piRoot, "package.json"), null) : null;
+  const realOrSelf = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const piIsCheckout = Boolean(piRoot && realOrSelf(piRoot) === realOrSelf(root));
+  const piOk = Boolean(hosts.pi.present && hosts.pi.declared && piRoot && (piIsCheckout || matchManifest(srcH, piRoot, null)));
 
   const anyHostInstalled = agyOk || claudeOk || piOk;
   if (hosts.antigravity.present || resolve(root) === resolve(agyDst)) {
@@ -606,9 +610,9 @@ export function runDoctor(opts = {}) {
     } else if (hosts.pi.sources.length > 1) {
       add("D7_pi_installed", "fail", `Pi에 hstack이 ${hosts.pi.sources.length}번 선언되어 도구 이름 충돌로 pi가 시작되지 않음: ${hosts.pi.sources.join(", ")} (하나만 남기고 pi remove <출처> 실행)`, "pi");
     } else if (!piOk) {
-      add("D7_pi_installed", "fail", `Pi 선언 패키지 버전 불일치(${piPkg?.version ?? "unknown"} vs ${rootPkg?.version ?? "unknown"})`, "pi");
+      add("D7_pi_installed", "fail", `Pi 설치본 내용이 체크아웃과 다름: ${piRoot ?? hosts.pi.source} (Pi 패키지 ${piPkg?.version ?? "unknown"}, 체크아웃 ${rootPkg?.version ?? "unknown"}; pi update 또는 setup 재실행 필요)`, "pi");
     } else {
-      add("D7_pi_installed", "pass", `pi: ${hosts.pi.source} (${piPkg.version})`, "pi");
+      add("D7_pi_installed", "pass", `pi: ${hosts.pi.source} (${piPkg?.version ?? "unknown"}, ${piIsCheckout ? "체크아웃 직접 참조" : "내용 일치"})`, "pi");
     }
   } else {
     add("D7_pi_installed", "skip", "pi 미설치", "pi");
