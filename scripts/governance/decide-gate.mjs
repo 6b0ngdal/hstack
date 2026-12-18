@@ -99,9 +99,19 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
     if (ledger?.available && hasPass && !actualVerify.length) add("R5", "보고된 검증 명령의 실제 통과 실행 기록이 현재 턴 트랜스크립트에서 확인되지 않았습니다.");
     if (ledger?.available && !hasPass && hasRed && !actualFail.length) add("R5", "의도적 실패 테스트(expected_fail) 보고 시 실제 실패 기록이 필요합니다.");
     if (ledger?.available && hasPass && actualVerify.length) {
-      const claimedPass = runs.filter((r) => r?.outcome === "pass" && String(r.command ?? "").trim()).map((r) => normCmd(r.command));
-      const unmatched = claimedPass.filter((c) => !actualVerify.some((p) => matchesVerify(c, p.command)));
+      // 주장한 명령마다 가장 마지막 실행을 본다: 통과 기록이 없으면 R5, 마지막 실행이 실패이거나 마지막 수정 이전이면 R6.
+      const execs = [...actualVerify.map((p) => ({ ...p, ok: true })), ...actualFail.map((p) => ({ ...p, ok: false }))].sort((a, b) => a.stepIndex - b.stepIndex);
+      const claimedPass = [...new Set(runs.filter((r) => r?.outcome === "pass" && String(r.command ?? "").trim()).map((r) => normCmd(r.command)))];
+      const unmatched = [], failedLast = [], stale = [];
+      for (const c of claimedPass) {
+        const mine = execs.filter((p) => matchesVerify(c, p.command)), last = mine[mine.length - 1];
+        if (!mine.some((p) => p.ok)) unmatched.push(c);
+        else if (!last.ok) failedLast.push(c);
+        else if (ledger.lastWriteStepIndex >= 0 && last.stepIndex <= ledger.lastWriteStepIndex) stale.push(c);
+      }
       if (unmatched.length) add("R5", `보고된 검증 명령의 실제 통과 실행 기록이 일치하지 않습니다: ${unmatched.slice(0, 4).join(", ")}`);
+      if (failedLast.length) add("R6", `보고한 검증 명령의 마지막 실행이 실패했습니다: ${failedLast.slice(0, 4).join(", ")}. 원인을 고치고 다시 통과시키세요.`);
+      if (stale.length) add("R6", `보고한 검증 명령을 마지막 파일 수정 뒤에 다시 실행하지 않았습니다: ${stale.slice(0, 4).join(", ")}. 최종 수정 뒤 다시 실행하세요.`);
     }
     if (ledger?.available) {
       const lastFail = Number.isFinite(Number(ledger.lastFailedVerifyStepIndex)) ? Number(ledger.lastFailedVerifyStepIndex) : -1;
