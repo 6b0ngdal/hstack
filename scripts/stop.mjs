@@ -11,7 +11,7 @@ import { resetSessionFieldIfPresent, updateSessionState } from "./governance/han
 import {
   clearTurnBaseline, computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffTreesChangedFiles,
   filterGitIgnoredFiles, findUnverifiedIgnoredWrites, hasConcurrentRepoBaseline, hasTreeReceipt, hasWorkerTreeReceipt,
-  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead, sessionWritesIn,
+  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead, sessionWritesIn, setTurnBaselinePending,
 } from "./governance/tree-receipt.mjs";
 import { listUnnotifiedFinishedRuns, markNotified } from "./ulw/control.mjs";
 
@@ -123,7 +123,8 @@ export function handleStop(rawInput, opts = {}) {
     return allow();
   };
   if (input.host === HOSTS.ANTIGRAVITY && input.terminationReason && input.terminationReason !== "NO_TOOL_CALL") return allow();
-  if (isBusy) return allow();
+  // 배경 작업을 기다리는 종료도 트리 검사는 한다. 작업원과 기준선 없는 세션은 예전처럼 기다림을 허용한다.
+  if (isBusy && (isWorker || !key)) return allow();
   if (!key) return fallbackLedger();
   // 읽기 전용 서브에이전트는 파일/셸 쓰기가 0건이면(readonly 셸만 실행했어도) 루트 기준선을 보존하고 즉시 허용
   if (isWorker && input.transcriptPath) {
@@ -134,11 +135,13 @@ export function handleStop(rawInput, opts = {}) {
   const baseline = readTurnBaseline(key, dataDir, input.cwd);
   // 하위 에이전트·작업원의 쓰기는 부모 대화 기록에 보이지 않으므로 기준선의 세션 쓰기 기록으로 본다.
   const sideAtMs = sessionWritesIn(baseline).sideAtMs, sideRepo = (top) => sessionWritesIn(baseline, top).sideAtMs > 0;
+  // 이전 턴에서 미검증 변경을 남긴 채 이어진 기준선이면 이번 턴에 쓰기가 없어도 무변경 지름길을 쓰지 않는다.
+  const carried = baseline.pendingUnverified;
   if (!isWorker && turnLedger?.available) {
     // 본 대화창이 마지막 쓰기 이후 이미 완료 검증 게이트를 통과했다면 타 세션의 후속 편집으로 중복 재차단하지 않음
     if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex && baseline.lastGatePassAtMs >= sideAtMs) return checkProseAtStop();
     // 본 대화창이 읽기·조회 도구만 실행하고 쓰기는 0건이면 타 세션의 cwd 변경에 오염되지 않고 즉시 통과
-    if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs) return checkProseAtStop();
+    if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs && !carried) return checkProseAtStop();
   }
   if (!baseline.exists) return checkProseAtStop();
   const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
@@ -152,7 +155,7 @@ export function handleStop(rawInput, opts = {}) {
       if (fb?.decision === "block") nonGitReason = fb.reason; else return fb;
     } else if (bt) repoEntries.push([input.cwd, bt]);
   }
-  if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs
+  if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs && !carried
     && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
     return checkProseAtStop();
   }
@@ -170,7 +173,7 @@ export function handleStop(rawInput, opts = {}) {
   let inspectedOwnedRepo = false;
   for (const [repoTop, baseTree] of repoEntries) {
     const rl = ledgerForRepo(repoTop);
-    if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop)
+    if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop) && !carried
       && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
       continue;
     }
@@ -206,7 +209,18 @@ export function handleStop(rawInput, opts = {}) {
     const l = getLedger();
     if (Boolean(l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0)) || sideAtMs > 0 || hasDirtyGit([...failedTops])) unverified = "FINGERPRINT_UNAVAILABLE";
   }
-  if (!unverified) return checkProseAtStop();
+  if (!unverified) {
+    if (isBusy && carried) setTurnBaselinePending(key, false, dataDir);
+    return checkProseAtStop();
+  }
+  if (isBusy) {
+    // 배경 작업을 기다리며 끝나는 턴: 미검증 변경을 기준선에 남겨 다음 질문이 덮지 못하게 하고,
+    // 부모가 직접 고친 미검증 코드가 있을 때만 막는다(배경 작업이 끝나며 생길 변경은 다음 Stop이 검사한다).
+    setTurnBaselinePending(key, true, dataDir);
+    const ownUnverified = Boolean(turnLedger?.available && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0)
+      && !(turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex));
+    if (!ownUnverified) return allow();
+  }
   if (!isWorker) {
     if (baseline.blocks >= 3) {
       clearTurnBaseline(key, dataDir);

@@ -211,6 +211,8 @@ export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turn
     return withFileLock(baseLock(cid, dataDir), () => {
       const cur = readTurnBaseline(cid, dataDir);
       if (!force && cur.exists && cur.turnKey !== null && turnKey !== null && cur.turnKey === turnKey) return false;
+      // 배경 작업을 기다리며 미검증 변경을 남기고 끝난 기준선은 새 질문이 와도 바꾸지 않는다(그 변경이 새 기준선에 묻히지 않도록).
+      if (cur.pendingUnverified) return false;
       try { rmSync(join(resolve(dataDir), "git-objects", sha256(cid)), { recursive: true, force: true }); } catch {}
       try { unlinkSync(verifyTreesPath(cid, dataDir)); } catch {}
       try { rmSync(join(resolve(dataDir), "worker-receipts", sha256(cid)), { recursive: true, force: true }); } catch {}
@@ -247,6 +249,18 @@ export function recordTurnGateOutcome(cid, outcome = {}, dataDir = defaultDataDi
       const r = readJsonSafe(p, null);
       if (!r) return false;
       writeJsonAtomic(p, { ...r, ...(outcome.passed ? { lastGatePassAtMs: Date.now() } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
+      return true;
+    });
+  } catch { return false; }
+}
+export function setTurnBaselinePending(cid, pending, dataDir = defaultDataDir()) {
+  const p = baselinePath(cid, dataDir);
+  if (!cid || !existsSync(p) || isSymlink(p)) return false;
+  try {
+    return withFileLock(baseLock(cid, dataDir), () => {
+      const r = readJsonSafe(p, null);
+      if (!r || (r.pendingUnverified === true) === Boolean(pending)) return false;
+      writeJsonAtomic(p, { ...r, pendingUnverified: Boolean(pending) }, 0o600);
       return true;
     });
   } catch { return false; }
