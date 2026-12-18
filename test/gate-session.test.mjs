@@ -443,6 +443,40 @@ test("C1: 고친 뒤 배경으로 돌린 테스트를 기다리는 종료는 막
   assert.equal(s.stop().decision, undefined);
 }));
 
+// 검증이 아닌 배경 작업(dev 서버·감시기)은 고친 뒤에 띄워도 기다릴 검증이 아니다.
+function brokenEditThenDevServer(sb) {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고치고 dev 서버 띄워줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  startDevServer(s);
+  return { repo, s };
+}
+
+test("C1 반례: 고친 뒤 배경으로 띄운 dev 서버는 검증 대기가 아니므로 그 종료를 막고 센다", withSandbox((sb) => {
+  const { s } = brokenEditThenDevServer(sb);
+  assert.equal(s.stop().decision, "block", "고친 뒤 띄운 dev 서버를 검증 대기로 보면 안 된다");
+  const b = readTurnBaseline(s.sid, s.dataDir);
+  assert.ok(b.pendingUnverified && b.blocks === 1, JSON.stringify({ pending: b.pendingUnverified, blocks: b.blocks }));
+}));
+
+test("C1 반례: dev 서버가 계속 도는 동안 쓰기 없이 이어진 다음 종료도 막는다", withSandbox((sb) => {
+  const { repo, s } = brokenEditThenDevServer(sb);
+  s.stop();
+  for (let i = 0; i < 2; i++) {
+    s.read(join(repo, "src/app.mjs"));
+    assert.equal(s.stop().decision, "block", `쓰기 없이 이어진 ${i + 1}번째 종료`);
+  }
+}));
+
+test("C1: dev 서버와 함께 고친 뒤 배경 테스트를 돌리면 그 테스트를 기다리는 종료는 막지 않는다", withSandbox((sb) => {
+  const { s } = brokenEditThenDevServer(sb);
+  s.tool("Bash", { command: TEST_CMD, run_in_background: true }, () => ({ out: "Command running in background with ID: bg8", isError: false, toolUseResult: { backgroundTaskId: "bg8" } }));
+  assert.equal(s.stop().decision, undefined);
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 0);
+}));
+
 // 하위 에이전트가 기준선에 없던 별도 저장소(변이 복사본)에서 일하고, 그 저장소가 세션 밖에서 지워진다.
 function scratchRepoRemoved(sb, { writeInside }) {
   const repo = sb.makeRepo(), scratch = sb.makeRepo();
