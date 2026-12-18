@@ -1,5 +1,5 @@
 // 계층 3 훅: Stop (작업 트리 변경·영수증 기반 미검증 수정 차단 + 인간 문체 이중 모드 점검)
-import { computeWorkspaceKey, defaultDataDir, isMainModule, resolveGitRootFast, runHookCli } from "./core/io.mjs";
+import { computeWorkspaceKey, defaultDataDir, resolveGitRootFast } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeHumanProse, formatDiscourseFeedback,
   formatProseFeedback, resolveEffectiveProseMode,
@@ -233,4 +233,3 @@ export function handleStop(rawInput, opts = {}) {
   }
   return block("[완료 검증 누락] 작업 트리에 미검증 변경이 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 영수증이 없습니다. 검증 명령은 파이프·`;`·`||` 없이 단독 또는 `&&`로만 실행한 뒤 완료 검증을 통과하세요.");
 }
-if (isMainModule(import.meta.url)) runHookCli((raw) => handleStop(raw));

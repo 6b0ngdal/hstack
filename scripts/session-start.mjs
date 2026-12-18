@@ -1,4 +1,3 @@
-import { isMainModule, runHookCli } from "./core/io.mjs";
 import { agyContext, HOSTS, normalizeHookInput } from "./host/host.mjs";
 import {
   ANCHOR_KO_THINKING, HAM_MODE_SESSION_CONTEXT, HAM_MODE_SESSION_CONTEXT_NO_SQUAD,
@@ -63,7 +62,4 @@ export function buildSessionStartText(rawInput, opts = {}) {
 }
 export function handleSessionStart(rawInput, opts = {}) {
   return agyContext(buildSessionStartText(rawInput, opts));
-}
-if (isMainModule(import.meta.url)) {
-  runHookCli((raw) => handleSessionStart(raw));
 }

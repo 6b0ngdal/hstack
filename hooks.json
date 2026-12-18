@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./scripts/session-start.mjs",
+        "command": "node ./scripts/hooks/entry.mjs agy session-start",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ./scripts/prompt-router.mjs",
+        "command": "node ./scripts/hooks/entry.mjs agy prompt-router",
         "timeout": 5
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/pre-tool-use.mjs",
+            "command": "node ./scripts/hooks/entry.mjs agy pre-tool-use",
             "timeout": 5
           }
         ]
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./scripts/pre-tool-gate.mjs",
+            "command": "node ./scripts/hooks/entry.mjs agy pre-tool-gate",
             "timeout": 5
           }
         ]
@@ -39,14 +39,14 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "node ./scripts/post-invocation.mjs",
+        "command": "node ./scripts/hooks/entry.mjs agy post-invocation",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node ./scripts/stop.mjs",
+        "command": "node ./scripts/hooks/entry.mjs agy stop",
         "timeout": 5
       }
     ]

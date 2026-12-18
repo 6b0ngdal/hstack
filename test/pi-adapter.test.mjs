@@ -73,14 +73,14 @@ function makeFakeCtx(cwd, sessionId = "pi-sess-1", sessionFile = null, extra = {
   };
 }
 
-test("S5-1: 가짜 pi 객체로 pi/index.js를 실행하면 등록된 이벤트·도구·명령이 PI_RESERVED_NAMES와 정확히 같다", () => {
+test("S5-1: 가짜 pi 객체로 pi/index.js를 실행하면 등록된 이벤트·도구·명령이 PI_RESERVED_NAMES와 정확히 같다", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "hstack-s5-1-"));
   const prevHost = process.env.HSTACK_HOST;
   const prevData = process.env.HSTACK_DATA_DIR;
   try {
     process.env.HSTACK_DATA_DIR = join(tmp, "data");
     const pi = makeFakePi();
-    hstackPiEntry(pi);
+    await hstackPiEntry(pi);
     assert.deepEqual([...pi._tools.keys()].sort(), [...PI_RESERVED_NAMES.tools].sort());
     assert.deepEqual([...pi._commands.keys()].sort(), [...PI_RESERVED_NAMES.commands].sort());
     assert.deepEqual([...pi._handlers.keys()].sort(), [...PI_RESERVED_NAMES.events].sort());

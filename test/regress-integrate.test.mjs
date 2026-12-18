@@ -27,11 +27,8 @@ mkdirSync(process.env.HOME, { recursive: true });
 test.after(() => rmSync(ROOT, { recursive: true, force: true }));
 let seq = 0;
 const tmp = (name) => { const d = join(ROOT, `${name}-${++seq}`); mkdirSync(d, { recursive: true }); return d; };
-const ENTRY_FILES = [
-  "scripts/setup.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs", "scripts/pre-tool-gate.mjs",
-  "scripts/session-start.mjs", "scripts/pre-tool-use.mjs", "scripts/prompt-router.mjs", "scripts/stop.mjs",
-  "scripts/post-invocation.mjs", "test/tiers.mjs",
-];
+const ENTRY_FILES = ["scripts/setup.mjs", "scripts/mcp/server.mjs", "test/tiers.mjs"];
+const AGY_HOOKS = ["session-start", "prompt-router", "pre-tool-use", "pre-tool-gate", "post-invocation", "stop"];
 const fakeBin = (dir, name, body = "#!/bin/sh\nexit 0\n") => { mkdirSync(dir, { recursive: true }); const p = join(dir, name); writeFileSync(p, body); chmodSync(p, 0o755); return p; };
 
 test("AUDIT-MANIFEST-01: 심링크로 닿은 플러그인 루트에서도 모든 진입점이 실제로 실행된다", () => {
@@ -47,17 +44,18 @@ test("AUDIT-MANIFEST-01: 심링크로 닿은 플러그인 루트에서도 모든
     return { status: r.status, out: String(r.stdout ?? "").trim(), err: String(r.stderr ?? "") };
   };
   const preTool = JSON.stringify({ hook_event_name: "PreToolUse", session_id: "s1", cwd: ws, tool_name: "Write", tool_input: { file_path: join(ws, "loopa"), content: "x" } });
-  const gate = run("scripts/hooks/claude.mjs", ["PreToolUse"], preTool);
+  const gate = run("scripts/hooks/entry.mjs", ["claude", "PreToolUse"], preTool);
   assert.ok(gate.out.includes("\"deny\""), `심링크 경유 Claude PreToolUse 거부 필요: ${JSON.stringify(gate)}`);
-  const probe = run("scripts/hooks/claude.mjs", ["UserPromptSubmit"], JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "d", cwd: ws, prompt: "[hstack:doctor-probe]" }));
+  const probe = run("scripts/hooks/entry.mjs", ["claude", "UserPromptSubmit"], JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "d", cwd: ws, prompt: "[hstack:doctor-probe]" }));
   assert.ok(probe.out.includes("doctor-ok"), JSON.stringify(probe));
   const mcp = run("scripts/mcp/server.mjs", [], JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
   assert.ok(mcp.out.includes("verify_completion"), JSON.stringify(mcp));
   const doctor = run("scripts/setup.mjs", ["doctor"]);
   assert.ok(doctor.out.includes("\"action\": \"doctor\""), JSON.stringify(doctor));
-  for (const rel of ["scripts/pre-tool-gate.mjs", "scripts/session-start.mjs", "scripts/pre-tool-use.mjs", "scripts/prompt-router.mjs", "scripts/stop.mjs", "scripts/post-invocation.mjs"]) {
-    const r = run(rel, [], JSON.stringify({ cwd: ws }));
-    assert.notEqual(r.out, "", `${rel} 심링크 경유 실행 시 빈 출력: ${JSON.stringify(r)}`);
+  for (const name of AGY_HOOKS) {
+    const r = run("scripts/hooks/entry.mjs", ["agy", name], JSON.stringify({ cwd: ws }));
+    assert.notEqual(r.out, "", `agy ${name} 심링크 경유 실행 시 빈 출력: ${JSON.stringify(r)}`);
+    assert.equal(r.err.includes("훅로드실패차단"), false, `agy ${name} 심링크 경유 로드 실패: ${JSON.stringify(r)}`);
   }
   const tier = run("test/tiers.mjs", ["no-such-tier"]);
   assert.equal(tier.status, 2, JSON.stringify(tier));

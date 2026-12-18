@@ -373,7 +373,7 @@ function runD13PiExtensionProbe(root) {
     };
     const fn = typeof mod.default === "function" ? mod.default : null;
     if (!fn) { process.stdout.write(JSON.stringify({ ok: false, error: "no default export" })); process.exit(0); }
-    fn(pi);
+    await fn(pi);
     process.stdout.write(JSON.stringify({ ok: true, tools, commands, events }));
   `;
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe, entry], {
@@ -558,7 +558,7 @@ export function runDoctor(opts = {}) {
   const req = [
     "pi/index.js", "scripts/hooks/pi.mjs", "scripts/hooks/pi-agent.mjs", "scripts/host/pi-transcript.mjs",
     "scripts/session-start.mjs", "scripts/prompt-router.mjs", "scripts/pre-tool-use.mjs", "scripts/pre-tool-gate.mjs",
-    "scripts/post-invocation.mjs", "scripts/stop.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs",
+    "scripts/post-invocation.mjs", "scripts/stop.mjs", "scripts/hooks/entry.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs",
     "scripts/loop2/runner.mjs", "scripts/ulw/control.mjs", "scripts/ulw/review.mjs", "scripts/ulw/criteria.mjs",
     "scripts/ulw/router.mjs", "scripts/ulw/worktree.mjs", "scripts/ulw/runners.mjs", "scripts/ulw/library.mjs", "scripts/ulw/engine.mjs",
     "scripts/governance/builtin-subagent.mjs", "scripts/pstack/catalog.mjs", "scripts/pstack/router.mjs", "scripts/pstack/sync.mjs",
@@ -637,7 +637,7 @@ export function runDoctor(opts = {}) {
 
   // D11: Claude 없으면 skip (레거시 2호스트 샌드박스는 기존 동작 유지)
   if (hosts.claude.present || legacyTwoHost) {
-    const cProbe = spawnSync(process.execPath, [join(root, "scripts/hooks/claude.mjs"), "UserPromptSubmit"], { input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "doc", cwd: root, prompt: "[hstack:doctor-probe]" }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
+    const cProbe = spawnSync(process.execPath, [join(root, "scripts/hooks/entry.mjs"), "claude", "UserPromptSubmit"], { input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "doc", cwd: root, prompt: "[hstack:doctor-probe]" }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
     add("D11_claude_hook_cli", String(safeParseJson(cProbe.stdout, {})?.hookSpecificOutput?.additionalContext ?? "").includes("[hstack:doctor-ok]"), "Claude hook CLI probe", "claude");
   } else {
     add("D11_claude_hook_cli", "skip", "claude 미설치", "claude");
@@ -665,7 +665,7 @@ export function runDoctor(opts = {}) {
 
   // --live 점검 (L1~L7)
   if (opts.live) {
-    const l1 = spawnSync(process.execPath, [join(root, "scripts/prompt-router.mjs")], { input: JSON.stringify({ prompt: "[hstack:doctor-probe]", cwd: root }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
+    const l1 = spawnSync(process.execPath, [join(root, "scripts/hooks/entry.mjs"), "agy", "prompt-router"], { cwd: root, input: JSON.stringify({ prompt: "[hstack:doctor-probe]", cwd: root }), encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
     add("L1_agy_hook_spawn", l1.status === 0 && l1.stdout.includes("[hstack:doctor-ok]"), `exit=${l1.status}`, "common");
     const l2 = spawnSync(process.execPath, [join(root, "scripts/mcp/server.mjs"), "--cli", "handoff", "list", "--cwd", root], { encoding: "utf8", env: { ...env, HSTACK_DATA_DIR: dataDir } });
     add("L2_handoff_cli_spawn", l2.status === 0 && l2.stdout.includes("snapshots"), `exit=${l2.status}`, "common");

@@ -1,5 +1,5 @@
 // 계층 3 훅: PostInvocation (한국어 사고·응답 비중, 인간 전문가 문체 및 답변 구성 비차단 점검)
-import { defaultDataDir, isMainModule, runHookCli } from "./core/io.mjs";
+import { defaultDataDir } from "./core/io.mjs";
 import {
   analyzeDiscourseStructure, analyzeField, analyzeHumanProse, formatDiscourseFeedback,
   formatProseFeedback, isExplicitForeignRequest, resolveEffectiveProseMode,
@@ -44,7 +44,4 @@ export function handlePostInvocation(rawInput, opts = {}) {
     }
   }
   return msgs.length ? agyContext(msgs.join("\n")) : {};
-}
-if (isMainModule(import.meta.url)) {
-  runHookCli((raw) => handlePostInvocation(raw));
 }
