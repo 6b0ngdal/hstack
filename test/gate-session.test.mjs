@@ -115,3 +115,19 @@ test("H5-3: 주장한 테스트는 통과했어도 그 뒤 실행한 다른 검�
   assert.equal(v.passed, false, "마지막 검증 실행의 실패를 숨긴 보고는 반려해야 한다");
   assert.ok(v.rules.includes("R6"), v.text);
 }));
+
+test("L6: 하위 폴더에서 시작한 세션은 자기 폴더 기준 상대 경로, 저장소 기준 경로, 절대 경로 주장이 모두 통과한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const cwd = join(repo, "src");
+  const cmd = "cd .. && node --test test/app.test.mjs";
+  for (const [label, path] of [["자기 폴더 기준", "app.mjs"], ["저장소 기준", "src/app.mjs"], ["절대 경로", join(cwd, "app.mjs")]]) {
+    const s = new ClaudeSession(sb, { cwd });
+    s.prompt("add 고쳐줘");
+    s.read(join(cwd, "app.mjs"));
+    s.write(join(cwd, "app.mjs"), `${APP_OK}// ${label}\n`);
+    assert.equal(s.bash(cmd).res.isError, false);
+    const v = s.verify(claimFor([path], cmd));
+    assert.equal(v.passed, true, `${label}: ${v.text}`);
+    assert.equal(s.stop().decision, undefined, label);
+  }
+}));
