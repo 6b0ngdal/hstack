@@ -17,7 +17,6 @@ import { isRunNotified, markNotified, readDone, readLiveness } from "../ulw/cont
 import { HAM_AGENT_TOOL_SCHEMA, runHamAgentForeground } from "./pi-agent.mjs";
 
 const DEFAULT_PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const PI_PACKAGE_NAMES = ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"];
 
 // Pi에 등록하는 모든 이름의 유일한 출처. 진단과 테스트가 이 상수를 읽는다.
 export const PI_RESERVED_NAMES = Object.freeze({
@@ -49,21 +48,6 @@ export function resolvePiDataDir(env = process.env) {
 
 export function isPiSubSession(env = process.env) {
   return String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1" || Boolean(String(env?.PI_SUBAGENT_PARENT_SESSION ?? "").trim());
-}
-
-function parseSemver(raw) {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(raw ?? "").trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-
-async function readRunningPiVersion() {
-  for (const name of PI_PACKAGE_NAMES) {
-    try {
-      const ver = parseSemver((await import(name)).VERSION);
-      if (ver) return ver;
-    } catch {}
-  }
-  return null;
 }
 
 function extractContextText(res) {
