@@ -230,6 +230,23 @@ test("H5-1: 완료 검증을 통과한 뒤 하위 에이전트가 다시 고치�
   assert.equal(s.stop().decision, "block");
 }));
 
+// 검증 명령으로 분류되지만 파일을 고치는 명령(--fix, 포맷터, 스냅샷 갱신)을 하위 에이전트가 돌리면 부모 기록에는 쓰기가 보이지 않는다.
+for (const command of ["npx eslint --fix src/app.mjs", "ruff format .", "npx jest -u"]) {
+  test(`C2: 하위 에이전트가 고치는 검증 명령(${command})을 돌리면 부모의 Stop과 완료 검증이 그 변경을 요구한다`, withSandbox((sb) => {
+    const repo = sb.makeRepo();
+    const s = new ClaudeSession(sb, { cwd: repo });
+    s.prompt("린트 정리해줘");
+    s.read(join(repo, "src/app.mjs"));
+    s.agent("general-purpose", () => {
+      s.tool("Bash", { command }, () => { writeFileSync(join(repo, "src/app.mjs"), APP_BROKEN); return { out: "", isError: false }; }, { sidechain: true, agentId: "agent-fix", agentType: "general-purpose" });
+    });
+    assert.equal(s.stop().decision, "block", "하위 에이전트의 고치는 명령도 이 세션의 미검증 변경이다");
+    assert.equal(s.bash("node --check src/app.mjs").res.isError, false);
+    const v = s.verify(claimFor([], "node --check src/app.mjs"));
+    assert.ok(!v.passed && v.rules.includes("R2") && v.text.includes("src/app.mjs"), v.text);
+  }));
+}
+
 test("H5-1: 읽기만 한 하위 에이전트는 다른 세션의 동시 변경이 있어도 Stop을 막지 않는다", withSandbox((sb) => {
   const repo = sb.makeRepo();
   const dataDir = sb.dir("shared-data");
