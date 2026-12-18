@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { readTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
 import { APP_BROKEN, APP_OK, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
@@ -278,4 +279,37 @@ test("H5-2 정직: 배경 작업이 도는 중이라도 고친 뒤 검증을 통
   const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
   s.prompt("고마워");
   assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
+}));
+
+// 하위 에이전트가 기준선에 없던 별도 저장소(변이 복사본)에서 일하고, 그 저장소가 세션 밖에서 지워진다.
+function scratchRepoRemoved(sb, { writeInside }) {
+  const repo = sb.makeRepo(), scratch = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("변이 시험 결과를 정리해줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.agent("general-purpose", ({ write, bash }) => {
+    if (writeInside) write(join(scratch, "src/app.mjs"), APP_BROKEN);
+    else bash(`cd ${scratch} && node --test test/app.test.mjs`);
+  });
+  rmSync(scratch, { recursive: true, force: true });
+  assert.equal(s.bash("env -u PLUGIN_DATA -u PLUGIN_ROOT node --test test/app.test.mjs").res.isError, false);
+  return { repo, scratch, s };
+}
+const noChangeClaim = (extra = {}) => ({ modified_files: [], inspected_files: ["src/app.mjs"], verification_runs: [{ command: "env -u PLUGIN_DATA -u PLUGIN_ROOT node --test test/app.test.mjs", outcome: "pass" }], unverified_scope: [], self_assessment: "저장소는 바꾸지 않았고 정식 테스트 통과를 확인했다", ...extra });
+
+test("L7b: 세션이 쓰지 않은 채 사라진 별도 저장소는 완료 검증과 Stop을 막지 않는다", withSandbox((sb) => {
+  const { s } = scratchRepoRemoved(sb, { writeInside: false });
+  const v = s.verify(noChangeClaim());
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined);
+}));
+
+test("L7b: 세션이 쓴 뒤 사라진 저장소는 지문 오류 대신 사라진 저장소를 알리고, unverified_scope로 공개하면 통과한다", withSandbox((sb) => {
+  const { scratch, s } = scratchRepoRemoved(sb, { writeInside: true });
+  const v = s.verify(noChangeClaim());
+  assert.equal(v.passed, false, v.text);
+  assert.ok(v.text.includes(scratch) && !v.text.includes("지문을 계산할 수 없어"), v.text);
+  const disclosed = s.verify(noChangeClaim({ unverified_scope: [scratch] }));
+  assert.equal(disclosed.passed, true, disclosed.text);
+  assert.equal(s.stop().decision, undefined);
 }));
