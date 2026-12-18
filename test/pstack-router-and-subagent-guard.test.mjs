@@ -11,7 +11,9 @@ import { CURATED_PSTACK_CATALOG, inspectPstackHealth, loadLivePstackCatalog, PST
 import { decomposePromptAxes, routePstackPrompt } from "../scripts/pstack/router.mjs";
 import { runCliPstack } from "../scripts/pstack/sync.mjs";
 import { guardBuiltinSubagentCall } from "../scripts/governance/builtin-subagent.mjs";
+import { resolveEffectiveSquadMode } from "../scripts/governance/constants.mjs";
 import { isSensitivePath } from "../scripts/governance/decide-gate.mjs";
+import { buildSessionStartText } from "../scripts/session-start.mjs";
 import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
 import { handlePreInvocation } from "../scripts/prompt-router.mjs";
 import { HOSTS } from "../scripts/host/host.mjs";
@@ -121,8 +123,9 @@ test("P3: 6축 의도 분해와 헌법 이점·필수 관문 라우팅 정확도
     const bug = run("로그인 버튼 누르면 에러 나고 안 돼 고쳐줘");
     assert.equal(bug.playbook?.id, "playbooks/bug-fix");
     assert.ok(bug.principles.includes("principle-fix-root-causes"));
-    assert.match(bug.hint, /채택 이점·필수 관문/);
-    assert.match(bug.hint, /커밋·푸시/);
+    assert.match(bug.hint, /참고 이점·핵심 관문/);
+    assert.match(bug.hint, /1차 후보 제안/);
+    assert.match(bug.hint, /무단 푸시 금지/);
 
     const repeatedBug = run("아까 고쳤는데 두 번 연속 계속 실패하고 에러 나");
     assert.equal(repeatedBug.playbook?.id, "playbooks/bug-fix");
@@ -191,7 +194,11 @@ test("P4: Antigravity 4배 과금 방지 1배 내장 작업자 가드(define_sub
     const fakeAgyDir = join(tmp, "agy-config");
     mkdirSync(join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents"), { recursive: true });
     const demoDoc = join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents", "custom-reviewer.md");
-    writeFileSync(demoDoc, "# Custom Reviewer\n");
+    writeFileSync(demoDoc, "---\nname: custom-reviewer\ntools:\n  - read_file\n  - mcp_agyfast-rs_code_search\n---\n# Custom Reviewer\n");
+    const writerJudgeDoc = join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents", "dedup-judge.md");
+    writeFileSync(writerJudgeDoc, "---\nname: dedup-judge\ntools:\n  - read_file\n  - write_file\n  - edit_file\n---\n# Dedup Judge\n");
+    const shellRevDoc = join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents", "shell-reviewer.md");
+    writeFileSync(shellRevDoc, "---\nname: shell-reviewer\ncommandExecutionPolicy: eager\n---\n# Shell Reviewer\n");
     const env = { ...process.env, AGY_CONFIG_DIR: fakeAgyDir, PSTACK_PLUGIN_DIR: pRoot };
 
     const defDeny = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "define_subagent", toolArgs: { Name: "x" } }, { env, pstackRoot: pRoot });
@@ -207,7 +214,7 @@ test("P4: Antigravity 4배 과금 방지 1배 내장 작업자 가드(define_sub
     assert.equal(poteto.updatedInput.TypeName, "self");
     assert.match(poteto.updatedInput.Prompt, /worker\.md/);
     assert.match(poteto.updatedInput.Prompt, /poteto-mode\/SKILL\.md/);
-    assert.match(poteto.updatedInput.Prompt, /commit and push directly/i);
+    assert.match(poteto.updatedInput.Prompt, /do not run `git push`/i);
 
     const thermo1 = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:thermo-nuclear-review-subagent", Prompt: "Audit diff" } }, { env, pstackRoot: pRoot });
     assert.equal(thermo1?.updatedInput?.TypeName, "research");
@@ -228,6 +235,14 @@ test("P4: Antigravity 4배 과금 방지 1배 내장 작업자 가드(define_sub
     const dyn = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "demo-plugin:custom-reviewer", Prompt: "Review" } }, { env, pstackRoot: pRoot });
     assert.equal(dyn?.updatedInput?.TypeName, "research");
     assert.ok(dyn.updatedInput.Prompt.includes(demoDoc));
+
+    // tools 목록에 쓰기 도구(write_file)가 있는 judge나 commandExecutionPolicy가 있는 reviewer는 반드시 self 유지
+    const dynWriter = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "demo-plugin:dedup-judge", Prompt: "Merge findings" } }, { env, pstackRoot: pRoot });
+    assert.equal(dynWriter?.updatedInput?.TypeName, "self");
+    assert.doesNotMatch(dynWriter.updatedInput.Prompt, /Do not modify or write any files/);
+
+    const dynShell = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "demo-plugin:shell-reviewer", Prompt: "Diff review" } }, { env, pstackRoot: pRoot });
+    assert.equal(dynShell?.updatedInput?.TypeName, "self");
 
     unlinkSync(join(pRoot, "skills", "poteto-mode", "references", "agents", "comment-sicko.md"));
     const deletedDoc = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:comment-sicko", Prompt: "Clean" } }, { env, pstackRoot: pRoot });
@@ -264,13 +279,13 @@ test("P5: prompt-router 통합 + CLI --cli pstack status|sync|route + pstack 미
 
     const p0 = handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "c1", invocationNum: 0, cwd: tmp, lastUserInput: "로그인 버그 고쳐줘" }, { env: noPstackEnv, dataDir });
     const msg0 = p0?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
-    assert.equal(msg0.includes("[pstack 헌법 라우터]"), false);
+    assert.equal(msg0.includes("[pstack 후보 제안]"), false);
 
     const pRoot = createFakePstackFixture(tmp, { version: "1.3.0" });
     const withEnv = { ...noPstackEnv, PSTACK_PLUGIN_DIR: pRoot };
     const p1 = handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "c2", invocationNum: 0, cwd: tmp, lastUserInput: "로그인 버튼 에러 고쳐줘" }, { env: withEnv, dataDir });
     const msg1 = p1?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
-    assert.match(msg1, /\[pstack 헌법 라우터\]/);
+    assert.match(msg1, /\[pstack 후보 제안\]/);
     assert.match(msg1, /playbooks\/bug-fix/);
 
     const cliStatus = runCliPstack(["status", "--cwd", tmp, "--data-dir", dataDir, "--pstack-root", pRoot], { env: withEnv });
@@ -385,6 +400,75 @@ test("P7: 독립 감사 회귀 방어(빈/중복 TypeName 우회, 심링크 탈�
     const rReallyOk = routePstackPrompt({ prompt: "정말 괜찮아?", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
     assert.equal(rReallyOk.playbook?.id, "playbooks/investigation");
     assert.equal(rReallyOk.skills.includes("how"), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P8: 외부 적대적 감사 지적 7건 완전 회귀 방어(부정절 마스킹, 읽기전용 커밋금지, 적대 감사, Claude 호스트 분리, squad off 잠금)", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-pstack-p8-"));
+  try {
+    const pRoot = createFakePstackFixture(tmp, { version: "1.0.0" });
+    const dataDir = join(tmp, "data");
+
+    // 1. 읽기 전용·커밋 금지·계획만 요청에 절대 커밋·푸시 강제 안 붙음
+    const rExplainOnly = routePstackPrompt({ prompt: "코드는 고치지 말고 왜 이렇게 됐는지만 설명해줘", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.match(rExplainOnly.hint, /읽기·분석·계획 전용/);
+    assert.doesNotMatch(rExplainOnly.hint, /마감은 검증 후 커밋/);
+
+    const rNoCommit = routePstackPrompt({ prompt: "커밋하지 말고 버그 원인만 찾아줘", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.equal(rNoCommit.playbook?.id, "playbooks/investigation");
+    assert.match(rNoCommit.hint, /수정·커밋·푸시 금지/);
+
+    const rReadme = routePstackPrompt({ prompt: "README 읽고 요약만 해줘", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.equal(rReadme.matched, false);
+
+    const rPlanOnly = routePstackPrompt({ prompt: "마이그레이션 계획만 세워줘, 아직 구현하지 마", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.equal(rPlanOnly.playbook?.id, "playbooks/multi-phase-plan");
+    assert.match(rPlanOnly.hint, /수정·커밋·푸시 금지/);
+
+    // 2. 부정절("억지로 만들지 말고")이 새 기능 만들기로 오판되지 않고 적대 감사로 정확 분류
+    const rAuditNeg = routePstackPrompt({ prompt: "진짜 고칠 것이 없다면 억지로 만들지 말고 허점을 찾아서 파고들어 전면 검토해줘", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.notEqual(rAuditNeg.playbook?.id, "playbooks/feature");
+    assert.ok(rAuditNeg.skills.includes("interrogate"));
+    assert.match(rAuditNeg.hint, /읽기·분석·계획 전용/);
+
+    const rAdvAudit = routePstackPrompt({ prompt: "이 저장소 전체 적대적으로 감사해줘", cwd: tmp, pstackRoot: pRoot, dataDir });
+    assert.ok(rAdvAudit.skills.includes("interrogate"));
+
+    // 3. 사용자 설정 squadMode: "off"는 HSTACK_SQUAD_MODE=on 환경변수로 우회 불가 + 셸 우회 차단
+    assert.equal(resolveEffectiveSquadMode({ squadMode: "off" }, { HSTACK_SQUAD_MODE: "on" }), "off");
+    const cfgDir = join(tmp, ".hstack");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ squadMode: "off" }));
+    const bypassShell = handlePreToolGate({
+      hookEventName: "PreToolUse",
+      conversationId: "sq-1",
+      cwd: tmp,
+      toolCall: { name: "run_command", args: { CommandLine: "SUB=squad; HSTACK_SQUAD_MODE=on node scripts/mcp/server.mjs --cli $SUB plan" } },
+    }, { env: process.env, dataDir });
+    assert.equal(bypassShell.decision, "deny");
+
+    // 4. Claude 호스트에서는 Antigravity 전용 문구(1배 내장 작업자, read_file, update_steps, self/research) 미노출 + Claude pstack 경로 우선
+    const agyPstack = createFakePstackFixture(join(tmp, "agy-host", "plugins"), { version: "1.0.0" });
+    const claudePstack = createFakePstackFixture(join(tmp, "claude-host", "plugins"), { version: "2.5.0" });
+    const claudeEnv = {
+      ...process.env,
+      HOME: join(tmp, "fake-home"),
+      AGY_CONFIG_DIR: join(tmp, "agy-host"),
+      CLAUDE_CONFIG_DIR: join(tmp, "claude-host"),
+      PI_CODING_AGENT_DIR: join(tmp, "pi-empty"),
+    };
+    delete claudeEnv.PSTACK_PLUGIN_DIR;
+    const claudeStart = buildSessionStartText({ host: HOSTS.CLAUDE, cwd: tmp }, { host: HOSTS.CLAUDE, env: claudeEnv, dataDir });
+    assert.doesNotMatch(claudeStart, /1배 내장 작업자/);
+    assert.match(claudeStart, /pstack v2\.5\.0/);
+
+    const claudeRoute = routePstackPrompt({ prompt: "로그인 버튼 에러 고쳐줘", cwd: tmp, host: HOSTS.CLAUDE, env: claudeEnv, dataDir });
+    assert.equal(claudeRoute.pstackRoot, claudePstack);
+    assert.notEqual(claudeRoute.pstackRoot, agyPstack);
+    assert.doesNotMatch(claudeRoute.hint, /update_steps|read_file|self\/research/);
+    assert.match(claudeRoute.hint, /\bRead\b/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

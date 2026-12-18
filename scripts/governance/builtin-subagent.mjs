@@ -3,13 +3,57 @@ import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hasUnsafePathSymlink, isSymlink } from "../core/io.mjs";
+import { hasUnsafePathSymlink, openNoFollowRead } from "../core/io.mjs";
 import { HOSTS } from "../host/host.mjs";
 import { discoverPstackRoot } from "../pstack/catalog.mjs";
 
 const HSTACK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const BUILTIN_SUBAGENTS = new Set(["self", "research", "browser", "image-generator"]);
-const READONLY_AGENT_NAME_RE = /(?:auditor|challenger|analyzer|verifier|reviewer|hunter|judge|explorer|critic|inspector)$/i;
+const WRITE_OR_EXEC_TOOL_RE = /^(?:write|write_file|write_to_file|edit|edit_file|multiedit|notebookedit|replace_file_content|multi_replace_file_content|bash|powershell|run_command|manage_task|schedule|invoke_subagent|send_message|mcp_.*(?:edit|check|verify|handoff|squad|ulw)|mcp__.*(?:edit|check|verify|handoff|squad|ulw))$/i;
+const PURE_READ_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|view_code_item|grep|glob|ls|search|search_web|webfetch|websearch|mcp_.*(?:search|outline|slices)|mcp__.*(?:search|outline|slices))$/i;
+
+function inspectAgentDocPermissions(docPath) {
+  const text = openNoFollowRead(docPath, 64 * 1024) ?? "";
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  if (!fm) return { type: "self", readOnlyHint: false };
+  const body = fm[1];
+  // 셸 실행 정책이 명시되어 있으면 반드시 self (research는 셸 실행 불가)
+  if (/^\s*commandExecutionPolicy\s*:/m.test(body)) {
+    return { type: "self", readOnlyHint: false };
+  }
+  const lines = body.split(/\r?\n/);
+  let tools = null;
+  for (let i = 0; i < lines.length; i++) {
+    const inl = /^\s*tools\s*:\s*\[([^\]]*)\]\s*$/.exec(lines[i]);
+    if (inl) {
+      tools = inl[1].split(",").map((s) => s.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      break;
+    }
+    if (/^\s*tools\s*:\s*$/.test(lines[i])) {
+      tools = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const item = /^\s*-\s+(.+?)\s*$/.exec(lines[j]);
+        if (!item) break;
+        tools.push(item[1].trim().replace(/^['"]|['"]$/g, ""));
+      }
+      break;
+    }
+    const sc = /^\s*tools\s*:\s*(.+?)\s*$/.exec(lines[i]);
+    if (sc) {
+      tools = sc[1].split(",").map((s) => s.trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+      break;
+    }
+  }
+  // tools 목록이 생략되면 전체 도구를 상속하므로 안전하게 self 유지(쓰기/셸 깨짐 방지)
+  if (!Array.isArray(tools) || tools.length === 0) {
+    return { type: "self", readOnlyHint: false };
+  }
+  const hasWriteOrExec = tools.some((t) => WRITE_OR_EXEC_TOOL_RE.test(t) || !PURE_READ_TOOL_RE.test(t));
+  if (hasWriteOrExec) {
+    return { type: "self", readOnlyHint: false };
+  }
+  return { type: "research", readOnlyHint: true };
+}
 
 export function resolveEffectiveBuiltinSubagentGuard(config = {}, env = process.env) {
   const envVal = String(env?.HSTACK_BUILTIN_SUBAGENT_GUARD ?? "").trim().toLowerCase();
@@ -72,7 +116,7 @@ function buildCoreAgentRewrite(rawName, { env = process.env, hstackRoot = HSTACK
           join(pRoot, "skills", "poteto-mode", "worker.md"),
           join(pRoot, "skills", "poteto-mode", "SKILL.md"),
         ], pRoot),
-        extraNote: "Operator global rules override worker.md PR instructions: commit and push directly after verification, open a PR only when explicitly requested, keep update_steps in natural Korean, and do not expose internal tool or principle names in user-facing responses.",
+        extraNote: "Subagent isolation boundary: work only within your assigned scope or isolated workspace, do not run `git push` or open a PR directly, and return verified changes and results to the parent agent so the parent handles final integration.",
       };
     }
     if (bare === "comment-sicko") {
@@ -115,11 +159,11 @@ function buildCoreAgentRewrite(rawName, { env = process.env, hstackRoot = HSTACK
       join(pDir, "agents", `${bare}.md`),
     ], pDir);
     if (found.length) {
-      const readOnly = READONLY_AGENT_NAME_RE.test(bare);
+      const perms = inspectAgentDocPermissions(found[0]);
       return {
-        type: readOnly ? "research" : "self",
+        type: perms.type,
         docs: [found[0]],
-        readOnlyHint: readOnly,
+        readOnlyHint: perms.readOnlyHint,
       };
     }
   }

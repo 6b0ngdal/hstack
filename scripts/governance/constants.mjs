@@ -104,8 +104,9 @@ export function resolveEffectiveHamMode(config = DEFAULT_CONFIG, env = process.e
 }
 export function resolveEffectiveSquadMode(config = DEFAULT_CONFIG, env = process.env) {
   if (String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1") return "off";
+  // 비용 보호 fail-closed: 사용자 설정 파일(.hstack/config.json)이나 환경변수 어느 한쪽이라도 off면 무조건 off 우선
+  if (String(config?.squadMode ?? "on").trim().toLowerCase() === "off") return "off";
   const envVal = String(env?.HSTACK_SQUAD_MODE ?? "").trim().toLowerCase();
   if (envVal === "off" || envVal === "0" || envVal === "false") return "off";
-  if (envVal === "on" || envVal === "1" || envVal === "true") return "on";
-  return String(config?.squadMode ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
+  return "on";
 }

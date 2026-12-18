@@ -634,14 +634,22 @@ function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
   return { ledger, deny: null };
 }
 function isBlockedSquadCliCommand(cmd) {
+  const raw = String(cmd ?? "");
+  // 변수 치환·환경변수 주입으로 squad 비활성 차단을 우회하려는 셸 패턴 탐지
+  if (/\bHSTACK_SQUAD_MODE\s*=\s*(?:on|1|true)\b/i.test(raw) && /(?:server\.mjs|--cli|squad|ulw|ham)/i.test(raw)) {
+    return true;
+  }
   let blocked = false;
-  walkShellSegments(String(cmd ?? ""), process.cwd(), ({ tokens, idx }) => {
+  walkShellSegments(raw, process.cwd(), ({ tokens, idx }) => {
     if (blocked || idx >= tokens.length) return;
     for (let i = idx; i < tokens.length - 1; i++) {
-      if (tokens[i] === "--cli" && /^(?:squad|ulw|ham)$/.test(tokens[i + 1] ?? "")) {
+      if (tokens[i] === "--cli") {
         const hasServerRef = tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t));
+        const sub = tokens[i + 1] ?? "";
         const act = tokens[i + 2] ?? "";
-        if (hasServerRef && act !== "runners") blocked = true;
+        if (hasServerRef && (/^(?:squad|ulw|ham)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && act !== "runners") {
+          blocked = true;
+        }
       }
     }
   });

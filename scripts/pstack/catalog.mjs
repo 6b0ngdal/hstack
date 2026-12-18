@@ -433,11 +433,12 @@ export function discoverPstackRoot(env = process.env, opts = {}) {
   if (typeof env?.PSTACK_PLUGIN_DIR === "string" && env.PSTACK_PLUGIN_DIR.trim()) candidates.push(resolve(env.PSTACK_PLUGIN_DIR.trim()));
   const home = resolve(env?.HOME?.trim() || homedir());
   const agyDir = resolve(env?.AGY_CONFIG_DIR?.trim() || join(home, ".gemini", "config"));
-  candidates.push(join(agyDir, "plugins", "pstack"));
   const claudeDir = resolveClaudeConfigDir(env);
-  candidates.push(join(claudeDir, "plugins", "pstack"));
-  for (const p of resolveInstalledPluginPaths(claudeDir, "pstack@")) candidates.push(p);
   const piDir = resolvePiAgentDir(env);
+
+  const agyCands = [join(agyDir, "plugins", "pstack")];
+  const claudeCands = [join(claudeDir, "plugins", "pstack"), ...resolveInstalledPluginPaths(claudeDir, "pstack@")];
+  const piCands = [];
   const piSettingsPath = join(piDir, "settings.json");
   const piSettings = !hasUnsafePathSymlink(piSettingsPath) ? readJsonSafe(piSettingsPath, null) : null;
   const piGitBase = join(piDir, "git");
@@ -449,13 +450,20 @@ export function discoverPstackRoot(env = process.env, opts = {}) {
       if (!cleaned || /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) continue;
       const base = resolve(piGitBase, cleaned);
       if (existsSync(piGitBase) && !hasUnsafePathSymlink(base) && isWithinRealBase(base, piGitBase)) {
-        candidates.push(base, join(base, "plugins", "pstack"));
+        piCands.push(base, join(base, "plugins", "pstack"));
       }
     } else {
       const base = isAbsolute(src) ? resolve(src) : resolve(piDir, src);
-      if (!hasUnsafePathSymlink(base)) candidates.push(base, join(base, "plugins", "pstack"));
+      if (!hasUnsafePathSymlink(base)) piCands.push(base, join(base, "plugins", "pstack"));
     }
   }
+
+  // 호스트별 자기 설치본 최우선 탐색 (Claude에서 Antigravity 경로를 잘못 가리키지 않도록 분리)
+  const host = opts.host || env?.HSTACK_HOST || "";
+  if (host === "claude") candidates.push(...claudeCands, ...agyCands, ...piCands);
+  else if (host === "pi") candidates.push(...piCands, ...claudeCands, ...agyCands);
+  else candidates.push(...agyCands, ...claudeCands, ...piCands);
+
   for (const cand of candidates) {
     if (isValidPstackRoot(cand)) return cand;
   }

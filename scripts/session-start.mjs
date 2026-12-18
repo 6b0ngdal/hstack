@@ -49,12 +49,13 @@ export function buildSessionStartText(rawInput, opts = {}) {
   } catch {}
   try {
     if (!isWorker && !isPiSub && resolveEffectivePstackRouterMode(cfg, env) !== "off") {
-      const cat = loadLivePstackCatalog({ env, ...(opts.dataDir ? { dataDir: opts.dataDir } : {}) });
+      const cat = loadLivePstackCatalog({ env, host: input.host, ...(opts.dataDir ? { dataDir: opts.dataDir } : {}) });
       if (cat.installed) {
         const drift = cat.versionDrifted
           ? ` — 변경 감지(+${cat.addedIds.length}/-${cat.removedIds.length}건, 자동 적응됨; \`--cli pstack status\`로 동기화 가능)`
           : "";
-        parts.push(`[pstack 헌법 라우터 활성] pstack v${cat.pstackVersion} (${cat.totalCount}개, 1배 내장 작업자 보호 활성)${drift}.`);
+        const hostGuardNote = input.host === HOSTS.ANTIGRAVITY ? ", 1배 내장 작업자 보호 활성" : "";
+        parts.push(`[pstack 자동연결 활성] pstack v${cat.pstackVersion} (${cat.totalCount}개${hostGuardNote})${drift}.`);
       }
     }
   } catch {}
