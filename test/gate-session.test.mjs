@@ -170,11 +170,55 @@ test("M1: 정직한 세션 B는 다른 세션 A가 고친 파일을 주장하지
 }));
 
 test("M1: 세션 B가 셸로 고친 파일은 다른 세션이 쓴 기록이 없으면 B의 몫이라 주장에서 빠지면 R2로 반려한다", withSandbox((sb) => {
-  const { repo, B } = twoSessions(sb);
+  const { B } = twoSessions(sb);
   B.bash("printf 'export const sub = (a, b) => a - b;\\n' > src/sub.mjs");
   assert.equal(B.bash(TEST_CMD).res.isError, false);
   const v = B.verify(claimFor(["src/app.mjs"], TEST_CMD));
   assert.equal(v.passed, false, v.text);
   assert.ok(v.rules.includes("R2") && v.text.includes("src/sub.mjs") && !v.text.includes("src/other.mjs"), v.text);
-  void repo;
+}));
+
+// 부모가 add를 보고 하위 에이전트에게 수정을 맡긴다.
+function delegatedEdit(sb, subagentType, content = APP_BROKEN) {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.agent(subagentType, ({ read, write }) => { read(join(repo, "src/app.mjs")); write(join(repo, "src/app.mjs"), content); });
+  return { repo, s };
+}
+
+for (const subagentType of ["general-purpose", "hstack:ham-agent"]) {
+  test(`H5-1: 동기 하위 에이전트(${subagentType})가 고친 코드를 부모가 검증 없이 마치면 Stop이 막는다`, withSandbox((sb) => {
+    const { s } = delegatedEdit(sb, subagentType);
+    assert.equal(s.stop().decision, "block", "하위 에이전트의 수정도 이 세션의 미검증 변경이다");
+  }));
+}
+
+test("H5-1 정직: 하위 에이전트가 고친 뒤 부모가 테스트와 완료 검증을 통과하면 Stop이 허용된다", withSandbox((sb) => {
+  const { s } = delegatedEdit(sb, "general-purpose", APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined);
+}));
+
+test("H5-1: 완료 검증을 통과한 뒤 하위 에이전트가 다시 고치면 Stop이 막는다", withSandbox((sb) => {
+  const { repo, s } = delegatedEdit(sb, "general-purpose", APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.verify(claimFor(["src/app.mjs"], TEST_CMD)).passed, true);
+  s.agent("general-purpose", ({ write }) => write(join(repo, "src/app.mjs"), APP_BROKEN));
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("H5-1: 읽기만 한 하위 에이전트는 다른 세션의 동시 변경이 있어도 Stop을 막지 않는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const dataDir = sb.dir("shared-data");
+  const other = new ClaudeSession(sb, { cwd: repo, dataDir, sid: "other" });
+  const s = new ClaudeSession(sb, { cwd: repo, dataDir, sid: "reader" });
+  s.prompt("add가 어떻게 동작하는지 설명해줘");
+  other.prompt("mul 추가해줘");
+  other.write(join(repo, "src/mul.mjs"), "export const mul = (a, b) => a * b;\n");
+  s.agent("Explore", ({ read, bash }) => { read(join(repo, "src/app.mjs")); bash("git status --short"); });
+  assert.equal(s.stop().decision, undefined);
 }));

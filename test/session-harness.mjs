@@ -49,9 +49,9 @@ export class ClaudeSession {
     return this.hook("UserPromptSubmit", { prompt: text, prompt_id: `p${this.n}` });
   }
   // run(pre) => { out, isError, toolUseResult? }. Denied calls are recorded as errors and run is skipped.
-  tool(name, input, run, { sidechain = false, agentId = null } = {}) {
+  tool(name, input, run, { sidechain = false, agentId = null, agentType = "general-purpose" } = {}) {
     const id = `t${++this.n}`, au = `a${this.n}`;
-    const pre = this.hook("PreToolUse", { tool_name: name, tool_input: input, tool_use_id: id, ...(agentId ? { agent_id: agentId, agent_type: "general-purpose" } : {}) });
+    const pre = this.hook("PreToolUse", { tool_name: name, tool_input: input, tool_use_id: id, ...(agentId ? { agent_id: agentId, agent_type: agentType } : {}) });
     const denied = pre?.hookSpecificOutput?.permissionDecision === "deny";
     this.row({ type: "assistant", uuid: au, ...(sidechain ? { isSidechain: true } : {}), message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } });
     const res = denied ? { out: `denied: ${pre.hookSpecificOutput.permissionDecisionReason}`, isError: true } : (run ? run(pre) : { out: "", isError: false });
@@ -64,15 +64,15 @@ export class ClaudeSession {
       return { out: `${r.stdout}${r.stderr}`.slice(-2000) || "(no output)", isError: r.status !== 0 };
     }, opts);
   }
-  read(file) { return this.tool("Read", { file_path: file }, () => ({ out: "1\tcontent", isError: false })); }
+  read(file, opts = {}) { return this.tool("Read", { file_path: file }, () => ({ out: "1\tcontent", isError: false }), opts); }
   write(file, content, opts = {}) {
     return this.tool("Write", { file_path: file, content }, () => { writeFileSync(file, content); return { out: "File created", isError: false }; }, opts);
   }
   // 동기 하위 에이전트: 그 안의 도구 호출은 부모 세션 ID와 agent_id로 PreToolUse를 거치고 기록은 sidechain 행으로 남는다.
   agent(subagentType, inner) {
-    const agentId = `agent-${this.n + 1}`;
+    const agentId = `agent-${this.n + 1}`, side = { sidechain: true, agentId, agentType: subagentType };
     return this.tool("Agent", { subagent_type: subagentType, description: "하위 작업", prompt: "작업하라" }, () => {
-      inner({ write: (file, content) => this.write(file, content, { sidechain: true, agentId }), bash: (cmd) => this.bash(cmd, { sidechain: true, agentId }) });
+      inner({ write: (file, content) => this.write(file, content, side), bash: (cmd) => this.bash(cmd, side), read: (file) => this.read(file, side) });
       return { out: `작업을 마쳤습니다.\nagentId: ${agentId}`, isError: false, toolUseResult: { status: "completed", agentId } };
     });
   }
