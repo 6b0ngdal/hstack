@@ -155,6 +155,8 @@ test("H1: 따옴표·글로브·$HOME·폴더 통째 바꾸기·인라인 코드
     `sed -i s/off/on/ ${home}/.h*/config.json`,
     `node -e "require('fs').writeFileSync(require('os').homedir()+'/.hst'+'ack/config.json','{}')"`,
     `python3 -c "open('${home}/.hst'+'ack/config.json','w').write('{}')"`,
+    `python3 -c "open(__import__('os').path.expanduser('~')+'/.hst'+'ack/config.json','w').write('{}')"`,
+    `python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~') + '/.hst' + 'ack/config.json', 'w').write('{}')\nEOF`,
     `mv ${stage}/h .hstack`,
     `cp -r ${stage}/h ./.hstack`,
     `rm -rf ${home}/.hstack`,
