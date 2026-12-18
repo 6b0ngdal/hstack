@@ -135,7 +135,7 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
     const rDiff = (rTree && rTree !== bt) ? (diffTreesChangedFiles(rt, bt, rTree, dataDir, { scopeKey: baseKey }) ?? []) : [];
     const rHead = baseline.heads?.[rt] ? diffHeadChangedFiles(rt, baseline.heads[rt]) : [];
     const rDirty = !rTree ? readGitLedger(rt).allDirtyFiles.filter((f) => !f.endsWith("/") && !isExemptDocOrAssetPath(f)) : [];
-    const hasRec = Boolean(rTree && hasTreeReceipt(rTree, dataDir));
+    const hasRec = Boolean(rTree && hasTreeReceipt(baseKey, rTree, dataDir));
     if (!hasRec) for (const rel of new Set([...rDiff, ...rHead, ...rDirty])) if (!isExemptDocOrAssetPath(rel)) extraUnrec.push(join(rt, rel));
     extraRepos.push({ repoTop: rt, baseTree: bt, repoTree: rTree, repoDiff: rDiff, repoHeadDiff: rHead, repoHasReceipt: hasRec });
   }
@@ -352,7 +352,7 @@ export function createMcpServerHandler(defaults = {}) {
           finalDecision = applyNativeVerificationToDecision(workerDefer ? { ...decision, violations: [] } : decision, { ...nativeRes, formattedMessage: formatNativeFailureMessage(nativeRes) });
         } else if (!treeMis && !fpFail) {
           const nDiag = nativeRes?.passed && nativeRes.nativeReceipt ? { nativeReceipt: nativeRes.nativeReceipt } : {};
-          for (const it of pending) { try { (workerDefer ? writeWorkerTreeReceiptForOid : writeTreeReceiptForOid)(...(workerDefer ? [baseKey, it.tree, ctx.dataDir, { ...it.diag, ...nDiag }] : [it.tree, ctx.dataDir, { ...it.diag, ...nDiag }])); } catch {} }
+          for (const it of pending) { try { (workerDefer ? writeWorkerTreeReceiptForOid : writeTreeReceiptForOid)(baseKey, it.tree, ctx.dataDir, { ...it.diag, ...nDiag }); } catch {} }
           if (baseKey && effLocalIgn.length && canMarkIgn) { try { markIgnoredWritesVerified(baseKey, effLocalIgn.map((e) => e.absPath), ctx.dataDir, workerDefer ? { workerOnly: true } : {}); } catch {} }
           finalDecision = workerDefer
             ? applyNativeVerificationToDecision({ ...decision, passed: true, violations: [], auditDeferredToParent: true, receiptText: `[완료 검증 통과 (감사 부모 이관)] 위험 등급 ${decision.tier}, 워커 검증(R1~R8) 확인 완료.` }, nativeRes)
@@ -636,10 +636,10 @@ function runCliVerify(argv) {
   const nRec = nativeRes?.passed && nativeRes.nativeReceipt ? nativeRes.nativeReceipt : null;
   const nSum = nRec ? { backend: nRec.backend, diffGuardClean: nRec.diffGuardClean, revertProved: nRec.revertProved, receiptHash: nRec.receiptHash, receiptId: nRec.receiptId, policyHash: nRec.policyHash } : undefined;
   const diag = { conversationId: cid || "cli-verify", tier: decision.tier, host: HOSTS.ANTIGRAVITY, via: "cli-verify", ...(nRec ? { nativeReceipt: nRec } : {}) };
-  (defer ? writeWorkerTreeReceiptForOid : writeTreeReceiptForOid)(...(defer ? [baseKey, postTree, dDir, diag] : [postTree, dDir, diag]));
+  const receipt = (defer ? writeWorkerTreeReceiptForOid : writeTreeReceiptForOid)(baseKey, postTree, dDir, diag);
   if (baseKey && localIgn.length) { try { markIgnoredWritesVerified(baseKey, localIgn.map((e) => e.absPath), dDir, defer ? { workerOnly: true } : {}); } catch {} }
   if (baseKey && !defer) { try { recordTurnGateOutcome(baseKey, { passed: true }, dDir); } catch {} }
-  return outJson({ ok: true, passed: true, tier: decision.tier, treeOid: postTree, receiptKind: defer ? "worker" : "tree", ...(defer ? { auditDeferredToParent: true } : {}), violations: [], ...(nSum ? { nativeGate: nSum } : {}) }, 0);
+  return outJson({ ok: true, passed: true, tier: decision.tier, treeOid: postTree, receiptKind: receipt ? (defer ? "worker" : "tree") : "none", ...(defer ? { auditDeferredToParent: true } : {}), violations: [], ...(nSum ? { nativeGate: nSum } : {}) }, 0);
 }
 
 async function runCliRelay(argv) {

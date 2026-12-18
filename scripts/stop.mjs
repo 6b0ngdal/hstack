@@ -164,7 +164,7 @@ export function handleStop(rawInput, opts = {}) {
     if (!repoLedgerCache.has(repoTop)) repoLedgerCache.set(repoTop, readTurnLedger(input.transcriptPath, repoTop, { dataDir }));
     return repoLedgerCache.get(repoTop);
   };
-  const accepted = (oid) => hasTreeReceipt(oid, dataDir) || (isWorker && hasWorkerTreeReceipt(key, oid, dataDir));
+  const accepted = (oid) => hasTreeReceipt(key, oid, dataDir) || (isWorker && hasWorkerTreeReceipt(key, oid, dataDir));
   let inspectedOwnedRepo = false;
   for (const [repoTop, baseTree] of repoEntries) {
     const rl = ledgerForRepo(repoTop);

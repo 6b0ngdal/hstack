@@ -93,8 +93,9 @@ test("서킷브레이커 & Stop 3회 차단 상한 & 트리 영수증 허용", (
     writeFileSync(join(repo, "src/app.mjs"), "export const add = (a, b) => Number(a) + Number(b);\n");
     const tree = computeWorktreeFingerprint(repo, dataDir, { scopeKey: "c-ok" });
     recordVerifyTree("c-ok", "10", tree, dataDir, repo);
-    writeTreeReceiptForOid(tree, dataDir, { conversationId: "c-ok" });
-    assert.equal(hasTreeReceipt(tree, dataDir), true);
+    writeTreeReceiptForOid("c-ok", tree, dataDir, { conversationId: "c-ok" });
+    assert.equal(hasTreeReceipt("c-ok", tree, dataDir), true);
+    assert.equal(hasTreeReceipt("c-other", tree, dataDir), false, "영수증은 발급한 세션에만 묶인다");
     assert.equal(handleStop({ conversationId: "c-ok", cwd: repo }, { dataDir }).decision, undefined);
 
     // 읽기 전용 워커(readonly 셸만 실행, 쓰기 0건)는 부모 작업 트리가 더러워도 Stop에서 차단되지 않아야 함
@@ -399,7 +400,7 @@ test("교차 세션 작업 트리 오염 격리: 읽기 전용 턴·외부 설�
 
     // 3b. 보안 불변식: 세션 A가 foreignOnly로 통과해도 타 세션 B의 미검증 변경이 섞인 curTree에는 전역 영수증이 발급되면 안 됨
     const contaminatedTree = computeWorktreeFingerprint(repo, dataDir, { scopeKey: "c-same-repo" });
-    assert.equal(hasTreeReceipt(contaminatedTree, dataDir), false, "foreignOnly 통과 시 타 세션 변경이 섞인 트리에 전역 영수증을 발급하면 안 됨");
+    assert.equal(hasTreeReceipt("c-same-repo", contaminatedTree, dataDir), false, "foreignOnly 통과 시 타 세션 변경이 섞인 트리에 영수증을 발급하면 안 됨");
     handlePreInvocation({ conversationId: "c-peer-unverified", cwd: repo, invocationNum: 0, prompt: "other-2 수정" }, { dataDir });
     writeFileSync(join(repo, "src/other-2.mjs"), "export const v2 = 304;\n");
     const peerUnvTp = join(dataDir, "peer-unv.jsonl");

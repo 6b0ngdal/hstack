@@ -43,7 +43,8 @@ const gitObjEnv = (objectsPath, dataObjDir, tmpIdx = null) => ({
 const objDir = (dataDir, scopeKey = null) => ensureDir(scopeKey ? join(resolve(dataDir), "git-objects", sha256(scopeKey)) : join(resolve(dataDir), "git-objects"), 0o700);
 export const baselinePath = (cid, dataDir = defaultDataDir()) => join(resolve(dataDir), "turn-baselines", `${sha256(cid)}.json`);
 export const verifyTreesPath = (cid, dataDir = defaultDataDir()) => join(resolve(dataDir), "verify-trees", `${sha256(cid)}.json`);
-export const receiptPath = (oid, dataDir = defaultDataDir()) => join(resolve(dataDir), "tree-receipts", `${oid}.json`);
+// 완료 영수증은 세션(기준선 키)과 트리에 함께 묶는다. 다른 세션이 같은 트리를 검증해도 이 세션의 종료를 풀어 주지 않는다.
+export const receiptPath = (cid, oid, dataDir = defaultDataDir()) => join(resolve(dataDir), "tree-receipts", sha256(String(cid)), `${oid}.json`);
 const baseLock = (cid, d) => join(resolve(d), "turn-baselines", `.${sha256(cid)}.lock`);
 const vtLock = (cid, d) => join(resolve(d), "verify-trees", `.${sha256(cid)}.lock`);
 
@@ -312,8 +313,8 @@ export function readLatestVerifyTree(cid, dataDir = defaultDataDir(), cwd = null
   for (let i = keys.length - 1; i >= 0; i--) if (!keys[i].includes("::")) return { found: true, tree: isValidTreeOid(map[keys[i]]) ? map[keys[i]] : null, hasOtherRepo: false };
   return { found: false, tree: null, hasOtherRepo: false };
 }
-export const writeTreeReceiptForOid = (oid, dataDir = defaultDataDir(), diag = {}) => (isValidTreeOid(oid) ? (writeJsonAtomic(receiptPath(oid, dataDir), { tree: oid, _diagnostic: { ...diag, issuedAt: new Date().toISOString() } }, 0o600), oid) : null);
-export const hasTreeReceipt = (oid, dataDir = defaultDataDir()) => { if (!isValidTreeOid(oid)) return false; try { const s = lstatSync(receiptPath(oid, dataDir)); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } };
+export const writeTreeReceiptForOid = (cid, oid, dataDir = defaultDataDir(), diag = {}) => (cid && isValidTreeOid(oid) ? (writeJsonAtomic(receiptPath(cid, oid, dataDir), { tree: oid, _diagnostic: { ...diag, issuedAt: new Date().toISOString() } }, 0o600), oid) : null);
+export const hasTreeReceipt = (cid, oid, dataDir = defaultDataDir()) => { if (!cid || !isValidTreeOid(oid)) return false; try { const s = lstatSync(receiptPath(cid, oid, dataDir)); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } };
 const workerRecPath = (bk, oid, d) => join(resolve(d), "worker-receipts", sha256(bk), `${oid}.json`);
 export const writeWorkerTreeReceiptForOid = (bk, oid, dataDir = defaultDataDir(), diag = {}) => (bk && isValidTreeOid(oid) ? (writeJsonAtomic(workerRecPath(bk, oid, dataDir), { tree: oid, workerOnly: true, _diagnostic: { ...diag, issuedAt: new Date().toISOString() } }, 0o600), oid) : null);
 export const hasWorkerTreeReceipt = (bk, oid, dataDir = defaultDataDir()) => { if (!bk || !isValidTreeOid(oid)) return false; try { const s = lstatSync(workerRecPath(bk, oid, dataDir)); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } };
@@ -344,11 +345,11 @@ export function runStorageGc({ dataDir: explicit = null, env = process.env, dryR
       const dir = join(dataDir, sub);
       if (!existsSync(dir) || isSymlink(dir)) return;
       for (const e of readdirSync(dir, { withFileTypes: true })) {
-        if (e.isSymbolicLink() || (isDir ? !e.isDirectory() : !e.isFile())) continue;
+        if (e.isSymbolicLink() || (isDir === null ? !(e.isDirectory() || e.isFile()) : (isDir ? !e.isDirectory() : !e.isFile()))) continue;
         const stem = e.name.replace(/\.json$/, "");
         if (skipSet?.has(stem)) continue;
         const full = join(dir, e.name);
-        try { if (now - lstatSync(full).mtimeMs >= ttl) { if (!dryRun) rmSync(full, { recursive: isDir, force: true }); reclaimed[key]++; } } catch {}
+        try { if (now - lstatSync(full).mtimeMs >= ttl) { if (!dryRun) rmSync(full, { recursive: e.isDirectory(), force: true }); reclaimed[key]++; } } catch {}
       }
     };
     sweep("turn-baselines", baselineTtlMs, "turnBaselines", false, protectedShas);
@@ -358,7 +359,7 @@ export function runStorageGc({ dataDir: explicit = null, env = process.env, dryR
         if (e.isFile() && e.name.endsWith(".json")) protectedShas.add(e.name.slice(0, -5));
       }
     }
-    sweep("tree-receipts", baselineTtlMs, "treeReceipts");
+    sweep("tree-receipts", baselineTtlMs, "treeReceipts", null);
     sweep("ledger-checkpoints", checkpointTtlMs, "ledgerCheckpoints");
     sweep("git-objects", orphanGraceMs, "gitObjects", true, protectedShas);
     sweep("verify-trees", orphanGraceMs, "verifyTrees", false, protectedShas);
