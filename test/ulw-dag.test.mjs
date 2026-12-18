@@ -602,8 +602,10 @@ test("48개 제한 없는 2단계 무손실 대량 요약(52샤드 Neon->Carbon)
     assert.ok(routedMsg.includes("skills/ham-mode/SKILL.md"));
     assert.ok(routedMsg.includes("ham-agent"));
 
+    // 명시 ham-mode 지시는 슬래시 형태만 인정한다(자연어 언급은 상시 지휘 알림만 받는다)
     const routedCompat = handlePreInvocation({ prompt: "통합 작업 지휘로 병렬 처리해 줘", cwd: REPO_ROOT }, { dataDir });
-    assert.ok(String(routedCompat?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "").includes("skills/ham-mode/SKILL.md"));
+    const routedCompatMsg = String(routedCompat?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");
+    assert.ok(!routedCompatMsg.includes("상시 총괄 지휘(`/ham-mode`) 요청이다") && routedCompatMsg.includes("[ham-mode 상시 지휘]"));
 
     const routedPreflight = handlePreInvocation({ prompt: "/preflight 설계 검토해 줘", cwd: REPO_ROOT }, { dataDir });
     const preflightMsg = String(routedPreflight?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "");

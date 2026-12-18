@@ -5,17 +5,18 @@ import {
   ANCHOR_KO_THINKING, HAM_MODE_TURN_REMINDER, HAM_MODE_TURN_REMINDER_NO_SQUAD,
   resolveEffectiveHamMode, resolveEffectiveSquadMode,
 } from "./governance/constants.mjs";
-import { buildDiscourseBlueprintHint } from "./core/guard.mjs";
+import { buildDiscourseBlueprintHint, isExplicitForeignRequest } from "./core/guard.mjs";
 import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
 import { readTurnBaseline, replaceTurnBaseline } from "./governance/tree-receipt.mjs";
 import { inspectTreeSealStatus, isAuditOrBugHuntPrompt } from "./loop2/scope.mjs";
 import { runDeclarativeRules } from "./loop2/evaluator.mjs";
-import { routePstackPrompt } from "./pstack/router.mjs";
+import { routePstackPrompt, stripNegatedClauses } from "./pstack/router.mjs";
 const EXPLICIT_PREFLIGHT_SLASH_RE = /(?:^|\s)\/(?:hstack:)?preflight\b/i;
 const EXPLICIT_LOOP2_SLASH_RE = /(?:^|\s)\/(?:hstack:)?loop2\b/i;
 const EXPLICIT_HANDOFF_SLASH_RE = /(?:^|\s)\/(?:hstack:)?handoff\b/i;
-const EXPLICIT_SQUAD_RE = /(?:^|\s)\/?(?:hstack:)?(?:squad|ulw-dag|dag-ulw|mass-ulw)\b|squad(?:로|\s*출동|\s*가동|\s*실행)|5대\s*모델\s*(?:분업|합동)/i;
-const EXPLICIT_HAM_MODE_RE = /(?:^|\s)\/?(?:hstack:)?(?:ham-mode|ham-agent)\b|통합\s*작업\s*지휘|다중\s*(?:모델|작업원)\s*(?:병렬|그래프)/i;
+// 명시 지시는 슬래시 형태와 "squad로 (…)해 줘" 명령형만 인정한다(질문·언급은 제외, 부정절은 판정 전에 지운다)
+const EXPLICIT_SQUAD_RE = /(?:^|\s)\/(?:hstack:)?(?:squad|ulw-dag|dag-ulw|mass-ulw)\b|squad\s*(?:로|으로)\s*(?:[^\s,.!?]+\s+){0,2}?[^\s,.!?]*?(?:해|돌려)\s*(?:줘|주세요|줄래|라)?(?=$|[\s.,!?~])/i;
+const EXPLICIT_HAM_MODE_RE = /(?:^|\s)\/(?:hstack:)?(?:ham-mode|ham-agent)\b/i;
 const HIGH_RISK_PREFLIGHT_RE = /(?:안전장치\s*제거|게이트\s*(?:끄|비활성|제거)|전면\s*(?:교체|재작성|리팩터링)|아키텍처\s*교체)/i;
 export function handlePreInvocation(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host);
@@ -28,9 +29,9 @@ export function handlePreInvocation(rawInput, opts = {}) {
   );
   const cfg = loadProjectConfig(input.cwd, null, env);
   const squadOff = resolveEffectiveSquadMode(cfg, env) === "off";
-  const prompt = input.prompt ?? "";
-  // Doctor 라이브 탐침 응답
-  if (prompt.includes("[hstack:doctor-probe]")) {
+  const prompt = String(input.prompt ?? "").normalize("NFC");
+  // Doctor 라이브 탐침 응답(프롬프트 전체가 탐침 문구일 때만; 붙여넣은 글 속 문구는 무시)
+  if (prompt.trim() === "[hstack:doctor-probe]") {
     const line = "[hstack:doctor-ok]";
     return input.host === HOSTS.CLAUDE ? claudeContext("UserPromptSubmit", line) : agyContext(line);
   }
@@ -57,9 +58,19 @@ export function handlePreInvocation(rawInput, opts = {}) {
       } catch {}
     }
   }
+  const staticAnchor = cfg.language === "ko" && !opts.skipStaticAnchor ? ANCHOR_KO_THINKING : "";
+  const toHost = (text) => {
+    if (input.host === HOSTS.CLAUDE) return claudeContext("UserPromptSubmit", text);
+    if (input.host === HOSTS.PI) return agyContext(translateHostToolNames(text, HOSTS.PI));
+    return agyContext(text);
+  };
+  // 백그라운드 작업 완료 보고는 사용자 요청이 아니므로 본문으로 라우팅하지 않고 정적 기준만 남긴다
+  if (prompt.trimStart().startsWith("<task-notification>")) return toHost(staticAnchor);
+  // 부정절("squad로 하지 말고", "전면 재작성은 하지 말고")을 지운 문장으로만 명시 지시·고위험을 판정
+  const intentText = stripNegatedClauses(prompt);
   const parts = [];
   if (cfg.language === "ko") {
-    if (!opts.skipStaticAnchor) parts.push(ANCHOR_KO_THINKING);
+    if (staticAnchor && !isExplicitForeignRequest(prompt)) parts.push(staticAnchor);
     if (prompt.trim()) {
       let ctxHint = "";
       if (input.transcriptPath) {
@@ -84,21 +95,21 @@ export function handlePreInvocation(rawInput, opts = {}) {
     : (input.host === HOSTS.CLAUDE
       ? "`Agent`(`ham-challenger`)"
       : "`invoke_subagent`(`TypeName: \"research\"`, 프롬프트에 `agents/ham-challenger.md` 포인터 명시 또는 `ham-challenger`)");
-  if (EXPLICIT_PREFLIGHT_SLASH_RE.test(prompt)) {
+  if (EXPLICIT_PREFLIGHT_SLASH_RE.test(intentText)) {
     parts.push(`사전 반론 검토 요청(\`ham-mode\` 내장 구 \`/preflight\` 호환)이다. 코드를 고치기 전에 ${challengerRef} 반론 검토를 받는다. 재설계 권고 판정이 나오면 사용자에게 묻지 말고 반론의 \`파일:줄\` 결함을 반영해 더 안전한 최소 변경안으로 재설계한 뒤 2라운드 재검토로 수렴해 구현한다.`);
-  } else if (HIGH_RISK_PREFLIGHT_RE.test(prompt)) {
+  } else if (HIGH_RISK_PREFLIGHT_RE.test(intentText)) {
     parts.push(`고위험 설계·안전장치 변경 요청이다. 코드를 고치기 전에 ${challengerRef} 사전 검토를 받는다. 진행 가능 또는 조건부 진행이면 지적 사항을 반영해 진행하고, 재설계 권고이면 반론을 수용해 최대 2라운드 자율 재설계로 수렴한다.`);
   }
-  if (EXPLICIT_LOOP2_SLASH_RE.test(prompt)) {
+  if (EXPLICIT_LOOP2_SLASH_RE.test(intentText)) {
     parts.push("변경분 정밀 수렴·봉인 점검 요청(`ham-mode` 내장 구 `/loop2` 호환)이다. `skills/ham-mode/SKILL.md`의 마감 봉인 절차에 따라 `server.mjs --cli loop2 dry-run`으로 변경분을 확인하고(`run`은 봉인 일치 여부만 점검하며 워커를 띄우지 않는다), 수정이 있으면 실물 검증 뒤 `verify_completion`으로 완료 영수증을 마감하고 `server.mjs --cli loop2 seal`로 봉인을 갱신한다.");
   }
-  if (EXPLICIT_HANDOFF_SLASH_RE.test(prompt)) {
+  if (EXPLICIT_HANDOFF_SLASH_RE.test(intentText)) {
     parts.push("기억 인수인계·격리 위임 요청(`ham-mode` 내장 구 `/handoff` 호환)이다. `skills/ham-mode/SKILL.md` 절차에 따라 `manage_handoff`(또는 `server.mjs --cli handoff|relay`)로 검증된 사실을 저장·복원하고 격리 실행은 `ham-agent`에게 위임한다.");
   }
-  if (EXPLICIT_SQUAD_RE.test(prompt) && !squadOff) {
+  if (EXPLICIT_SQUAD_RE.test(intentText) && !squadOff) {
     parts.push("정예 합동 분업(`/squad`) 요청이다. `skills/squad/SKILL.md` 절차에 따라 `manage_squad`(또는 `server.mjs --cli squad`) 및 `ham-agent` 작업원으로 5대 모델 파레토 최적 배정, 외부 옆자리 임시 작업방 격리, `genius-harness` 실물 검문, 타사 교차 검수, 단일 직렬 합류까지 일괄 수행한다.");
   }
-  if (EXPLICIT_HAM_MODE_RE.test(prompt)) {
+  if (EXPLICIT_HAM_MODE_RE.test(intentText)) {
     parts.push(squadOff
       ? "상시 총괄 지휘(`/ham-mode`) 요청이다. 합동 분업(squad)은 사용자 설정으로 비활성(off) 상태이므로 절대 호출하지 말고, 사전 반론(`ham-challenger`), 최상위 단일 모델 직행, 기본 내장 격리 작업원 위임, 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다."
       : "상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
@@ -131,10 +142,7 @@ export function handlePreInvocation(rawInput, opts = {}) {
     });
     if (pstackRoute?.matched && pstackRoute.hint) parts.push(pstackRoute.hint);
   } catch {}
-  const combined = parts.join("\n");
-  if (input.host === HOSTS.CLAUDE) return claudeContext("UserPromptSubmit", combined);
-  if (input.host === HOSTS.PI) return agyContext(translateHostToolNames(combined, HOSTS.PI));
-  return agyContext(combined);
+  return toHost(parts.join("\n"));
 }
 if (isMainModule(import.meta.url)) {
   runHookCli((raw) => handlePreInvocation(raw));
