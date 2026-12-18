@@ -451,7 +451,7 @@ function tryIncremental(target, cp, cfgHash) {
 export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
   const gitRoot = resolveGitRootFast(cwd) || resolve(cwd), cfg = loadProjectConfig(cwd, gitRoot);
   const cfgHash = sha256(JSON.stringify({ a: cfg.auditMode, s: cfg.sensitivePaths })).slice(0, 16);
-  const cpDir = opts.dataDir !== undefined ? opts.dataDir : defaultDataDir(), target = resolveTranscriptPath(transcriptPath);
+  const cpDir = opts.previousIfEmpty ? null : (opts.dataDir !== undefined ? opts.dataDir : defaultDataDir()), target = resolveTranscriptPath(transcriptPath);
   let cpFile = null;
   if (cpDir && target && existsSync(resolve(cpDir)) && !isSymlink(resolve(cpDir))) {
     try { cpFile = join(resolve(cpDir), "ledger-checkpoints", `${sha256(`${realpathSync(target)}::${gitRoot}`)}.json`); } catch {}
@@ -531,7 +531,17 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
       for (const p of extractFilePathsFromToolArgs(name, args, cwd)) { const rel = normalizeRelPath(p, gitRoot); if (rel) rec.inspectedRels.push(rel); }
     } else if (SUBAGENT_TOOL_NAMES.has(name)) rec.subagentRole = classifySubagentRole(findSubagentType(args), findSubagentPrompt(args), args?.Role ?? "", args);
   };
-  for (const ev of loaded.events) {
+  let events = loaded.events;
+  if (opts.previousIfEmpty && Array.isArray(events) && events.length > 0) {
+    let lastUserIdx = -1;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].type === "USER_INPUT") { lastUserIdx = i; break; }
+    }
+    if (lastUserIdx > 0 && events.slice(lastUserIdx + 1).every((ev) => ev.type === "COMPACT_BOUNDARY")) {
+      events = events.slice(0, lastUserIdx);
+    }
+  }
+  for (const ev of events) {
     if (ev.type === "COMPACT_BOUNDARY") { base.latestContextTokens = ev.postTokens; continue; }
     if (ev.type === "USER_INPUT") { resetTurn(ev.stepIndex, ev.content ?? ""); continue; }
     if (ev.type === "PLANNER_RESPONSE") {

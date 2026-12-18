@@ -203,7 +203,7 @@ export function ensureTurnBaseline(cid, cwd, dataDir = defaultDataDir(), turnKey
     });
   } catch { return false; }
 }
-export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turnKey = null, force = false } = {}) {
+export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turnKey = null, force = false, priorUnverified = false } = {}) {
   if (!cid) return false;
   const p = baselinePath(cid, dataDir);
   if (isSymlink(p)) return false;
@@ -211,10 +211,18 @@ export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turn
     return withFileLock(baseLock(cid, dataDir), () => {
       const cur = readTurnBaseline(cid, dataDir);
       if (!force && cur.exists && cur.turnKey !== null && turnKey !== null && cur.turnKey === turnKey) return false;
-      // 미검증 변경을 남기고 끝난 기준선은 새 질문이 와도 바꾸지 않는다(그 변경이 새 기준선에 묻히지 않도록).
+      // 미검증 변경을 남기고 끝난 기준선(Stop을 거쳐 남았거나, 인터럽트로 Stop 없이 쓰기만 남은 경우)은 새 질문이 와도 바꾸지 않는다.
       // 새 턴의 대화 기록에는 그 쓰기가 없으므로, 변경이 새 턴으로 이어졌다는 표시가 그 변경의 유일한 근거가 된다.
-      if (cur.pendingUnverified) {
-        if (!cur.carried) writeJsonAtomic(p, { ...readJsonSafe(p, {}), carried: true }, 0o600);
+      const hasUnverified = cur.exists && (
+        cur.pendingUnverified
+        || priorUnverified
+        || sessionWritesIn(cur).lastAtMs > cur.lastGatePassAtMs
+        || findUnverifiedIgnoredWrites(cur).unverified.length > 0
+      );
+      if (hasUnverified) {
+        if (!cur.pendingUnverified || !cur.carried) {
+          writeJsonAtomic(p, { ...readJsonSafe(p, {}), pendingUnverified: true, carried: true }, 0o600);
+        }
         return false;
       }
       try { rmSync(join(resolve(dataDir), "git-objects", sha256(cid)), { recursive: true, force: true }); } catch {}
@@ -252,7 +260,8 @@ export function recordTurnGateOutcome(cid, outcome = {}, dataDir = defaultDataDi
     return withFileLock(baseLock(cid, dataDir), () => {
       const r = readJsonSafe(p, null);
       if (!r) return false;
-      writeJsonAtomic(p, { ...r, ...(outcome.passed ? { lastGatePassAtMs: Date.now() } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
+      const passAtMs = outcome.passed ? Math.max(Date.now(), sessionWritesIn(r).lastAtMs) : undefined;
+      writeJsonAtomic(p, { ...r, ...(outcome.passed ? { lastGatePassAtMs: passAtMs } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
       return true;
     });
   } catch { return false; }
@@ -322,7 +331,7 @@ export function recordSessionWrites(cid, entries = [], dataDir = defaultDataDir(
     return withFileLock(baseLock(cid, dataDir), () => {
       const raw = readJsonSafe(p, null);
       if (!raw) return false;
-      const writes = normalizeWrites(raw.writes), now = Date.now();
+      const writes = normalizeWrites(raw.writes), now = Math.max(Date.now(), (Number(raw.lastGatePassAtMs) || 0) + 1);
       for (const e of valid) {
         const w = writes[e.top] ?? { files: [], lastAtMs: 0, sideAtMs: 0 };
         if (e.rel && !w.files.includes(e.rel) && w.files.length < MAX_WRITE_FILES_PER_REPO) w.files.push(e.rel);

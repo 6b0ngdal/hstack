@@ -867,12 +867,15 @@ function decidePreToolGate(input, opts, dataDir) {
     }
     if (input.baselineKey) {
       const entries = [...targets.values()].filter((e) => e.gitRoot && e.path && !isExemptDocOrAssetPath(e.path)).map((e) => ({ top: e.gitRoot, rel: e.path, side: sideCall }));
-      // 하위 호출의 셸 변경은 대상을 모르더라도 그 저장소에 쓴 것으로 남긴다(부모 기록이 보지 못하므로).
-      if (sideCall) {
-        for (const { cmd, base } of shell.items) {
-          if (isStrictlyReadOnlyShell(cmd) || !isShellWriteCommand(cmd)) continue;
-          const top = resolveGitTopFast(firstCdCwd(base, cmd)) || resolveGitTopFast(base);
-          if (top && !shellTouchesOutsideOnly(cmd, base, top)) entries.push({ top, rel: null, side: true });
+      // 셸 변경은 대상을 알기 어려운 명령(node -e 등)이나 하위 호출·비-git 폴더 쓰기도 기준선에 남긴다.
+      for (const { cmd, base } of shell.items) {
+        if (isStrictlyReadOnlyShell(cmd) || !isShellWriteCommand(cmd)) continue;
+        const effDir = firstCdCwd(base, cmd) || base;
+        const top = resolveGitTopFast(effDir) || resolveGitTopFast(base);
+        if (top) {
+          if (!shellTouchesOutsideOnly(cmd, base, top)) entries.push({ top, rel: null, side: sideCall });
+        } else if (effDir) {
+          entries.push({ top: resolve(effDir), rel: null, side: sideCall });
         }
       }
       if (entries.length) recordSessionWrites(input.baselineKey, entries, dataDir);
@@ -910,7 +913,7 @@ function decidePreToolGate(input, opts, dataDir) {
         if (!byRepo.get(e.gitRoot).has(e.path)) byRepo.get(e.gitRoot).set(e.path, { absPath: e.realAbs, gitTop: e.gitRoot, relPath: e.path });
       }
       recordIgnoredBatch(input.baselineKey, byRepo, dataDir);
-      recordSessionWrites(input.baselineKey, edits.filter((e) => !e.unresolvable && e.path && !e.path.startsWith("../") && !isExemptDocOrAssetPath(e.path) && resolveGitRootFast(e.gitRoot) === e.gitRoot).map((e) => ({ top: e.gitRoot, rel: e.path, side: sideCall })), dataDir);
+      recordSessionWrites(input.baselineKey, edits.filter((e) => !e.unresolvable && e.gitRoot && e.path && !e.path.startsWith("../") && !isExemptDocOrAssetPath(e.path)).map((e) => ({ top: e.gitRoot, rel: e.path, side: sideCall })), dataDir);
     }
     const isWorker = Boolean(input.rootConversationId && input.conversationId && input.rootConversationId !== input.conversationId);
     const tokens = Number(ledger?.latestContextTokens ?? 0);
