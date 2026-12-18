@@ -498,6 +498,18 @@ test("C1 반례: 배경 테스트를 먼저 띄운 뒤 하위 에이전트가 �
   assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 1);
 }));
 
+// 호스트가 진행 중인 배경 작업이 없다고 알리면 기록에 남은 시작은 세션을 깨우지 않는다(중단된 작업, 알림이 빠진 작업).
+test("C1 반례: 고친 뒤 시작한 배경 테스트가 기록에만 남고 호스트가 도는 배경 작업이 없다고 알리면 Stop을 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  launchBgTest(s, "bg12");
+  assert.equal(s.stop({ background_tasks: [] }).decision, "block");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 1);
+}));
+
 test("C1: 하위 에이전트가 고친 뒤 배경 테스트를 띄우면 그 테스트를 기다리는 종료는 막지도 세지도 않는다", withSandbox((sb) => {
   const { s } = delegatedEdit(sb, "general-purpose", APP_OK);
   launchBgTest(s, "bg11");
@@ -528,6 +540,12 @@ test("C1 Antigravity: 루트가 맡긴 작업원이 아직 일하는 동안의 �
   const { stop, blocks } = agyRootDelegates(sb, { workerReported: false });
   assert.equal(stop({ fullyIdle: false }).decision, undefined);
   assert.equal(blocks(), 0);
+}));
+
+test("C1 Antigravity: 기록에 작업원이 남아 있어도 호스트가 완전히 쉰다고 알리면 검증 없는 루트의 종료를 막는다", withSandbox((sb) => {
+  const { stop, blocks } = agyRootDelegates(sb, { workerReported: false });
+  assert.equal(stop({ fullyIdle: true }).decision, "block");
+  assert.equal(blocks(), 1);
 }));
 
 test("H5-2 Antigravity: 작업원이 고치고 보고를 마친 뒤에는 다른 배경 작업이 돌아도 검증 없는 루트의 종료를 막는다", withSandbox((sb) => {
