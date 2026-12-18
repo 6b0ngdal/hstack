@@ -302,7 +302,7 @@ export function parseClaudeTranscript(transcriptPath) {
     } else raw = readFileSync(fd, "utf8");
   } catch { return null; }
   finally { if (fd >= 0) try { closeSync(fd); } catch {} }
-  const events = [], calls = new Map(), asyncSub = new Map(), bgShell = new Set(), bgById = new Map();
+  const events = [], calls = new Map(), asyncSub = new Map(), bgShell = new Set(), bgById = new Map(), launchedAt = new Map();
   let isClaude = false, hasHeader = false, malformed = false, idx = 0, sid = "";
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -340,10 +340,10 @@ export function parseClaudeTranscript(transcriptPath) {
         let out = typeof b.content === "string" ? b.content : textBlocks(b.content);
         const asyncId = tur?.agentId ?? tur?.agent_id ?? "";
         const isAsync = m.call.name === "invoke_subagent" && !failed && (tur?.isAsync === true || tur?.status === "async_launched");
-        if (m.call.name === "invoke_subagent" && asyncId && tur?.status !== "completed") asyncSub.set(asyncId, m.call.id);
+        if (m.call.name === "invoke_subagent" && asyncId && tur?.status !== "completed") { asyncSub.set(asyncId, m.call.id); launchedAt.set(m.call.id, stepIndex); }
         const bgId = typeof tur?.backgroundTaskId === "string" ? tur.backgroundTaskId : "";
         const isBg = m.call.name === "run_command" && !failed && !m.monitor && (m.call.args?.run_in_background === true || Boolean(bgId));
-        if (isBg) { bgShell.add(m.call.id); if (bgId) bgById.set(bgId, m.call.id); }
+        if (isBg) { bgShell.add(m.call.id); launchedAt.set(m.call.id, stepIndex); if (bgId) bgById.set(bgId, m.call.id); }
         if (m.call.name === "invoke_subagent" && !isAsync) out = stripTrailer(out);
         // Monitor는 명령을 배경에서 감시만 시작하고 결과에는 작업 번호만 남긴다. 끝났다는 알림도 종료 코드를 싣지 않으므로 늘 실행 중으로 둔다.
         const watch = m.monitor && !failed;
@@ -365,13 +365,14 @@ export function parseClaudeTranscript(transcriptPath) {
     } else if (!row.isMeta && !row.isCompactSummary && row.toolUseResult === undefined && !row.sourceToolAssistantUUID) {
       const txt = typeof content === "string" ? content : textBlocks(content);
       if (!txt.trim()) continue;
-      hasHeader = true; calls.clear(); asyncSub.clear(); bgShell.clear(); bgById.clear();
+      hasHeader = true; calls.clear(); asyncSub.clear(); bgShell.clear(); bgById.clear(); launchedAt.clear();
       events.push({ type: "USER_INPUT", stepIndex, content: txt });
     }
   }
   if (!isClaude) return null;
   if (malformed) return { available: false, events: [] };
-  return { available: hasHeader, events, hasPendingAsyncWork: asyncSub.size > 0 || bgShell.size > 0 };
+  const pending = [...asyncSub.values(), ...bgShell];
+  return { available: hasHeader, events, hasPendingAsyncWork: pending.length > 0, lastPendingLaunchStepIndex: Math.max(-1, ...pending.map((id) => launchedAt.get(id) ?? -1)) };
 }
 export const findSubagentType = (a = {}) => String(a?.TypeName ?? a?.subagent_type ?? a?.typeName ?? "").trim();
 export const findSubagentPrompt = (a = {}) => String(a?.Prompt ?? a?.prompt ?? "").trim();

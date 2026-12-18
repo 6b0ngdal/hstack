@@ -400,7 +400,7 @@ function emptyLedger(cwd) {
     lastVerifyKey: null, lastPassVerifyKey: null, lastPassPlannerVerifyKey: null, lastFailedVerifyKey: null, lastFailedPlannerVerifyKey: null, lastVerifyIsPostEdit: false,
     lastGateStepIndex: -1, lastGatePassed: false, consecutiveVerifyFailures: 0, consecutiveGateDenials: 0,
     auditVerdict: null, lastAuditStepIndex: -1, preflightVerdict: null, preflightConsecutiveRejects: 0, preflightExhausted: false,
-    turnWorkerCompleted: false, hasPendingAsyncWork: false, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
+    turnWorkerCompleted: false, hasPendingAsyncWork: false, lastPendingLaunchStepIndex: -1, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
   };
 }
 function tryIncremental(target, cp, cfgHash) {
@@ -632,6 +632,8 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
   base.hasInRepoNonExemptWrite = base.inRepoModifiedFiles.some((f) => !isExemptDocOrAssetPath(f));
   base.hasToolActivity = turnCalls.length > 0;
   base.hasPendingAsyncWork = loaded.host === "claude" ? Boolean(loaded.hasPendingAsyncWork) : (pendingSubs.size > 0 || [...bgTasks.values()].some((t) => t.turnIndex === base.turnIndex));
+  // 아직 끝나지 않은 배경 작업 중 가장 늦게 시작한 단계(Claude 기록만 시작 단계를 안다)
+  base.lastPendingLaunchStepIndex = loaded.host === "claude" && Number.isFinite(loaded.lastPendingLaunchStepIndex) ? loaded.lastPendingLaunchStepIndex : -1;
   base.isThrashing = base.consecutiveVerifyFailures >= 2 || base.consecutiveGateDenials >= 2;
   if (cpFile && !loaded.unchanged && loaded.host === "antigravity" && loaded.fileMeta) {
     try {
