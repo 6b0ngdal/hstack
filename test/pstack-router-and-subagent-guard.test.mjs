@@ -372,6 +372,19 @@ test("P7: 독립 감사 회귀 방어(빈/중복 TypeName 우회, 심링크 탈�
 
     const rColloqSure = routePstackPrompt({ prompt: "확실해?", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
     assert.equal(rColloqSure.playbook?.id, "playbooks/investigation");
+
+    // 7. 반례 오분류 방어(deslop 가로채기, 단독 추가 오탐, 건드리면 에러, 실패 시 기능 추가, 정말 괜찮아 how 배제)
+    const rRecentFeat = routePstackPrompt({ prompt: "방금 짠 코드에 로그인 기능 추가해줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rRecentFeat.playbook?.id, "playbooks/feature");
+    const rExtraQ = routePstackPrompt({ prompt: "추가 질문 있어", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rExtraQ.playbook, null);
+    const rTouchBug = routePstackPrompt({ prompt: "로그인 버튼 건드리면 에러 나고 튕겨 고쳐줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rTouchBug.playbook?.id, "playbooks/bug-fix");
+    const rFailFeat = routePstackPrompt({ prompt: "결제 실패 시 재시도 기능 추가해줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rFailFeat.playbook?.id, "playbooks/feature");
+    const rReallyOk = routePstackPrompt({ prompt: "정말 괜찮아?", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rReallyOk.playbook?.id, "playbooks/investigation");
+    assert.equal(rReallyOk.skills.includes("how"), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

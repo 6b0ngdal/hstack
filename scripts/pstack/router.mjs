@@ -69,7 +69,7 @@ export function decomposePromptAxes(prompt, cwd = "") {
   } else if (/(?:그동안\s*뭐\s*바뀌|내가\s*결정할\s*것|진행\s*상황\s*요약|어디까지\s*했더라|지난주에\s*뭐|이전\s*세션\s*이어|어제\s*뭐\s*했|ketchup|recall|session\s*pickup)/i.test(text)) {
     goal = "memory";
     delivery = "answer";
-  } else if (/(?:어디\s*(?:깨져|깨질|깨지|망가)|다른\s*데\s*(?:깨|망가|터|영향)|건드리면|건드려도\s*안전|바꾸면\s*(?:어디|괜찮|안전)|영향\s*범위|파급|전제가\s*맞|blast\s*radius|what\s+could\s+this\s+break)/i.test(text)) {
+  } else if (/(?:어디\s*(?:깨져|깨질|깨지|망가)|다른\s*데\s*(?:깨|망가|터|영향)|건드리면[^\n]{0,16}(?:깨|망가|터|영향|괜찮|안전|문제)|건드려도\s*(?:안전|괜찮)|바꾸면\s*(?:어디|괜찮|안전)|영향\s*범위|파급|전제가\s*맞|blast\s*radius|what\s+could\s+this\s+break)/i.test(text)) {
     goal = "blast_radius";
     uncertainties.push("blast");
     delivery = "answer";
@@ -95,11 +95,11 @@ export function decomposePromptAxes(prompt, cwd = "") {
     goal = "visual_parity";
     behaviorChange = "add";
     surfaces.push("ui");
-  } else if (/(?:버그|에러|오류|깨졌|안\s*돼|안\s*눌|안\s*열|작동\s*안|실패|고쳐|왜\s*이래|먹통|튕겨|fix\s+(?:the\s+)?bug|broken|crash)/i.test(text)) {
+  } else if (/(?:버그|에러|오류|깨졌|안\s*돼|안\s*눌|안\s*열|작동\s*안|실패(?:해|함|했|하네|하고|돼|됨)|고쳐|왜\s*이래|먹통|튕겨|fix\s+(?:the\s+)?bug|broken|crash)/i.test(text)) {
     goal = "bug_fix";
     behaviorChange = "fix";
     uncertainties.push("cause");
-  } else if (/(?:아까\s*바꾼|방금\s*(?:바꾼|고친|짠)|커밋\s*전.*(?:정리|다듬)|군더더기|ai\s*티\s*코드|deslop)/i.test(text)) {
+  } else if (/(?:(?:아까\s*바꾼|방금\s*(?:바꾼|고친|짠))[^\n]{0,20}(?:정리|다듬|깔끔|치워)|커밋\s*전[^\n]{0,20}(?:정리|다듬)|군더더기|ai\s*티\s*코드|deslop)/i.test(text)) {
     goal = "deslop";
     behaviorChange = "preserve";
   } else if (/(?:리팩터|동작은\s*그대로|구조\s*정리|중복\s*제거|깔끔하게\s*(?:정리|다듬|손봐)|코드\s*(?:정리|단순화)|refactor)/i.test(text)) {
@@ -110,7 +110,7 @@ export function decomposePromptAxes(prompt, cwd = "") {
     delivery = "answer";
   } else if (/(?:새\s*스킬|스킬\s*문서|pstack\s*어떻게|모델\s*설정|내\s*작업\s*스타일|규칙\s*문서\s*다이어트|반복\s*실수|프롬프트\s*다듬|전문\s*용어로)/i.test(text)) {
     goal = "meta";
-  } else if (/(?:만들|구현|추가(?:해|하|할|하고|해줘)?|넣어|연동|개발|설계(?:해|하|부터)|구조부터|잡아\s*줘|도입|implement|add\s+a?\s*feature|build|architect)/i.test(text)) {
+  } else if (/(?:만들|구현|추가(?:해|하|할|하고|해줘)|넣어|연동|개발|설계(?:해|하|부터)|구조부터|잡아\s*줘|도입|implement|add\s+a?\s*feature|build|architect)/i.test(text)) {
     goal = "feature";
     behaviorChange = "add";
     if (/(?:설계|구조|아키텍처|모듈|경계|여러\s*파일|잡아\s*줘)/i.test(text)) uncertainties.push("design");
@@ -188,7 +188,7 @@ function scoreEntry(item, promptLower, axes, explicitIds) {
 
   if (item.id === "deslop" && axes.goal === "deslop") score += 16;
   if (item.id === "blast-radius" && axes.goal === "blast_radius") score += 16;
-  if (item.id === "how" && axes.goal === "understanding" && !/(?:확실해|진짜\s*맞아|맞는\s*거야|왜\s*이렇게|설계\s*이유|원래\s*왜|쉽게\s*(?:설명|가르쳐)|이해시켜)/i.test(promptLower)) score += 12;
+  if (item.id === "how" && axes.goal === "understanding" && !/(?:확실해|진짜\s*맞아|맞는\s*거야|정말\s*괜찮|왜\s*이렇게|설계\s*이유|원래\s*왜|쉽게\s*(?:설명|가르쳐)|이해시켜)/i.test(promptLower)) score += 12;
   if (item.id === "why" && axes.goal === "understanding" && /(?:왜\s*이렇게|설계\s*이유|원래\s*왜|배경)/i.test(promptLower)) score += 14;
   if (item.id === "teach" && axes.goal === "understanding" && /(?:쉽게\s*(?:설명|가르쳐)|이해시켜|개념부터)/i.test(promptLower)) score += 16;
   if (item.id === "bro" && axes.goal === "simplify_reply") score += 18;
