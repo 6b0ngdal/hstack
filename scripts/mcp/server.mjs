@@ -770,6 +770,11 @@ if (isMainModule(import.meta.url)) {
     if (sub === "verify") process.exit(runCliVerify(argv));
     if (sub === "relay") process.exit(await runCliRelay(argv));
     if (sub === "loop2") { const { runCliLoop2 } = await import("../loop2/runner.mjs"); process.exit((await runCliLoop2(argv)).code ?? 1); }
+    if (sub === "pstack") {
+      const { runCliPstack } = await import("../pstack/sync.mjs");
+      const r = runCliPstack(argv);
+      process.exit(outJson(r.json, r.code));
+    }
     if (sub === "squad" || sub === "ham" || sub === "ulw") {
       let cliCwd = process.cwd();
       for (let i = 0; i < argv.length - 1; i++) { if (argv[i] === "--cwd") { cliCwd = argv[i + 1]; break; } }

@@ -561,6 +561,7 @@ export function runDoctor(opts = {}) {
     "scripts/post-invocation.mjs", "scripts/stop.mjs", "scripts/hooks/claude.mjs", "scripts/mcp/server.mjs",
     "scripts/loop2/runner.mjs", "scripts/ulw/control.mjs", "scripts/ulw/review.mjs", "scripts/ulw/criteria.mjs",
     "scripts/ulw/router.mjs", "scripts/ulw/worktree.mjs", "scripts/ulw/runners.mjs", "scripts/ulw/library.mjs", "scripts/ulw/engine.mjs",
+    "scripts/governance/builtin-subagent.mjs", "scripts/pstack/catalog.mjs", "scripts/pstack/router.mjs", "scripts/pstack/sync.mjs",
     "scripts/setup.mjs",
   ];
   const miss = req.filter((p) => !existsSync(join(root, p)));

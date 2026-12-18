@@ -16,6 +16,7 @@ import {
 } from "./governance/tree-receipt.mjs";
 import { hashFileSha256, isAuditOrBugHuntPrompt, isTestFilePath, loadTreeSeal } from "./loop2/scope.mjs";
 import { checkUiLabelsForInput } from "./pre-tool-use.mjs";
+import { guardBuiltinSubagentCall } from "./governance/builtin-subagent.mjs";
 
 const AUTO_HANDOFF_TOKENS = 150_000;
 const RELAY_TOKENS = 380_000;
@@ -652,6 +653,11 @@ export function handlePreToolGate(rawInput, opts = {}) {
   const toolName = input.toolName, rawName = input.rawToolName;
   const uiDenied = checkUiLabelsForInput(input, { dataDir });
   if (uiDenied) return uiDenied;
+  if (input.host === HOSTS.ANTIGRAVITY && (toolName === "invoke_subagent" || toolName === "define_subagent" || rawName === "invoke_subagent" || rawName === "define_subagent")) {
+    const subCfg = loadProjectConfig(input.cwd, null, env);
+    const subRes = guardBuiltinSubagentCall(input, { env, config: subCfg });
+    if (subRes) return formatPreToolResponse(subRes, input.host);
+  }
   if (ULW_TOOL_NAMES.has(toolName) || ULW_TOOL_NAMES.has(rawName)) {
     const cfg = loadProjectConfig(input.cwd, null, env);
     if (resolveEffectiveSquadMode(cfg, env) === "off" && String(input.toolArgs?.action ?? "").trim() !== "runners") {

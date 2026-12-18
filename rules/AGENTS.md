@@ -50,3 +50,11 @@
 - 스웜·격리 워커는 완료 보고 직전 반드시 `node <plugin>/scripts/mcp/server.mjs --cli verify --cwd <dir> --modified <csv> --inspected <csv> --verify-cmd "<cmd>" --conversation-id <id> [--root-conversation-id <rootId>]`를 실행해 `treeOid` 영수증을 발급받고 보고서에 포함한다.
 - 코디네이터는 워커의 작업을 `kill`하기 전에 반드시 브랜치·작업 트리를 먼저 병합하고 워커 영수증(`treeOid`) 및 고위험(`TIER_0`/`TIER_1`) 독립 감사 통과를 확인한다.
 - `swarm_pane`의 `plan.json`은 단계 나열이 아닌 결과물·영수증 중심으로 유지하며, 컨텍스트 포화(380k+) 또는 코드 드리프트 시 `server.mjs --cli relay`로 핀 고정 스냅샷을 저장한다. 후속 대화 자동 기동은 Antigravity LS 주소가 있을 때만 일어나며, 그 밖의 호스트에서 `relayed: false`가 돌아오면 `snapshotId`를 `manage_handoff` load로 불러와 `ham-agent` 위임으로 이어간다.
+
+## pstack 헌법 기반 자동 연결 및 1배 기본 내장 작업자 보호
+
+- `pstack`이 설치된 환경에서는 `pstack`의 모든 스킬·플레이북·원칙을 확정된 작업 헌법으로 삼아, 사용자가 모드를 지정하지 않아도 `PreInvocation` 라우터가 6축 의도 분해 결과와 채택 각본의 공학적 이점·필수 관문을 자동 연결한다(`skills/pstack-router/SKILL.md` 참조).
+- 단순 질문이나 1파일 자명한 소수정은 바로 처리·검증하고, 비사소한 작업(버그·새 기능·설계·리팩터링·성능·영향 검증·PR)은 제안된 각본 최대 1개·보조 도구 최대 2개·원칙 최대 3개의 실제 원문을 `read_file`로 읽은 뒤 핵심 관문(직접 재현, 사전 설계, 동작 핀 고정, 기준선 수치 검증, 실물 증명)을 생략 없이 수행한다.
+- Antigravity 호스트에서는 할당량 4배 소모를 막기 위해 커스텀 에이전트(`define_subagent`, 플러그인 에이전트 직접 호출)를 차단하고, 모든 보조 작업을 1배 표준 과금 기본 내장 작업자(`self`, `research`, `browser`, `image-generator`)와 실제 지침 파일 포인터로 자동 변환한다.
+- 헌법의 실행 본질은 100% 보존하되, 화면 진행 목록(`update_steps`)은 쉬운 일상 한국어로만 쓰고, 최종 응답에 내부 도구·원칙명을 노출하지 않으며, 일반 작업 마감은 PR 생성 대신 검증 후 커밋·푸시(PR·강제 푸시는 명시 요청 전용)로 맞춘다.
+- `pstack` 업데이트로 항목이 추가·삭제·수정되면 런타임이 즉시 자동 적응하며(사라진 항목 제외, 신규 항목 안전 격리 편입), `node <plugin>/scripts/mcp/server.mjs --cli pstack status|sync`와 `skills/pstack-router/SKILL.md`로 버전에 맞춰 지속적으로 동기화·유지보수한다.

@@ -1,0 +1,212 @@
+// Antigravity 4배 과금 방지 내장 서브에이전트 보호 가드 (self, research, browser, image-generator 전용 + 플러그인 지침 자동 변환)
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { hasUnsafePathSymlink, isSymlink } from "../core/io.mjs";
+import { HOSTS } from "../host/host.mjs";
+import { discoverPstackRoot } from "../pstack/catalog.mjs";
+
+const HSTACK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const BUILTIN_SUBAGENTS = new Set(["self", "research", "browser", "image-generator"]);
+const READONLY_AGENT_NAME_RE = /(?:auditor|challenger|analyzer|verifier|reviewer|hunter|judge|explorer|critic|inspector)$/i;
+
+export function resolveEffectiveBuiltinSubagentGuard(config = {}, env = process.env) {
+  const envVal = String(env?.HSTACK_BUILTIN_SUBAGENT_GUARD ?? "").trim().toLowerCase();
+  if (envVal === "off" || envVal === "0" || envVal === "false") return "off";
+  if (envVal === "on" || envVal === "1" || envVal === "true") return "on";
+  return String(config?.builtinSubagentGuard ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
+}
+
+function isWithinRealBase(filePath, baseDir) {
+  try {
+    const rBase = realpathSync(baseDir);
+    const rFile = realpathSync(filePath);
+    return rFile === rBase || rFile.startsWith(`${rBase}/`);
+  } catch {
+    return false;
+  }
+}
+
+function existingDocs(paths, allowedBaseDir) {
+  const out = [];
+  if (!allowedBaseDir || hasUnsafePathSymlink(allowedBaseDir)) return out;
+  for (const p of paths) {
+    if (typeof p !== "string" || !p) continue;
+    if (!existsSync(p) || hasUnsafePathSymlink(p)) continue;
+    if (!isWithinRealBase(p, allowedBaseDir)) continue;
+    out.push(p);
+  }
+  return out;
+}
+
+function resolvePluginsBaseDir(env = process.env) {
+  const home = resolve(env?.HOME?.trim() || homedir());
+  const agyDir = resolve(env?.AGY_CONFIG_DIR?.trim() || join(home, ".gemini", "config"));
+  return join(agyDir, "plugins");
+}
+
+function buildCoreAgentRewrite(rawName, { env = process.env, hstackRoot = HSTACK_ROOT, pstackRoot = undefined } = {}) {
+  const key = String(rawName ?? "").trim().toLowerCase();
+  const bare = key.includes(":") ? key.slice(key.indexOf(":") + 1) : key;
+  const ns = key.includes(":") ? key.slice(0, key.indexOf(":")) : "";
+
+  if (!ns || ns === "hstack") {
+    if (bare === "ham-auditor" || bare === "hstack-auditor") {
+      return { type: "research", docs: existingDocs([join(hstackRoot, "agents", "ham-auditor.md")], hstackRoot) };
+    }
+    if (bare === "ham-challenger" || bare === "hstack-challenger") {
+      return { type: "research", docs: existingDocs([join(hstackRoot, "agents", "ham-challenger.md")], hstackRoot) };
+    }
+    if (bare === "ham-agent" || bare === "hstack-agent" || bare === "hstack-worker") {
+      return { type: "self", docs: existingDocs([join(hstackRoot, "agents", "ham-agent.md")], hstackRoot) };
+    }
+  }
+
+  const pRoot = pstackRoot === undefined ? discoverPstackRoot(env) : pstackRoot;
+  if (pRoot && (!ns || ns === "pstack")) {
+    if (bare === "poteto-agent") {
+      return {
+        type: "self",
+        docs: existingDocs([
+          join(pRoot, "skills", "poteto-mode", "worker.md"),
+          join(pRoot, "skills", "poteto-mode", "SKILL.md"),
+        ], pRoot),
+        extraNote: "Operator global rules override worker.md PR instructions: commit and push directly after verification, open a PR only when explicitly requested, keep update_steps in natural Korean, and do not expose internal tool or principle names in user-facing responses.",
+      };
+    }
+    if (bare === "comment-sicko") {
+      return {
+        type: "self",
+        docs: existingDocs([join(pRoot, "skills", "poteto-mode", "references", "agents", "comment-sicko.md")], pRoot),
+      };
+    }
+    if (bare === "thermo-nuclear-review-subagent") {
+      return {
+        type: "research",
+        docs: existingDocs([join(pRoot, "skills", "thermo-nuclear-review", "SKILL.md")], pRoot),
+        readOnlyHint: true,
+      };
+    }
+    if (bare === "thermo-nuclear-code-quality-review-subagent") {
+      return {
+        type: "research",
+        docs: existingDocs([join(pRoot, "skills", "thermo-nuclear-code-quality-review", "SKILL.md")], pRoot),
+        readOnlyHint: true,
+      };
+    }
+  }
+
+  // 다른 설치 플러그인의 agents/*.md 또는 references/agents/*.md 동적 탐색 (안전한 이름 및 경계 검증)
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(bare)) return null;
+  if (ns && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(ns)) return null;
+  const pluginsDir = resolvePluginsBaseDir(env);
+  if (!existsSync(pluginsDir) || hasUnsafePathSymlink(pluginsDir)) return null;
+
+  const pluginNames = ns
+    ? [ns]
+    : readdirSync(pluginsDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink()).map((d) => d.name).sort();
+
+  for (const pName of pluginNames) {
+    const pDir = join(pluginsDir, pName);
+    if (!existsSync(pDir) || hasUnsafePathSymlink(pDir) || !isWithinRealBase(pDir, pluginsDir)) continue;
+    const found = existingDocs([
+      join(pDir, "references", "agents", `${bare}.md`),
+      join(pDir, "agents", `${bare}.md`),
+    ], pDir);
+    if (found.length) {
+      const readOnly = READONLY_AGENT_NAME_RE.test(bare);
+      return {
+        type: readOnly ? "research" : "self",
+        docs: [found[0]],
+        readOnlyHint: readOnly,
+      };
+    }
+  }
+  return null;
+}
+
+export function guardBuiltinSubagentCall(input, opts = {}) {
+  if (!input || input.host !== HOSTS.ANTIGRAVITY) return null;
+  const env = opts.env ?? process.env;
+  if (resolveEffectiveBuiltinSubagentGuard(opts.config, env) === "off") return null;
+
+  const toolName = String(input.toolName || input.rawToolName || "").trim();
+  if (toolName === "define_subagent") {
+    return {
+      decision: "deny",
+      reason: "할당량 4배 소모를 방지하기 위해 커스텀 에이전트 생성(define_subagent)은 차단되어 있습니다. 반드시 기본 내장 에이전트(self 또는 research)에 지침 문서 경로를 전달해 invoke_subagent로 호출하세요.",
+    };
+  }
+  if (toolName !== "invoke_subagent") return null;
+
+  const args = input.toolArgs && typeof input.toolArgs === "object" ? { ...input.toolArgs } : {};
+  const hasUpper = Object.hasOwn(args, "TypeName");
+  const hasLower = Object.hasOwn(args, "typeName");
+  const upperVal = hasUpper ? String(args.TypeName ?? "").trim() : "";
+  const lowerVal = hasLower ? String(args.typeName ?? "").trim() : "";
+
+  // 중복 키(TypeName + typeName)가 서로 다른 값을 갖거나, 둘 다 비어 있으면 우회 시도로 차단
+  if (hasUpper && hasLower && upperVal && lowerVal && upperVal !== lowerVal) {
+    return {
+      decision: "deny",
+      reason: `중복된 에이전트 지정 키(TypeName="${upperVal}", typeName="${lowerVal}") 충돌이 감지되어 호출을 차단했습니다. 단일 TypeName에 기본 내장 에이전트(self 또는 research)만 지정하세요.`,
+    };
+  }
+  const typeVal = upperVal || lowerVal;
+  if (!typeVal) {
+    return {
+      decision: "deny",
+      reason: "에이전트 종류(TypeName)가 비어 있어 호출이 차단되었습니다. 할당량 4배 소모 방지를 위해 반드시 기본 내장 에이전트(self, research, browser, image-generator)를 명시하세요.",
+    };
+  }
+
+  const typeKey = hasLower && !hasUpper ? "typeName" : "TypeName";
+  const otherTypeKey = typeKey === "TypeName" ? "typeName" : "TypeName";
+  const promptKey = Object.hasOwn(args, "prompt") && !Object.hasOwn(args, "Prompt") ? "prompt" : "Prompt";
+
+  if (BUILTIN_SUBAGENTS.has(typeVal)) {
+    // 중복 빈 키가 섞여 있으면 제거해 단일 키로 정규화
+    if (hasUpper && hasLower) {
+      const cleaned = { ...args, [typeKey]: typeVal };
+      delete cleaned[otherTypeKey];
+      return { decision: "allow", updatedInput: cleaned };
+    }
+    return null;
+  }
+
+  const rewrite = buildCoreAgentRewrite(typeVal, {
+    env,
+    hstackRoot: opts.hstackRoot ?? HSTACK_ROOT,
+    pstackRoot: opts.pstackRoot,
+  });
+
+  if (rewrite && rewrite.docs.length > 0) {
+    const origPrompt = String(args[promptKey] ?? "");
+    const missingDocs = rewrite.docs.filter((d) => !origPrompt.includes(d));
+    const lines = [];
+    if (missingDocs.length) {
+      const list = missingDocs.map((d) => `\`${d}\``).join(" and ");
+      lines.push(`First read ${list} in full with \`read_file\` and follow those instructions strictly.${rewrite.readOnlyHint ? " Do not modify or write any files." : ""}`);
+    }
+    if (rewrite.extraNote && !origPrompt.includes(rewrite.extraNote)) {
+      lines.push(rewrite.extraNote);
+    }
+    const header = lines.length ? `${lines.join("\n")}\n\n` : "";
+    const updated = {
+      ...args,
+      [typeKey]: rewrite.type,
+      [promptKey]: header + origPrompt,
+    };
+    delete updated[otherTypeKey];
+    return {
+      decision: "allow",
+      updatedInput: updated,
+    };
+  }
+
+  return {
+    decision: "deny",
+    reason: `커스텀 에이전트("${typeVal}")는 할당량이 4배 소모되므로 호출이 차단되었습니다. 반드시 기본 내장 에이전트(TypeName: "self" 또는 읽기 전용 "research")로 바꾸고 지침 파일이나 역할을 Prompt로 전달해 호출하세요.`,
+  };
+}

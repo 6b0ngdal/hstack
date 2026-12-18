@@ -10,6 +10,7 @@ import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from ".
 import { readTurnBaseline, replaceTurnBaseline } from "./governance/tree-receipt.mjs";
 import { inspectTreeSealStatus, isAuditOrBugHuntPrompt } from "./loop2/scope.mjs";
 import { runDeclarativeRules } from "./loop2/evaluator.mjs";
+import { routePstackPrompt } from "./pstack/router.mjs";
 const EXPLICIT_PREFLIGHT_SLASH_RE = /(?:^|\s)\/(?:hstack:)?preflight\b/i;
 const EXPLICIT_LOOP2_SLASH_RE = /(?:^|\s)\/(?:hstack:)?loop2\b/i;
 const EXPLICIT_HANDOFF_SLASH_RE = /(?:^|\s)\/(?:hstack:)?handoff\b/i;
@@ -102,12 +103,14 @@ export function handlePreInvocation(rawInput, opts = {}) {
       ? "상시 총괄 지휘(`/ham-mode`) 요청이다. 합동 분업(squad)은 사용자 설정으로 비활성(off) 상태이므로 절대 호출하지 말고, 사전 반론(`ham-challenger`), 최상위 단일 모델 직행, 기본 내장 격리 작업원 위임, 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다."
       : "상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
   }
+  let isSealedCleanAudit = false;
   if (isAuditOrBugHuntPrompt(prompt)) {
     try {
       const st = inspectTreeSealStatus(input.cwd);
       if (st.sealed) {
         const rules = runDeclarativeRules(st.repoRoot);
         if (st.allHashesMatch && rules.passed) {
+          isSealedCleanAudit = true;
           parts.push(`[봉인 무결성 판정: 변경 0건] 현재 저장소의 감사 대상 모듈(${st.auditableCount}개) SHA-256 해시가 검증 봉인(.hstack/seal.json)과 100% 일치하고 선언적 불변식 규칙(${rules.totalRules}건)도 전원 통과 상태다. 추측성 가설·이론적 우려·방어 코드 덧대기·미용 리팩터링을 결함으로 보고하거나 봉인 코드를 수정하는 것은 금지된다. 실제 테스트/명령 실행에서 즉시 실패(exit != 0)하는 재현 증거가 없으면 파일을 건드리지 말고, 사용자에게는 해시·명령어·내부 수치 나열 없이 "마지막 정밀 검사 이후 바뀐 부분이 없고 모든 기능과 안전장치가 정상 작동하여 더 손볼 곳이 없다"는 결론만 비전공자 눈높이의 쉬운 일상 한국어로 간결하게 답하고 종결하라.`);
         } else {
           const driftedText = st.driftedFiles.length ? st.driftedFiles.join(", ") : "없음";
@@ -116,6 +119,20 @@ export function handlePreInvocation(rawInput, opts = {}) {
       }
     } catch {}
   }
+  try {
+    const pstackRoute = routePstackPrompt({
+      prompt,
+      cwd: input.cwd,
+      host: input.host,
+      invocationNum: input.invocationNum,
+      isWorker: isWorker || isPiSub,
+      isSealedCleanAudit,
+      config: cfg,
+      env,
+      dataDir,
+    });
+    if (pstackRoute?.matched && pstackRoute.hint) parts.push(pstackRoute.hint);
+  } catch {}
   const combined = parts.join("\n");
   if (input.host === HOSTS.CLAUDE) return claudeContext("UserPromptSubmit", combined);
   if (input.host === HOSTS.PI) return agyContext(translateHostToolNames(combined, HOSTS.PI));

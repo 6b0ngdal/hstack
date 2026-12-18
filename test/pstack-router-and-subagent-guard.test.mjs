@@ -1,0 +1,364 @@
+// pstack 헌법 자동 라우팅, 버전 업데이트 실시간 적응, Antigravity 4배 과금 방지 1배 내장 작업자 가드 종합 테스트
+import test from "node:test";
+import assert from "node:assert/strict";
+import { scrubHostEnv } from "./tiers.mjs";
+scrubHostEnv(process.env);
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { CURATED_PSTACK_CATALOG, inspectPstackHealth, loadLivePstackCatalog, PSTACK_CATALOG_BASELINE_COUNT } from "../scripts/pstack/catalog.mjs";
+import { decomposePromptAxes, routePstackPrompt } from "../scripts/pstack/router.mjs";
+import { runCliPstack } from "../scripts/pstack/sync.mjs";
+import { guardBuiltinSubagentCall } from "../scripts/governance/builtin-subagent.mjs";
+import { isSensitivePath } from "../scripts/governance/decide-gate.mjs";
+import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
+import { handlePreInvocation } from "../scripts/prompt-router.mjs";
+import { HOSTS } from "../scripts/host/host.mjs";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..");
+
+function createFakePstackFixture(baseDir, opts = {}) {
+  const root = join(baseDir, "pstack");
+  mkdirSync(join(root, "skills", "poteto-mode", "playbooks"), { recursive: true });
+  mkdirSync(join(root, "skills", "poteto-mode", "references", "agents"), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "pstack", version: opts.version ?? "1.2.0" }, null, 2));
+  writeFileSync(join(root, "skills", "poteto-mode", "SKILL.md"), "---\nname: poteto-mode\ndescription: poteto mode\n---\n# Poteto\n");
+  writeFileSync(join(root, "skills", "poteto-mode", "worker.md"), "# Worker\n");
+  writeFileSync(join(root, "skills", "poteto-mode", "references", "agy-tools.md"), "# Agy\n");
+  writeFileSync(join(root, "skills", "poteto-mode", "references", "agents", "comment-sicko.md"), "# Sicko\n");
+
+  const omitSet = new Set(opts.omit ?? []);
+  for (const [id, meta] of Object.entries(CURATED_PSTACK_CATALOG)) {
+    if (id === "poteto-mode" || omitSet.has(id)) continue;
+    if (meta.kind === "playbook") {
+      const stem = id.replace(/^playbooks\//, "");
+      writeFileSync(join(root, "skills", "poteto-mode", "playbooks", `${stem}.md`), `### ${stem}\n\nPlaybook for ${stem}.\n`);
+    } else {
+      const dir = join(root, "skills", id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${id}\ndescription: Skill ${id}\n---\n# ${id}\n`);
+    }
+  }
+  for (const extra of opts.extraSkills ?? []) {
+    const dir = join(root, "skills", extra.id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${extra.id}\ndescription: ${extra.description}\n---\n# ${extra.id}\n`);
+  }
+  for (const extraPb of opts.extraPlaybooks ?? []) {
+    writeFileSync(join(root, "skills", "poteto-mode", "playbooks", `${extraPb.stem}.md`), `### ${extraPb.stem}\n\n${extraPb.summary}\n`);
+  }
+  return root;
+}
+
+test("P1: 큐레이션 사전 91개 전부가 설계 의도·이점·필수 관문 메타데이터를 완비한다", () => {
+  assert.equal(PSTACK_CATALOG_BASELINE_COUNT, 91);
+  for (const [id, item] of Object.entries(CURATED_PSTACK_CATALOG)) {
+    assert.ok(item.whyDesigned.length >= 10, `${id} whyDesigned 누락`);
+    assert.ok(item.advantage.length >= 10, `${id} advantage 누락`);
+    assert.ok(item.keyGate.length >= 6, `${id} keyGate 누락`);
+    assert.ok(["auto", "conditional", "explicit"].includes(item.tier), `${id} tier 오류`);
+  }
+});
+
+test("P2: pstack 버전 업데이트(삭제·추가·캐시 히트·지문 무효화)에 실시간 자동 적응한다", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-pstack-ver-"));
+  const dataDir = join(tmp, "data");
+  try {
+    const pRoot = createFakePstackFixture(tmp, { version: "1.0.0" });
+    const first = loadLivePstackCatalog({ pstackRoot: pRoot, dataDir });
+    assert.equal(first.installed, true);
+    assert.equal(first.totalCount, 91);
+    assert.equal(first.cacheHit, false);
+    assert.equal(first.versionDrifted, false);
+
+    const second = loadLivePstackCatalog({ pstackRoot: pRoot, dataDir });
+    assert.equal(second.cacheHit, true);
+    assert.equal(second.fingerprint, first.fingerprint);
+
+    rmSync(join(pRoot, "skills", "ketchup-video"), { recursive: true, force: true });
+    mkdirSync(join(pRoot, "skills", "quantum-verify"), { recursive: true });
+    writeFileSync(join(pRoot, "skills", "quantum-verify", "SKILL.md"), "---\nname: quantum-verify\ndescription: Verify quantum state transitions safely.\n---\n");
+    writeFileSync(join(pRoot, "skills", "poteto-mode", "playbooks", "canary-rollout.md"), "### Canary rollout\n\nGradual canary rollout verification.\n");
+    writeFileSync(join(pRoot, "package.json"), JSON.stringify({ name: "pstack", version: "2.0.0" }));
+
+    const updated = loadLivePstackCatalog({ pstackRoot: pRoot, dataDir });
+    assert.equal(updated.cacheHit, false);
+    assert.equal(updated.pstackVersion, "2.0.0");
+    assert.equal(updated.versionDrifted, true);
+    assert.deepEqual(updated.removedIds, ["ketchup-video"]);
+    assert.deepEqual(updated.addedIds, ["playbooks/canary-rollout", "quantum-verify"]);
+    assert.equal(updated.entries["ketchup-video"], undefined);
+    assert.equal(updated.entries["quantum-verify"].tier, "explicit");
+    assert.equal(updated.entries["playbooks/canary-rollout"].tier, "explicit");
+
+    const noLeak = routePstackPrompt({ prompt: "이거 상태 검증 좀 해줘", pstackRoot: pRoot, dataDir });
+    assert.equal(noLeak.skills.includes("quantum-verify"), false);
+    const explicitHit = routePstackPrompt({ prompt: "/quantum-verify 실행해줘", pstackRoot: pRoot, dataDir });
+    assert.equal(explicitHit.matched, true);
+    assert.equal(explicitHit.skills.includes("quantum-verify"), true);
+    assert.match(explicitHit.hint, /변경 감지/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P3: 6축 의도 분해와 헌법 이점·필수 관문 라우팅 정확도 및 노이즈 차단 검증", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-pstack-route-"));
+  const dataDir = join(tmp, "data");
+  try {
+    const pRoot = createFakePstackFixture(tmp, { version: "1.0.0" });
+    const run = (prompt, extra = {}) => routePstackPrompt({ prompt, cwd: tmp, pstackRoot: pRoot, dataDir, ...extra });
+
+    assert.equal(run("네").matched, false);
+    assert.equal(run("확인했습니다").matched, false);
+    assert.equal(run("/plan").matched, false);
+    assert.equal(run("버그 고쳐줘", { invocationNum: 1 }).matched, false);
+    assert.equal(run("버그 고쳐줘", { isWorker: true }).matched, false);
+    assert.equal(run("First read `/tmp/worker.md` before anything else.\n버그 고쳐줘").matched, false);
+    assert.equal(run("저장소 전체 버그 찾아줘", { isSealedCleanAudit: true }).matched, false);
+
+    const bug = run("로그인 버튼 누르면 에러 나고 안 돼 고쳐줘");
+    assert.equal(bug.playbook?.id, "playbooks/bug-fix");
+    assert.ok(bug.principles.includes("principle-fix-root-causes"));
+    assert.match(bug.hint, /채택 이점·필수 관문/);
+    assert.match(bug.hint, /커밋·푸시/);
+
+    const repeatedBug = run("아까 고쳤는데 두 번 연속 계속 실패하고 에러 나");
+    assert.equal(repeatedBug.playbook?.id, "playbooks/bug-fix");
+    assert.ok(repeatedBug.principles.includes("principle-attack-the-premise"));
+
+    const feat = run("사용자 알림 설정 새 기능 만들어줘, 모듈 구조부터 설계해야 해");
+    assert.equal(feat.playbook?.id, "playbooks/feature");
+    assert.ok(feat.skills.includes("architect"));
+
+    const proto = run("새 대시보드 레이아웃 느낌 먼저 보고 싶어, 몇 가지 시안 빠르게 찍어줘");
+    assert.equal(proto.playbook?.id, "playbooks/prototype");
+
+    const refact = run("동작은 그대로 두고 이 모듈 구조 리팩터링해서 깔끔하게 정리해줘");
+    assert.equal(refact.playbook?.id, "playbooks/refactoring");
+    assert.ok(refact.principles.includes("principle-minimize-reader-load"));
+
+    const perf = run("목록 화면이 너무 느리고 버벅여, 속도 개선해줘");
+    assert.equal(perf.playbook?.id, "playbooks/perf-issue");
+    assert.ok(perf.skills.includes("benchmark-checklist"));
+
+    const hill = run("로딩 시간 목표치까지 50% 줄일 때까지 계속 최적화 반복해줘");
+    assert.equal(hill.playbook?.id, "playbooks/hillclimb");
+
+    const blast = run("이 공통 함수 시그니처 바꾸면 어디 깨져? 영향 범위 확인해줘");
+    assert.ok(blast.skills.includes("blast-radius"));
+
+    const why = run("이 코드를 원래 왜 이렇게 만들었어? 설계 이유 알려줘");
+    assert.ok(why.skills.includes("why"));
+
+    const teach = run("이 구조 내가 진짜 이해할 수 있게 쉽게 설명하고 가르쳐줘");
+    assert.ok(teach.skills.includes("teach"));
+
+    const bro = run("방금 말 무슨 소리야? 전문 용어 빼고 쉽게 다시 말해줘");
+    assert.ok(bro.skills.includes("bro"));
+
+    const prBaby = run("열려 있는 PR 초록불 될 때까지 챙겨줘");
+    assert.equal(prBaby.playbook?.id, "playbooks/babysit");
+    assert.equal(prBaby.skills.includes("babysit"), false);
+
+    const recall = run("내가 지난주에 뭐 하던 중이었지? 어디까지 했더라");
+    assert.ok(recall.skills.includes("recall"));
+
+    const ketchup = run("자리 비운 사이 그동안 뭐 바뀌었는지랑 내가 결정할 것만 정리해줘");
+    assert.ok(ketchup.skills.includes("ketchup"));
+
+    const maintain = run("pstack 업데이트됐으니 라우터 최신화하고 버전 맞춰줘");
+    assert.equal(maintain.matched, true);
+    assert.ok(maintain.skills.includes("pstack-router"));
+
+    const normal = run("이 버튼 색깔 좀 바꿔줘");
+    for (const exp of ["automate-me", "ketchup-video", "no-prose", "setup-pstack", "thermos"]) {
+      assert.equal(normal.skills.includes(exp), false);
+    }
+    assert.notEqual(normal.playbook?.id, "playbooks/worktree-cleanup");
+    assert.notEqual(normal.playbook?.id, "playbooks/pause-safely");
+    assert.equal(decomposePromptAxes("픽셀 똑같이 데스크톱이랑 맞춰줘").goal, "visual_parity");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P4: Antigravity 4배 과금 방지 1배 내장 작업자 가드(define_subagent 차단 + pstack/hstack/타플러그인 자동 변환 + 삭제 문서 방어)", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-subagent-guard-"));
+  try {
+    const pRoot = createFakePstackFixture(tmp, { version: "1.0.0" });
+    const fakeAgyDir = join(tmp, "agy-config");
+    mkdirSync(join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents"), { recursive: true });
+    const demoDoc = join(fakeAgyDir, "plugins", "demo-plugin", "references", "agents", "custom-reviewer.md");
+    writeFileSync(demoDoc, "# Custom Reviewer\n");
+    const env = { ...process.env, AGY_CONFIG_DIR: fakeAgyDir, PSTACK_PLUGIN_DIR: pRoot };
+
+    const defDeny = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "define_subagent", toolArgs: { Name: "x" } }, { env, pstackRoot: pRoot });
+    assert.equal(defDeny?.decision, "deny");
+
+    for (const builtin of ["self", "research", "browser", "image-generator"]) {
+      const ok = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: builtin, Prompt: "hi" } }, { env, pstackRoot: pRoot });
+      assert.equal(ok, null);
+    }
+
+    const poteto = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:poteto-agent", Prompt: "Implement X" } }, { env, pstackRoot: pRoot });
+    assert.equal(poteto?.decision, "allow");
+    assert.equal(poteto.updatedInput.TypeName, "self");
+    assert.match(poteto.updatedInput.Prompt, /worker\.md/);
+    assert.match(poteto.updatedInput.Prompt, /poteto-mode\/SKILL\.md/);
+    assert.match(poteto.updatedInput.Prompt, /commit and push directly/i);
+
+    const thermo1 = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:thermo-nuclear-review-subagent", Prompt: "Audit diff" } }, { env, pstackRoot: pRoot });
+    assert.equal(thermo1?.updatedInput?.TypeName, "research");
+    assert.match(thermo1.updatedInput.Prompt, /thermo-nuclear-review\/SKILL\.md/);
+
+    const thermo2 = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "thermo-nuclear-code-quality-review-subagent", Prompt: "Audit quality" } }, { env, pstackRoot: pRoot });
+    assert.equal(thermo2?.updatedInput?.TypeName, "research");
+
+    const sicko = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:comment-sicko", Prompt: "Clean comments" } }, { env, pstackRoot: pRoot });
+    assert.equal(sicko?.updatedInput?.TypeName, "self");
+    assert.match(sicko.updatedInput.Prompt, /comment-sicko\.md/);
+
+    const aud = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "hstack:ham-auditor", Prompt: "Check" } }, { env, pstackRoot: pRoot });
+    assert.equal(aud?.updatedInput?.TypeName, "research");
+    const ag = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "ham-agent", Prompt: "Do" } }, { env, pstackRoot: pRoot });
+    assert.equal(ag?.updatedInput?.TypeName, "self");
+
+    const dyn = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "demo-plugin:custom-reviewer", Prompt: "Review" } }, { env, pstackRoot: pRoot });
+    assert.equal(dyn?.updatedInput?.TypeName, "research");
+    assert.ok(dyn.updatedInput.Prompt.includes(demoDoc));
+
+    unlinkSync(join(pRoot, "skills", "poteto-mode", "references", "agents", "comment-sicko.md"));
+    const deletedDoc = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:comment-sicko", Prompt: "Clean" } }, { env, pstackRoot: pRoot });
+    assert.equal(deletedDoc?.decision, "deny");
+
+    const unknown = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "nonexistent-4x-agent", Prompt: "Hi" } }, { env, pstackRoot: pRoot });
+    assert.equal(unknown?.decision, "deny");
+
+    const gateRes = handlePreToolGate({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-1",
+      cwd: tmp,
+      toolCall: { name: "invoke_subagent", args: { TypeName: "pstack:poteto-agent", Prompt: "Work" } },
+    }, { env, dataDir: join(tmp, "gate-data") });
+    assert.equal(gateRes.decision, "allow");
+    assert.equal(gateRes.overwrite?.TypeName, "self");
+
+    const claudeNoOp = guardBuiltinSubagentCall({ host: HOSTS.CLAUDE, toolName: "invoke_subagent", toolArgs: { TypeName: "pstack:poteto-agent", Prompt: "Work" } }, { env, pstackRoot: pRoot });
+    assert.equal(claudeNoOp, null);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P5: prompt-router 통합 + CLI --cli pstack status|sync|route + pstack 미설치 환경 무에러 스킵", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-pstack-cli-"));
+  const dataDir = join(tmp, "data");
+  try {
+    const noPstackEnv = { ...process.env, HOME: join(tmp, "empty-home"), AGY_CONFIG_DIR: join(tmp, "empty-agy"), CLAUDE_CONFIG_DIR: join(tmp, "empty-claude"), PI_CODING_AGENT_DIR: join(tmp, "empty-pi") };
+    delete noPstackEnv.PSTACK_PLUGIN_DIR;
+    const h0 = inspectPstackHealth({ env: noPstackEnv, dataDir });
+    assert.equal(h0.installed, false);
+    assert.equal(h0.ok, true);
+
+    const p0 = handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "c1", invocationNum: 0, cwd: tmp, lastUserInput: "로그인 버그 고쳐줘" }, { env: noPstackEnv, dataDir });
+    const msg0 = p0?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.equal(msg0.includes("[pstack 헌법 라우터]"), false);
+
+    const pRoot = createFakePstackFixture(tmp, { version: "1.3.0" });
+    const withEnv = { ...noPstackEnv, PSTACK_PLUGIN_DIR: pRoot };
+    const p1 = handlePreInvocation({ hookEventName: "PreInvocation", conversationId: "c2", invocationNum: 0, cwd: tmp, lastUserInput: "로그인 버튼 에러 고쳐줘" }, { env: withEnv, dataDir });
+    const msg1 = p1?.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.match(msg1, /\[pstack 헌법 라우터\]/);
+    assert.match(msg1, /playbooks\/bug-fix/);
+
+    const cliStatus = runCliPstack(["status", "--cwd", tmp, "--data-dir", dataDir, "--pstack-root", pRoot], { env: withEnv });
+    assert.equal(cliStatus.code, 0);
+    assert.equal(cliStatus.json.ok, true);
+    assert.equal(cliStatus.json.totalCount, 91);
+
+    const cliProc = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "mcp", "server.mjs"), "--cli", "pstack", "route", "--cwd", tmp, "--data-dir", dataDir, "--pstack-root", pRoot, "--prompt", "속도 느린 병목 개선해줘"], { encoding: "utf8", env: withEnv });
+    assert.equal(cliProc.status, 0, cliProc.stderr);
+    const parsed = JSON.parse(cliProc.stdout);
+    assert.equal(parsed.matched, true);
+    assert.equal(parsed.playbook?.id, "playbooks/perf-issue");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P6: 로컬 pstack 설치 시 91개 카탈로그와 100% 일치하고 미설치 시에도 정상 통과한다", () => {
+  const realRoot = "/root/.gemini/config/plugins/pstack";
+  const tmpData = mkdtempSync(join(tmpdir(), "hstack-real-pstack-"));
+  try {
+    if (!existsSync(join(realRoot, "skills", "poteto-mode", "SKILL.md"))) {
+      const h = inspectPstackHealth({ env: { ...process.env, HOME: tmpData, AGY_CONFIG_DIR: tmpData, CLAUDE_CONFIG_DIR: tmpData, PI_CODING_AGENT_DIR: tmpData }, dataDir: tmpData });
+      assert.equal(h.installed, false);
+      assert.equal(h.ok, true);
+      return;
+    }
+    const h = inspectPstackHealth({ pstackRoot: realRoot, dataDir: tmpData, forceRefresh: true });
+    assert.equal(h.installed, true);
+    assert.equal(h.ok, true, JSON.stringify(h));
+    assert.equal(h.totalCount, 91);
+    assert.deepEqual(h.addedIds, []);
+    assert.deepEqual(h.removedIds, []);
+    assert.deepEqual(h.missingAgentDocs, []);
+  } finally {
+    rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test("P7: 독립 감사 회귀 방어(빈/중복 TypeName 우회, 심링크 탈출, env 격리·손상 캐시, 일반 영단어 explicit 오발동, 민감 경로 보호)", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "hstack-pstack-hardening-"));
+  try {
+    const pRoot = createFakePstackFixture(tmp, { version: "1.0.0" });
+    const isoEnv = { ...process.env, HOME: join(tmp, "h"), HSTACK_DATA_DIR: join(tmp, "env-data"), PSTACK_PLUGIN_DIR: pRoot };
+
+    // 1. 빈 TypeName 및 중복 키 우회 차단
+    assert.equal(guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "", Prompt: "x" } }, { env: isoEnv, pstackRoot: pRoot })?.decision, "deny");
+    const dupBlank = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "", typeName: "pstack:poteto-agent", Prompt: "x" } }, { env: isoEnv, pstackRoot: pRoot });
+    assert.equal(dupBlank?.decision, "allow");
+    assert.equal(dupBlank?.updatedInput?.TypeName, "self");
+    assert.equal(Object.hasOwn(dupBlank?.updatedInput ?? {}, "typeName"), false);
+    const dupConflict = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "self", typeName: "pstack:poteto-agent", Prompt: "x" } }, { env: isoEnv, pstackRoot: pRoot });
+    assert.equal(dupConflict?.decision, "deny");
+
+    // 2. 심링크 pstack-root 차단 + 심링크 에이전트 문서 차단
+    const symPstack = join(tmp, "pstack-link");
+    symlinkSync(pRoot, symPstack);
+    const symCli = runCliPstack(["status", "--cwd", tmp, "--pstack-root", symPstack], { env: isoEnv });
+    assert.equal(symCli.code, 1);
+
+    const extDoc = join(tmp, "outside.md");
+    writeFileSync(extDoc, "# outside\n");
+    const fakeAgy = join(tmp, "agy-sym");
+    mkdirSync(join(fakeAgy, "plugins", "symplug", "agents"), { recursive: true });
+    symlinkSync(extDoc, join(fakeAgy, "plugins", "symplug", "agents", "evil.md"));
+    const symGuard = guardBuiltinSubagentCall({ host: HOSTS.ANTIGRAVITY, toolName: "invoke_subagent", toolArgs: { TypeName: "symplug:evil", Prompt: "x" } }, { env: { ...isoEnv, AGY_CONFIG_DIR: fakeAgy }, pstackRoot: pRoot });
+    assert.equal(symGuard?.decision, "deny");
+
+    // 3. dataDir 미전달 시 env 기반 HSTACK_DATA_DIR 격리 + 손상 캐시 안전 복구
+    const c1 = loadLivePstackCatalog({ env: isoEnv, pstackRoot: pRoot });
+    assert.equal(c1.installed, true);
+    const cacheFile = join(tmp, "env-data", "pstack-router", "live-catalog.json");
+    assert.equal(existsSync(cacheFile), true);
+    writeFileSync(cacheFile, JSON.stringify({ schemaVersion: 2, pstackRoot: pRoot, fingerprint: c1.fingerprint, entries: {}, addedIds: null, removedIds: null }));
+    const c2 = loadLivePstackCatalog({ env: isoEnv, pstackRoot: pRoot });
+    assert.equal(c2.cacheHit, false);
+    assert.equal(Array.isArray(c2.addedIds), true);
+
+    // 4. 일반 영단어(eval, shipping, reflect)가 explicit 각본·스킬을 오발동시키지 않음
+    const rEval = routePstackPrompt({ prompt: "JSON.parse 대신 eval 쓰지 말고 버그 고쳐줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rEval.playbook?.id, "playbooks/bug-fix");
+    const rShip = routePstackPrompt({ prompt: "shipping address 입력 에러 고쳐줘", cwd: tmp, pstackRoot: pRoot, dataDir: join(tmp, "r-data") });
+    assert.equal(rShip.playbook?.id, "playbooks/bug-fix");
+
+    // 5. 신규 보안 가드 및 라우터가 민감 경로 서킷브레이커에 등록되어 있음
+    assert.equal(isSensitivePath("scripts/governance/builtin-subagent.mjs"), true);
+    assert.equal(isSensitivePath("scripts/pstack/router.mjs"), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

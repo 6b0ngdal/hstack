@@ -17,7 +17,7 @@ const V011_TESTS = [
   "hooks-pi-branch.test.mjs", "mcp-pi-and-squad-actions.test.mjs", "pi-adapter.test.mjs",
   "squad-control.test.mjs", "squad-review.test.mjs", "squad-criteria.test.mjs",
   "squad-runners-router.test.mjs", "squad-engine-v011.test.mjs", "setup-hosts.test.mjs",
-  "regress-release-v011.test.mjs", "regress-v011-hardening.test.mjs",
+  "regress-release-v011.test.mjs", "regress-v011-hardening.test.mjs", "pstack-router-and-subagent-guard.test.mjs",
 ];
 export const TIERS = Object.freeze({
   fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS],
@@ -31,7 +31,7 @@ export const HOST_ISOLATION_ENV_KEYS = Object.freeze([
   "AGY_PLUGIN_DATA", "HSTACK_DATA_DIR", "HSTACK_HOST", "HSTACK_CONVERSATION_ID",
   "HSTACK_CWD", "HSTACK_TRANSCRIPT_PATH", "HSTACK_LOOP2_DEPTH", "HSTACK_NATIVE_GATE",
   "HSTACK_NATIVE_BIN", "HSTACK_NATIVE_VERIFY_TIMEOUT_MS", "HSTACK_VERIFY_TIMEOUT_MS",
-  "HSTACK_QUOTA_MIN_PCT", "HSTACK_IN_NATIVE_VERIFY", "HSTACK_PROSE_MODE", "HSTACK_HAM_MODE", "HSTACK_SQUAD_MODE", "HSTACK_GLOBAL_CONFIG",
+  "HSTACK_QUOTA_MIN_PCT", "HSTACK_IN_NATIVE_VERIFY", "HSTACK_PROSE_MODE", "HSTACK_HAM_MODE", "HSTACK_SQUAD_MODE", "HSTACK_PSTACK_ROUTER", "HSTACK_BUILTIN_SUBAGENT_GUARD", "PSTACK_PLUGIN_DIR", "HSTACK_GLOBAL_CONFIG",
   "HSTACK_ULW_WORKER", "HSTACK_ULW_LIBRARY", "HSTACK_ULW_RUN_ID", "HSTACK_ULW_NODE_ID",
   "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
 ]);
