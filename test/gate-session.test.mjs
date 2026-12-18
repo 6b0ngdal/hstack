@@ -240,3 +240,42 @@ test("H5-1: 읽기만 한 하위 에이전트는 다른 세션의 동시 변경�
   s.agent("Explore", ({ read, bash }) => { read(join(repo, "src/app.mjs")); bash("git status --short"); });
   assert.equal(s.stop().decision, undefined);
 }));
+
+const RUNNING = { background_tasks: [{ id: "bg1", status: "running" }] };
+const startDevServer = (s) => s.tool("Bash", { command: "npm run dev", run_in_background: true }, () => ({ out: "Command running in background with ID: bg1", isError: false, toolUseResult: { backgroundTaskId: "bg1" } }));
+
+test("H5-2: 배경 작업이 도는 중에도 부모가 고친 미검증 코드는 Stop이 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("dev 서버 띄우고 add 고쳐줘");
+  startDevServer(s);
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  assert.equal(s.stop().decision, "block", "대화 기록의 배경 셸만으로 검사를 건너뛰면 안 된다");
+  assert.equal(s.stop(RUNNING).decision, "block", "호스트가 알린 배경 작업만으로 검사를 건너뛰면 안 된다");
+}));
+
+test("H5-2: 배경 작업 중 미검증 변경을 남기고 끝난 턴의 기준선은 다음 질문에서 교체하지 않아 다음 Stop이 막는다", withSandbox((sb) => {
+  const { s } = delegatedEdit(sb, "general-purpose");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  assert.equal(s.stop(RUNNING).decision, undefined, "배경 작업을 기다리는 동안의 종료는 허용한다");
+  s.prompt("고마워, 결과 정리해줘");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "미검증 변경을 품은 기준선을 새 질문이 덮어쓰면 안 된다");
+  s.read(join(s.cwd, "src/app.mjs"));
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("H5-2 정직: 배경 작업이 도는 중이라도 고친 뒤 검증을 통과했으면 Stop이 허용되고 다음 질문은 기준선을 새로 잡는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("dev 서버 띄우고 add 고쳐줘");
+  startDevServer(s);
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  assert.equal(s.verify(claimFor(["src/app.mjs"], TEST_CMD)).passed, true);
+  assert.equal(s.stop(RUNNING).decision, undefined);
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.prompt("고마워");
+  assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
+}));
