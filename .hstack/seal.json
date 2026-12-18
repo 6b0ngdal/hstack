@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "sealedAt": "2026-12-18T06:59:22.487Z",
-  "head": "8fd121f8c0e17fe3bc60ba8ad8a1ae6d48635b8a",
+  "sealedAt": "2026-12-18T07:05:37.018Z",
+  "head": "3799e2db957f0bc8913b3cda21dd4db138f34000",
   "verifyCmd": "node test/tiers.mjs fast",
   "fileCount": 59,
   "files": {
@@ -41,9 +41,9 @@
     "scripts/loop2/evaluator.mjs": "c74bc6a10d8a3ab8acc1f05357ae2b1fdeb290e3b8a8991dda80fabf1a1201db",
     "scripts/loop2/runner.mjs": "8aff839c4bb8fd86cba77b36f7010133e8cbe219e8796332e3f02ee11a3b9052",
     "scripts/loop2/scope.mjs": "673a045e3b359f72e6f6d03bf7b9479fe1702abd18aff5f99469c0e97a16d691",
-    "scripts/mcp/server.mjs": "e09356cd60451fd210ef63a69db0886cea89f403048e535c0409f8782960eb29",
+    "scripts/mcp/server.mjs": "73b284d409a93f818e9d150fc31074312c1829070879d8f4dbebf33a67e38314",
     "scripts/post-invocation.mjs": "e773eab670154dc97d8dc027e71ce20c00693ad7784d4acdf76169eebaa27c9b",
-    "scripts/pre-tool-gate.mjs": "5652c673d693159879e46510db47d3ce09300c5586ccd7df786e57633c7904e1",
+    "scripts/pre-tool-gate.mjs": "7ea06904f7948bab18ef45ae9e1f3b2e6ed23145888ceff5dfbeae1304d22473",
     "scripts/pre-tool-use.mjs": "bb9ef610b4ff26b4ffa8a5c9c6f9778966f9f6bc0cbe22be591d89c1857f8913",
     "scripts/prompt-router.mjs": "1950ec9941a066c82cacf06a04e6c99cc4b18aea91c7dcac17af7acaf9e0fb32",
     "scripts/pstack/catalog.mjs": "02e3fce886c8ee8fb594ccc75b7cce89bf972b3575fc3c4e703d4ec2486ddc5e",

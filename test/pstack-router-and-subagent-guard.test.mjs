@@ -492,6 +492,32 @@ test("P8: 외부 적대적 감사 지적 7건 완전 회귀 방어(부정절 마
     assert.equal(serverCwdRes.status, 1);
     assert.match(String(serverCwdRes.stdout ?? ""), /ERR_SQUAD_DISABLED/);
 
+    // 5-c. 다중 --cwd (--cwd /tmp --cwd <off-repo>) 및 --cli __mcp-rpc 우회 차단
+    const multiCwdRes = spawnSync(process.execPath, [resolve(REPO_ROOT, "scripts/mcp/server.mjs"), "--cli", "squad", "plan", "--cwd", "/tmp", "--cwd", tmp], {
+      cwd: "/tmp",
+      encoding: "utf8",
+      env: { ...process.env, HSTACK_SQUAD_MODE: "on" },
+    });
+    assert.equal(multiCwdRes.status, 1);
+    assert.match(String(multiCwdRes.stdout ?? ""), /ERR_SQUAD_DISABLED/);
+
+    const mcpRpcPayload = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "manage_squad", arguments: { action: "plan", _session: { cwd: "/tmp" } } } });
+    const mcpRpcRes = spawnSync(process.execPath, [resolve(REPO_ROOT, "scripts/mcp/server.mjs"), "--cli", "__mcp-rpc"], {
+      cwd: tmp,
+      input: mcpRpcPayload,
+      encoding: "utf8",
+      env: { ...process.env, HSTACK_SQUAD_MODE: "on" },
+    });
+    assert.match(String(mcpRpcRes.stdout ?? ""), /ERR_SQUAD_DISABLED/);
+
+    const bypassRpcShell = handlePreToolGate({
+      hookEventName: "PreToolUse",
+      conversationId: "sq-4",
+      cwd: tmp,
+      toolCall: { name: "run_command", args: { CommandLine: "echo '{}' | node scripts/mcp/server.mjs --cli __mcp-rpc" } },
+    }, { env: process.env, dataDir });
+    assert.equal(bypassRpcShell.decision, "deny");
+
     const bypassBashC = handlePreToolGate({
       hookEventName: "PreToolUse",
       conversationId: "sq-2",

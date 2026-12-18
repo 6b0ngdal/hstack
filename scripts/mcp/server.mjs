@@ -384,7 +384,10 @@ export function createMcpServerHandler(defaults = {}) {
       const sEnv = defaults.env ?? process.env;
       try {
         if (act === "runners") return textResult(JSON.stringify(inspectUlwReadiness({ env: sEnv, root: ctx.cwd }), null, 2), false, ctx.host);
-        if (resolveEffectiveSquadMode(loadProjectConfig(ctx.cwd, null, sEnv), sEnv) === "off") {
+        const squadDisabledByCtx = resolveEffectiveSquadMode(loadProjectConfig(ctx.cwd, null, sEnv), sEnv) === "off";
+        const callerCwd = resolve(defaults.cwd ?? process.cwd());
+        const squadDisabledByCaller = resolveEffectiveSquadMode(loadProjectConfig(callerCwd, null, sEnv), sEnv) === "off";
+        if (squadDisabledByCtx || squadDisabledByCaller) {
           return textResult(JSON.stringify({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." }), true, ctx.host);
         }
         if (act === "plan") {
@@ -776,11 +779,12 @@ if (isMainModule(import.meta.url)) {
       process.exit(outJson(r.json, r.code));
     }
     if (sub === "squad" || sub === "ham" || sub === "ulw") {
-      let cliCwd = process.cwd();
-      for (let i = 0; i < argv.length - 1; i++) { if (argv[i] === "--cwd") { cliCwd = argv[i + 1]; break; } }
-      const squadDisabledByTarget = resolveEffectiveSquadMode(loadProjectConfig(resolve(cliCwd), null, process.env), process.env) === "off";
-      const squadDisabledByCaller = resolveEffectiveSquadMode(loadProjectConfig(resolve(process.cwd()), null, process.env), process.env) === "off";
-      if (argv[0] !== "runners" && (squadDisabledByTarget || squadDisabledByCaller)) {
+      const candidateCwds = new Set([resolve(process.cwd())]);
+      for (let i = 0; i < argv.length - 1; i++) {
+        if (argv[i] === "--cwd" && argv[i + 1]) candidateCwds.add(resolve(argv[i + 1]));
+      }
+      const squadDisabled = [...candidateCwds].some((dir) => resolveEffectiveSquadMode(loadProjectConfig(dir, null, process.env), process.env) === "off");
+      if (argv[0] !== "runners" && squadDisabled) {
         process.exit(outJson({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." }, 1));
       }
       if (["wait", "events", "cancel", "steer"].includes(argv[0])) process.exit(await runCliSquadControl(argv));

@@ -640,7 +640,7 @@ function isBlockedSquadCliCommand(cmd) {
     return true;
   }
   const hasServerMention = /(?:^|[\s"'=/$`(])server\.mjs\b/.test(raw);
-  const hasCliSquadMention = /--cli\s+["']?(?:squad|ulw|ham|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)["']?(?!\s+runners\b)/.test(raw);
+  const hasCliSquadMention = /--cli\s+["']?(?:squad|ulw|ham|__mcp-rpc|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)["']?(?!\s+runners\b)/.test(raw);
   if (hasServerMention && hasCliSquadMention) {
     return true;
   }
@@ -655,7 +655,7 @@ function isBlockedSquadCliCommand(cmd) {
         const hasServerRef = hasServerMention || tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(t));
         const sub = tokens[i + 1] ?? "";
         const act = tokens[i + 2] ?? "";
-        if (hasServerRef && (/^(?:squad|ulw|ham)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && act !== "runners") {
+        if (hasServerRef && (/^(?:squad|ulw|ham|__mcp-rpc)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && act !== "runners") {
           blocked = true;
         }
       }
