@@ -422,7 +422,7 @@ function emptyLedger(cwd) {
     lastVerifyKey: null, lastPassVerifyKey: null, lastPassPlannerVerifyKey: null, lastFailedVerifyKey: null, lastFailedPlannerVerifyKey: null, lastVerifyIsPostEdit: false,
     lastGateStepIndex: -1, lastGatePassed: false, consecutiveVerifyFailures: 0, consecutiveGateDenials: 0,
     auditVerdict: null, lastAuditStepIndex: -1, preflightVerdict: null, preflightConsecutiveRejects: 0, preflightExhausted: false,
-    turnWorkerCompleted: false, hasPendingAsyncWork: false, lastPendingVerifyLaunchStepIndex: -1, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
+    turnWorkerCompleted: false, hasPendingAsyncWork: false, lastPendingVerifyLaunchStepIndex: -1, lastSubagentReturnStepIndex: -1, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
   };
 }
 function tryIncremental(target, cp, cfgHash) {
@@ -596,7 +596,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
           const isAgyFastCliCheck = /(?:^|&&\s*)(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(cmd);
           if (loaded.host === "antigravity" && tn === "run_command" && ev.status === "RUNNING") {
             const tm = /^Tool is running as a background task with task id:\s*([0-9a-f-]{36}\/task-\d+)\b/m.exec(out);
-            if (tm) bgTasks.set(tm[1], { cmd, kind, turnIndex: base.turnIndex, vk: String(ev.stepIndex), pk });
+            if (tm) bgTasks.set(tm[1], { cmd, kind, turnIndex: base.turnIndex, vk: String(ev.stepIndex), pk, stepIndex: ev.stepIndex });
           } else if (ev.status !== "RUNNING") {
             const ec = loaded.host === "antigravity" && tn === "run_command" ? (/^Command exited with code (-?\d+)\.$/m.exec(out.split(/\r?\nCommand output:\r?\n/, 1)[0])?.[1] ?? null) : null;
             let ok = loaded.host === "antigravity" && tn === "run_command" ? (!failed && ec === "0") : !failed;
@@ -615,8 +615,8 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
         base.consecutiveGateDenials = base.lastGatePassed ? 0 : base.consecutiveGateDenials + 1;
       } else if (SUBAGENT_TOOL_NAMES.has(tn) && ev.status !== "RUNNING") {
         const cm = !failed && out.includes("Created the following subagent") ? /"conversationId"\s*:\s*"([^"]+)"/.exec(out) : null;
-        if (cm) { subLaunches.set(cm[1], { role: meta?.subagentRole, turnIndex: base.turnIndex }); pendingSubs.add(cm[1]); }
-        else applySub(meta?.subagentRole, out, failed, ev.stepIndex);
+        if (cm) { subLaunches.set(cm[1], { role: meta?.subagentRole, turnIndex: base.turnIndex, stepIndex: ev.stepIndex }); pendingSubs.add(cm[1]); }
+        else { applySub(meta?.subagentRole, out, failed, ev.stepIndex); base.lastSubagentReturnStepIndex = ev.stepIndex; }
       }
     } else if (ev.type === "BG_TASK_RESULT") {
       const t = bgTasks.get(ev.taskId);
@@ -628,7 +628,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
     } else if (ev.type === "SUBAGENT_MESSAGE") {
       pendingSubs.delete(ev.senderId);
       const l = subLaunches.get(ev.senderId);
-      if (l && l.turnIndex === base.turnIndex) applySub(l.role, ev.content, false, ev.stepIndex);
+      if (l && l.turnIndex === base.turnIndex) { applySub(l.role, ev.content, false, ev.stepIndex); base.lastSubagentReturnStepIndex = ev.stepIndex; }
     }
   }
   const mod = new Set(), ins = new Set(), sigs = new Set();
@@ -651,9 +651,12 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
   base.hasInRepoNonExemptWrite = base.inRepoModifiedFiles.some((f) => !isExemptDocOrAssetPath(f));
   base.hasToolActivity = turnCalls.length > 0;
   base.hasPendingAsyncWork = loaded.host === "claude" ? Boolean(loaded.hasPendingAsyncWork) : (pendingSubs.size > 0 || [...bgTasks.values()].some((t) => t.turnIndex === base.turnIndex));
-  // 아직 끝나지 않은 검증 작업(배경 하위 에이전트, 검증으로 분류되는 배경 셸) 중 가장 늦게 시작한 단계. dev 서버·감시기는 기다릴 검증이 아니다(Claude 기록만 시작 단계를 안다).
-  base.lastPendingVerifyLaunchStepIndex = loaded.host === "claude" && Array.isArray(loaded.pendingLaunches)
-    ? Math.max(-1, ...loaded.pendingLaunches.filter((p) => p.command === null || classifyCommand(p.command) === "verification").map((p) => p.stepIndex)) : -1;
+  // 이번 턴에 시작해 아직 끝나지 않은 검증 작업(배경 하위 에이전트, 검증으로 분류되는 배경 셸) 중 가장 늦게 시작한 단계. dev 서버·감시기는 기다릴 검증이 아니다.
+  const pendingVerifyLaunches = loaded.host === "claude"
+    ? (Array.isArray(loaded.pendingLaunches) ? loaded.pendingLaunches.filter((p) => p.command === null || classifyCommand(p.command) === "verification").map((p) => p.stepIndex) : [])
+    : [...[...pendingSubs].map((id) => subLaunches.get(id)).filter((l) => l?.turnIndex === base.turnIndex).map((l) => l.stepIndex),
+      ...[...bgTasks.values()].filter((t) => t.turnIndex === base.turnIndex && t.kind === "verification").map((t) => t.stepIndex)];
+  base.lastPendingVerifyLaunchStepIndex = Math.max(-1, ...pendingVerifyLaunches.filter(Number.isFinite));
   base.isThrashing = base.consecutiveVerifyFailures >= 2 || base.consecutiveGateDenials >= 2;
   if (cpFile && !loaded.unchanged && loaded.host === "antigravity" && loaded.fileMeta) {
     try {

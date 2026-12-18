@@ -16,6 +16,16 @@ import {
 } from "./governance/tree-receipt.mjs";
 import { listUnnotifiedFinishedRuns, markNotified } from "./ulw/control.mjs";
 
+// 종료 판정표. 배경 작업이 도는지는 판정에 들어가지 않고, 통과할 때 기준선을 지울지 남길지만 바꾼다.
+//   미검증 변경 | 이번 턴 마지막 쓰기 뒤에 시작해 아직 끝나지 않은 검증 작업 | 판정
+//   없음        | 상관없음                                                 | pass  통과
+//   있음        | 있음                                                     | wait  통과. 차단으로 세지 않고 기준선과 미검증 표시를 남긴다
+//   있음        | 없음                                                     | block 막고 센다. 기준선과 미검증 표시를 남긴다
+function decideStop(unverified, awaitingVerification) {
+  if (!unverified) return "pass";
+  return awaitingVerification ? "wait" : "block";
+}
+
 export function handleStop(rawInput, opts = {}) {
   const input = normalizeHookInput(rawInput, opts.host);
   const env = opts.env ?? process.env;
@@ -43,7 +53,11 @@ export function handleStop(rawInput, opts = {}) {
         ? { decision: "block", reason: translateHostToolNames(String(reason ?? ""), HOSTS.PI) }
         : { decision: "block", reason })
   );
-  const getLedger = () => ledgerCached ?? (input.transcriptPath ? readTurnLedger(input.transcriptPath, input.cwd, { dataDir }) : null);
+  let ledgerMemo = ledgerCached;
+  const getLedger = () => {
+    if (!ledgerMemo && input.transcriptPath) ledgerMemo = readTurnLedger(input.transcriptPath, input.cwd, { dataDir });
+    return ledgerMemo;
+  };
   const checkUnnotifiedSquad = () => {
     if (isWorker || isPiSub || isBusy || !input.conversationId) return null;
     const listFn = typeof opts.listUnnotifiedFinishedRuns === "function" ? opts.listUnnotifiedFinishedRuns : listUnnotifiedFinishedRuns;
@@ -113,152 +127,162 @@ export function handleStop(rawInput, opts = {}) {
     return input.host === HOSTS.CLAUDE ? allow({ systemMessage: buildMsg(false) }) : allow();
   };
   const hasDirtyGit = (dirs) => dirs.some((d) => d && readGitLedger(d).allDirtyFiles.some((f) => !f.endsWith("/") && !isExemptDocOrAssetPath(f)));
-  const fallbackLedger = (dirs = []) => {
+  // 이번 턴 대화 기록만으로 본 미검증 수정. 기준선이 없거나 git 저장소가 아니거나 저장소 밖에 썼을 때 쓴다.
+  const ledgerUnverifiedReason = () => {
     const l = getLedger();
-    if (l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0) && !(l.lastGatePassed && l.lastGateStepIndex >= l.lastWriteStepIndex)) {
-      return block("[완료 검증 누락] 이번 턴에서 수정한 코드가 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 기록이 없습니다. 검증 명령을 실행하고 완료 검증 도구를 통과한 뒤 응답을 마무리하세요.");
-    }
-    if (dirs.length && hasDirtyGit(dirs)) {
-      return block("[완료 검증 누락] 작업 트리 지문을 계산할 수 없는 상태에서 미검증 변경이 감지되었습니다. 검증 명령과 완료 검증 도구(`mcp_hstack_gate_verify_completion`)를 통과한 뒤 응답을 마무리하세요.");
-    }
-    return allow();
+    return l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0) && !(l.lastGatePassed && l.lastGateStepIndex >= l.lastWriteStepIndex)
+      ? "[완료 검증 누락] 이번 턴에서 수정한 코드가 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 기록이 없습니다. 검증 명령을 실행하고 완료 검증 도구를 통과한 뒤 응답을 마무리하세요."
+      : null;
   };
   if (input.host === HOSTS.ANTIGRAVITY && input.terminationReason && input.terminationReason !== "NO_TOOL_CALL") return allow();
-  // 배경 작업을 기다리는 종료도 트리 검사는 한다. 작업원과 기준선 없는 세션은 예전처럼 기다림을 허용한다.
-  if (isBusy && (isWorker || !key)) return allow();
-  if (!key) return fallbackLedger();
-  // 읽기 전용 서브에이전트는 파일/셸 쓰기가 0건이면(readonly 셸만 실행했어도) 루트 기준선을 보존하고 즉시 허용
-  if (isWorker && input.transcriptPath) {
-    const wl = getLedger();
-    if (wl?.available && !wl.hasNonExemptWrite && wl.lastWriteStepIndex < 0) return allow();
-  }
-  const turnLedger = input.transcriptPath ? getLedger() : null;
   const baseline = readTurnBaseline(key, dataDir, input.cwd);
   // 하위 에이전트·작업원의 쓰기는 부모 대화 기록에 보이지 않으므로 기준선의 세션 쓰기 기록으로 본다.
-  const sideAtMs = sessionWritesIn(baseline).sideAtMs, sideRepo = (top) => sessionWritesIn(baseline, top).sideAtMs > 0;
-  // 이전 턴에서 미검증 변경을 남긴 채 이어진 기준선이면 이번 턴에 쓰기가 없어도 무변경 지름길을 쓰지 않는다.
-  const carried = baseline.pendingUnverified;
-  if (!isWorker && turnLedger?.available) {
-    // 본 대화창이 마지막 쓰기 이후 이미 완료 검증 게이트를 통과했다면 타 세션의 후속 편집으로 중복 재차단하지 않음
-    if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex && baseline.lastGatePassAtMs >= sideAtMs) return checkProseAtStop();
-    // 본 대화창이 읽기·조회 도구만 실행하고 쓰기는 0건이면 타 세션의 cwd 변경에 오염되지 않고 즉시 통과
-    if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs && !carried) return checkProseAtStop();
-  }
-  if (!baseline.exists) return checkProseAtStop();
-  const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
-  const failedTops = new Set((baseline.failedTrees ?? []).filter((t) => typeof t === "string" && t));
-  let nonGitReason = null;
-  if (!repoEntries.length) {
-    const bt = baseline.matchedTree ?? baseline.tree;
-    if (baseline.isGitRepo && !bt) failedTops.add(baseline.cwdTop || baseline.top || input.cwd);
-    else if (!baseline.isGitRepo && !failedTops.size) {
-      const fb = fallbackLedger();
-      if (fb?.decision === "block") nonGitReason = fb.reason; else return fb;
-    } else if (bt) repoEntries.push([input.cwd, bt]);
-  }
-  if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs && !carried
-    && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
-    return checkProseAtStop();
-  }
-  let unverified = nonGitReason ? "NON_GIT_UNVERIFIED" : null;
-  let fpUnavail = failedTops.size > 0;
-  const cwdGitTop = resolveGitRootFast(input.cwd);
-  const repoLedgerCache = new Map();
-  const ledgerForRepo = (repoTop) => {
-    if (!turnLedger?.available || !input.transcriptPath) return null;
-    if (cwdGitTop && repoTop === cwdGitTop) return turnLedger;
-    if (!repoLedgerCache.has(repoTop)) repoLedgerCache.set(repoTop, readTurnLedger(input.transcriptPath, repoTop, { dataDir }));
-    return repoLedgerCache.get(repoTop);
-  };
-  const accepted = (oid) => hasTreeReceipt(key, oid, dataDir) || (isWorker && hasWorkerTreeReceipt(key, oid, dataDir));
-  let inspectedOwnedRepo = false, missingReason = null;
-  for (const [repoTop, baseTree] of repoEntries) {
-    // 기준선 이후 사라진 저장소: 이 세션이 쓴 적이 없으면 빼고, 썼으면 지문 오류 대신 사라진 저장소를 알린다.
-    if (!existsSync(repoTop)) {
-      if (sessionWritesIn(baseline, repoTop).lastAtMs === 0) continue;
-      missingReason = `[완료 검증 누락] 이 세션이 쓴 저장소가 사라져 그 안의 변경을 확인할 수 없습니다: ${repoTop}. 의도한 삭제라면 완료 검증(\`mcp_hstack_gate_verify_completion\`)의 unverified_scope에 이 경로를 적어 공개하고 통과하세요.`;
-      unverified = "REPO_MISSING";
+  const sideAtMs = sessionWritesIn(baseline).sideAtMs;
+
+  // 이 세션이 남긴 미검증 변경을 찾는다. 없으면 null, 있으면 차단 문구를 고를 근거를 돌려준다.
+  const findUnverified = () => {
+    if (!key) { const r = ledgerUnverifiedReason(); return r ? { nonGitReason: r, missingReason: null } : null; }
+    // 읽기 전용 서브에이전트는 파일/셸 쓰기가 0건이면(readonly 셸만 실행했어도) 루트 기준선을 보존하고 즉시 허용
+    if (isWorker && input.transcriptPath) {
+      const wl = getLedger();
+      if (wl?.available && !wl.hasNonExemptWrite && wl.lastWriteStepIndex < 0) return null;
+    }
+    const turnLedger = input.transcriptPath ? getLedger() : null;
+    const sideRepo = (top) => sessionWritesIn(baseline, top).sideAtMs > 0;
+    // 이전 턴에서 미검증 변경을 남긴 채 이어진 기준선이면 이번 턴에 쓰기가 없어도 무변경 지름길을 쓰지 않는다.
+    const carried = baseline.pendingUnverified;
+    if (!isWorker && turnLedger?.available) {
+      // 본 대화창이 마지막 쓰기 이후 이미 완료 검증 게이트를 통과했다면 타 세션의 후속 편집으로 중복 재차단하지 않음
+      if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex && baseline.lastGatePassAtMs >= sideAtMs) return null;
+      // 본 대화창이 읽기·조회 도구만 실행하고 쓰기는 0건이면 타 세션의 cwd 변경에 오염되지 않고 즉시 통과
+      if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs && !carried) return null;
+    }
+    if (!baseline.exists) return null;
+    const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
+    const failedTops = new Set((baseline.failedTrees ?? []).filter((t) => typeof t === "string" && t));
+    let nonGitReason = null;
+    if (!repoEntries.length) {
+      const bt = baseline.matchedTree ?? baseline.tree;
+      if (baseline.isGitRepo && !bt) failedTops.add(baseline.cwdTop || baseline.top || input.cwd);
+      else if (!baseline.isGitRepo && !failedTops.size) {
+        nonGitReason = ledgerUnverifiedReason();
+        if (!nonGitReason) return null;
+      } else if (bt) repoEntries.push([input.cwd, bt]);
+    }
+    if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs && !carried
+      && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
+      return null;
+    }
+    let unverified = nonGitReason ? "NON_GIT_UNVERIFIED" : null;
+    let fpUnavail = failedTops.size > 0;
+    const cwdGitTop = resolveGitRootFast(input.cwd);
+    const repoLedgerCache = new Map();
+    const ledgerForRepo = (repoTop) => {
+      if (!turnLedger?.available || !input.transcriptPath) return null;
+      if (cwdGitTop && repoTop === cwdGitTop) return turnLedger;
+      if (!repoLedgerCache.has(repoTop)) repoLedgerCache.set(repoTop, readTurnLedger(input.transcriptPath, repoTop, { dataDir }));
+      return repoLedgerCache.get(repoTop);
+    };
+    const accepted = (oid) => hasTreeReceipt(key, oid, dataDir) || (isWorker && hasWorkerTreeReceipt(key, oid, dataDir));
+    let inspectedOwnedRepo = false, missingReason = null;
+    for (const [repoTop, baseTree] of repoEntries) {
+      // 기준선 이후 사라진 저장소: 이 세션이 쓴 적이 없으면 빼고, 썼으면 지문 오류 대신 사라진 저장소를 알린다.
+      if (!existsSync(repoTop)) {
+        if (sessionWritesIn(baseline, repoTop).lastAtMs === 0) continue;
+        missingReason = `[완료 검증 누락] 이 세션이 쓴 저장소가 사라져 그 안의 변경을 확인할 수 없습니다: ${repoTop}. 의도한 삭제라면 완료 검증(\`mcp_hstack_gate_verify_completion\`)의 unverified_scope에 이 경로를 적어 공개하고 통과하세요.`;
+        unverified = "REPO_MISSING";
+        break;
+      }
+      const rl = ledgerForRepo(repoTop);
+      if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop) && !carried
+        && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
+        continue;
+      }
+      inspectedOwnedRepo = true;
+      const meta = resolveGitPathsAndHead(repoTop);
+      const repoTree = computeWorktreeFingerprint(repoTop, dataDir, meta ? { scopeKey: key, gitPaths: meta } : { scopeKey: key });
+      if (!repoTree) { fpUnavail = true; failedTops.add(repoTop); continue; }
+      if (accepted(repoTree)) continue;
+      if (repoTree === baseTree) {
+        const bh = baseline.heads?.[repoTop] ?? (repoTop === baseline.top ? baseline.head : null);
+        if (bh && diffHeadChangedFiles(repoTop, bh, meta?.head).some((f) => !isExemptDocOrAssetPath(f))) { unverified = repoTree; break; }
+        continue;
+      }
+      const ch = diffTreesChangedFiles(repoTop, baseTree, repoTree, dataDir, { scopeKey: key });
+      if (Array.isArray(ch) && ch.length && ch.every((f) => isExemptDocOrAssetPath(f))) continue;
+      unverified = repoTree;
       break;
     }
-    const rl = ledgerForRepo(repoTop);
-    if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop) && !carried
-      && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
-      continue;
+    if (!unverified && !isWorker && turnLedger?.available && !inspectedOwnedRepo) {
+      nonGitReason = ledgerUnverifiedReason();
+      if (nonGitReason) unverified = "EXTERNAL_WRITE_UNVERIFIED";
     }
-    inspectedOwnedRepo = true;
-    const meta = resolveGitPathsAndHead(repoTop);
-    const repoTree = computeWorktreeFingerprint(repoTop, dataDir, meta ? { scopeKey: key, gitPaths: meta } : { scopeKey: key });
-    if (!repoTree) { fpUnavail = true; failedTops.add(repoTop); continue; }
-    if (accepted(repoTree)) continue;
-    if (repoTree === baseTree) {
-      const bh = baseline.heads?.[repoTop] ?? (repoTop === baseline.top ? baseline.head : null);
-      if (bh && diffHeadChangedFiles(repoTop, bh, meta?.head).some((f) => !isExemptDocOrAssetPath(f))) { unverified = repoTree; break; }
-      continue;
+    if (!unverified) {
+      if (findUnverifiedIgnoredWrites(baseline, { allowWorkerVerified: isWorker }).unverified.length > 0) unverified = "IGNORED_WRITE_UNVERIFIED";
+      else if (!Object.keys(baseline.ignoredSnapshots ?? {}).length) {
+        const l = getLedger(), top = baseline.cwdTop || baseline.top || input.cwd;
+        if (l?.available && l.hasNonExemptWrite && top && !(l.lastGatePassed && l.lastGateStepIndex >= l.lastWriteStepIndex)
+          && filterGitIgnoredFiles(top, [...(l.turnCodeWrittenFiles ?? [])]).size > 0) unverified = "IGNORED_WRITE_UNVERIFIED";
+      }
     }
-    const ch = diffTreesChangedFiles(repoTop, baseTree, repoTree, dataDir, { scopeKey: key });
-    if (Array.isArray(ch) && ch.length && ch.every((f) => isExemptDocOrAssetPath(f))) continue;
-    unverified = repoTree;
-    break;
-  }
-  if (!unverified && !isWorker && turnLedger?.available && !inspectedOwnedRepo && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0)
-    && !(turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex)) {
-    const fb = fallbackLedger();
-    if (fb?.decision === "block") { nonGitReason = fb.reason; unverified = "EXTERNAL_WRITE_UNVERIFIED"; }
-  }
-  if (!unverified) {
-    if (findUnverifiedIgnoredWrites(baseline, { allowWorkerVerified: isWorker }).unverified.length > 0) unverified = "IGNORED_WRITE_UNVERIFIED";
-    else if (!Object.keys(baseline.ignoredSnapshots ?? {}).length) {
-      const l = getLedger(), top = baseline.cwdTop || baseline.top || input.cwd;
-      if (l?.available && l.hasNonExemptWrite && top && !(l.lastGatePassed && l.lastGateStepIndex >= l.lastWriteStepIndex)
-        && filterGitIgnoredFiles(top, [...(l.turnCodeWrittenFiles ?? [])]).size > 0) unverified = "IGNORED_WRITE_UNVERIFIED";
+    if (!unverified && fpUnavail) {
+      const l = getLedger();
+      if (Boolean(l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0)) || sideAtMs > 0 || hasDirtyGit([...failedTops])) unverified = "FINGERPRINT_UNAVAILABLE";
     }
-  }
-  if (!unverified && fpUnavail) {
+    return unverified ? { nonGitReason, missingReason } : null;
+  };
+
+  // 이번 턴 대화 기록에 마지막 쓰기 뒤에 시작해 아직 끝나지 않은 검증 작업이 있는가.
+  // 호스트가 진행 중인 배경 작업이 없다고 알리면(Claude의 빈 background_tasks, Antigravity의 fullyIdle) 기록에 남은 시작은 세션을 깨울 작업이 아니다.
+  // 하위 에이전트의 쓰기는 대화 기록에 없으므로, 마지막 통과 뒤 그런 쓰기가 있으면 마지막으로 돌아온 하위 에이전트의 단계를 쓰기 시점으로 본다.
+  const awaitsVerification = () => {
+    if (input.fullyIdle === true || (Array.isArray(input.raw?.background_tasks) && input.raw.background_tasks.length === 0)) return false;
     const l = getLedger();
-    if (Boolean(l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0)) || sideAtMs > 0 || hasDirtyGit([...failedTops])) unverified = "FINGERPRINT_UNAVAILABLE";
-  }
-  if (!unverified) {
-    if (isBusy && carried) setTurnBaselinePending(key, false, dataDir);
+    if (!l?.available) return false;
+    const sideWriteStep = sideAtMs > baseline.lastGatePassAtMs ? l.lastSubagentReturnStepIndex : -1;
+    return l.lastPendingVerifyLaunchStepIndex > Math.max(l.lastWriteStepIndex, sideWriteStep);
+  };
+  const blockUnverified = ({ nonGitReason, missingReason }) => {
+    if (!isWorker) {
+      if (baseline.blocks >= 3) {
+        clearTurnBaseline(key, dataDir);
+        const warn = "[완료 검증 상한 초과] 미검증 작업 트리 변경으로 3회 차단되었으나 해결되지 않아 이번 종료를 허용했습니다. 변경 사항을 직접 확인하고 검증을 실행하세요.";
+        return input.host === HOSTS.CLAUDE ? { systemMessage: warn } : {};
+      }
+      if (key) incrementTurnBaselineBlocks(key, dataDir);
+    } else if (input.conversationId) {
+      let curBlocks = 0;
+      try {
+        updateSessionState(input.conversationId, (prev) => {
+          curBlocks = Number(prev.workerStopBlocks ?? 0);
+          return { ...prev, workerStopBlocks: curBlocks >= 3 ? 0 : curBlocks + 1 };
+        }, dataDir);
+      } catch {}
+      if (curBlocks >= 3) return {};
+    }
+    if (nonGitReason) return block(nonGitReason);
+    const gf = baseline.lastGateFailure;
+    if (gf && typeof gf === "object") {
+      const dh = computeRuntimeCodeHash(), sh = String(gf.serverRuntimeHash ?? "");
+      const drifted = Boolean(gf.codeDrifted || (sh && dh && sh !== dh));
+      const tag = Array.isArray(gf.rules) && gf.rules.length ? gf.rules.join(", ") : "UNKNOWN";
+      const sum = String(gf.summary ?? "").trim() || "직전 완료 검증이 반려되었습니다.";
+      return block(`[완료 검증 미해결] 직전 완료 검증 게이트(\`mcp_hstack_gate_verify_completion\`)가 반려되었습니다(${tag}): ${sum} 지적된 항목을 해결한 뒤 완료 검증을 다시 통과하세요.${drifted ? ` [자가 진단] 상주 MCP 서버 코드 불일치(server=${sh}, disk=${dh}).` : ""}`);
+    }
+    if (missingReason) return block(missingReason);
+    return block("[완료 검증 누락] 작업 트리에 미검증 변경이 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 영수증이 없습니다. 검증 명령은 파이프·`;`·`||` 없이 단독 또는 `&&`로만 실행한 뒤 완료 검증을 통과하세요.");
+  };
+
+  const finding = findUnverified();
+  const verdict = decideStop(finding !== null, finding !== null && awaitsVerification());
+  if (verdict === "pass") {
+    // 배경 작업이 돌면 그 작업이 깨운 다음 Stop이 같은 기준선을 보도록 기준선은 남기고 미검증 표시만 지운다. 아니면 allow가 기준선을 지운다.
+    if (isBusy && key && !isWorker) setTurnBaselinePending(key, false, dataDir);
     return checkProseAtStop();
   }
-  if (isBusy) {
-    // 배경 작업을 기다리며 끝나는 턴: 미검증 변경을 기준선에 남겨 다음 질문이 덮지 못하게 하고,
-    // 부모가 직접 고친 미검증 코드가 있을 때만 막는다(배경 작업이 끝나며 생길 변경은 다음 Stop이 검사한다).
-    setTurnBaselinePending(key, true, dataDir);
-    const ownUnverified = Boolean(turnLedger?.available && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0)
-      && !(turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex));
-    if (!ownUnverified) return allow();
-    // 마지막 수정 뒤에 시작한 검증 작업(감사관·테스트)을 기다리는 종료는 막지도 세지도 않는다. 미검증 변경은 기준선에 남아 기다릴 것이 없는 다음 종료가 막는다.
-    if (turnLedger.lastPendingVerifyLaunchStepIndex > turnLedger.lastWriteStepIndex) return allow();
-  }
-  if (!isWorker) {
-    if (baseline.blocks >= 3) {
-      clearTurnBaseline(key, dataDir);
-      const warn = "[완료 검증 상한 초과] 미검증 작업 트리 변경으로 3회 차단되었으나 해결되지 않아 이번 종료를 허용했습니다. 변경 사항을 직접 확인하고 검증을 실행하세요.";
-      return input.host === HOSTS.CLAUDE ? { systemMessage: warn } : {};
-    }
-    incrementTurnBaselineBlocks(key, dataDir);
-  } else if (input.conversationId) {
-    let curBlocks = 0;
-    try {
-      updateSessionState(input.conversationId, (prev) => {
-        curBlocks = Number(prev.workerStopBlocks ?? 0);
-        return { ...prev, workerStopBlocks: curBlocks >= 3 ? 0 : curBlocks + 1 };
-      }, dataDir);
-    } catch {}
-    if (curBlocks >= 3) return {};
-  }
-  if (nonGitReason) return block(nonGitReason);
-  const gf = baseline.lastGateFailure;
-  if (gf && typeof gf === "object") {
-    const dh = computeRuntimeCodeHash(), sh = String(gf.serverRuntimeHash ?? "");
-    const drifted = Boolean(gf.codeDrifted || (sh && dh && sh !== dh));
-    const tag = Array.isArray(gf.rules) && gf.rules.length ? gf.rules.join(", ") : "UNKNOWN";
-    const sum = String(gf.summary ?? "").trim() || "직전 완료 검증이 반려되었습니다.";
-    return block(`[완료 검증 미해결] 직전 완료 검증 게이트(\`mcp_hstack_gate_verify_completion\`)가 반려되었습니다(${tag}): ${sum} 지적된 항목을 해결한 뒤 완료 검증을 다시 통과하세요.${drifted ? ` [자가 진단] 상주 MCP 서버 코드 불일치(server=${sh}, disk=${dh}).` : ""}`);
-  }
-  if (missingReason) return block(missingReason);
-  return block("[완료 검증 누락] 작업 트리에 미검증 변경이 있으나 완료 검증 게이트(`mcp_hstack_gate_verify_completion`) 통과 영수증이 없습니다. 검증 명령은 파이프·`;`·`||` 없이 단독 또는 `&&`로만 실행한 뒤 완료 검증을 통과하세요.");
+  // wait과 block 모두 미검증 변경을 기준선에 남겨, 다음 질문이 그 기준선을 새로 잡지 못하게 한다.
+  setTurnBaselinePending(key, true, dataDir);
+  return verdict === "wait" ? {} : blockUnverified(finding);
 }
 // 예전 매니페스트가 이 파일을 직접 실행하던 세션을 위한 호환 진입점. 새 매니페스트는 hooks/entry.mjs를 쓴다.
 if (isMainModule(import.meta.url)) runHookCli((raw) => handleStop(raw));
