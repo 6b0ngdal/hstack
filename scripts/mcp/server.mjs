@@ -152,7 +152,7 @@ function collectRepoVerificationDelta({ cwd, dataDir, baseKey, baseline, meta, c
   if (extraFailedTops.length) fpUnavail = true;
   return { curTop, fpUnavail, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines };
 }
-function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = [], transcriptPath = "", curTop = null, curCwd = null, curLedger = null, claimedModRaw = [], dataDir }) {
+function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = [], transcriptPath = "", curTop = null, curCwd = null, curLedger = null, claimedModRaw = [], dataDir, baseline = null }) {
   // 상대 경로 주장은 세션 작업 폴더 기준과 저장소 기준 해석을 모두 소유 후보로 본다(소유를 넓히는 쪽이 보수적이다).
   const claimBases = [...new Set([curCwd, curTop].filter(Boolean))];
   if (!claimBases.length) claimBases.push(process.cwd());
@@ -176,7 +176,7 @@ function filterOwnedExtraRepos({ extraRepos = [], extraUnrec = [], extraIgn = []
   const activeExtraRepos = extraRepos.filter((r) => {
     const rl = ledgerForExtraRepo(r.repoTop);
     if (!rl?.available) return true;
-    return Boolean(rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(r.repoTop).length > 0);
+    return Boolean(rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(r.repoTop).length > 0 || sessionWritesIn(baseline, r.repoTop).sideAtMs > 0);
   });
   const activeExtraTops = new Set(activeExtraRepos.map((r) => r.repoTop));
   const extraIgnPaths = new Set((extraIgn ?? []).map((e) => e.absPath));
@@ -236,19 +236,21 @@ export function createMcpServerHandler(defaults = {}) {
       const { curTop, curFpUnavail, extraFailedTops, diffCh, headCh, extraUnrec, extraRepos, localIgn, extraIgn, scopedLines } = collectRepoVerificationDelta({ cwd: ctx.cwd, dataDir: ctx.dataDir, baseKey, baseline, meta, curTree, isWorker, objOpts });
       const claimedModRaw = Array.isArray(args?.modified_files) ? args.modified_files : [];
       const { inRepoClaimed, ledgerForExtraRepo, activeExtraRepos, filteredExtraUnrec } = filterOwnedExtraRepos({
-        extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir,
+        extraRepos, extraUnrec, extraIgn, transcriptPath: ctx.transcriptPath, curTop, curCwd: ctx.cwd, curLedger: ledger, claimedModRaw, dataDir: ctx.dataDir, baseline,
       });
       const activeExtraTopSet = new Set(activeExtraRepos.map((r) => r.repoTop));
       const ownedExtraFailed = (extraFailedTops ?? []).some((ft) => {
         if (activeExtraTopSet.has(ft)) return true;
         if (!existsSync(ft)) return false;
         const rl = ledgerForExtraRepo(ft);
-        return Boolean(!rl?.available || rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(ft).length > 0);
+        return Boolean(!rl?.available || rl.hasInRepoNonExemptWrite || rl.lastInRepoWriteStepIndex >= 0 || inRepoClaimed(ft).length > 0 || sessionWritesIn(baseline, ft).sideAtMs > 0);
       });
       const fpUnavail = Boolean(curFpUnavail || ownedExtraFailed);
       const curClaimedInRepo = inRepoClaimed(curTop);
+      // 하위 에이전트·작업원이 이 저장소에 쓴 기록이 있으면 부모 대화 기록에 쓰기가 없어도 손대지 않은 저장소가 아니다.
       const untouchedCurRepo = Boolean(
-        ledger?.available && curTop && !ledger.hasInRepoNonExemptWrite && ledger.lastInRepoWriteStepIndex < 0 && curClaimedInRepo.length === 0 && localIgn.length === 0,
+        ledger?.available && curTop && !ledger.hasInRepoNonExemptWrite && ledger.lastInRepoWriteStepIndex < 0 && curClaimedInRepo.length === 0 && localIgn.length === 0
+        && sessionWritesIn(baseline, curTop).sideAtMs === 0,
       );
       const preVKeys = [...new Set([ledger?.lastFailedVerifyKey, ledger?.lastFailedPlannerVerifyKey, ledger?.lastPassVerifyKey, ledger?.lastPassPlannerVerifyKey, ledger?.lastVerifyKey].filter(Boolean))];
       const preLastFail = (ledger?.lastFailedVerifyStepIndex ?? -1) >= 0 && (ledger?.lastFailedVerifyStepIndex ?? -1) >= (ledger?.lastVerifyStepIndex ?? -1);
@@ -627,7 +629,7 @@ function runCliVerify(argv) {
     ? (() => { const r = readTurnLedger(tp, rCwd, { dataDir: dDir }); const next = Math.max(r.lastWriteStepIndex ?? 0, r.lastVerifyStepIndex ?? 0, r.lastFailedVerifyStepIndex ?? 0) + 1; return { ...r, verificationCommands: [...(r.verificationCommands ?? []), { command: verifyCmd, stepIndex: next, outcome: "pass" }], lastVerifyStepIndex: next }; })()
     : { available: true, host: HOSTS.ANTIGRAVITY, cwd: rCwd, modifiedFiles: [...new Set([...mod, ...baseChanged])], inspectedFiles: [...insp], verificationCommands: [{ command: verifyCmd, stepIndex: 2, outcome: "pass" }], failedVerifyCommands: [], destructiveSignals: [], lastWriteStepIndex: 1, lastVerifyStepIndex: 2, lastFailedVerifyStepIndex: -1, auditVerdict: null, lastAuditStepIndex: -1 };
   const cliExtraUnrec = tp
-    ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir }).filteredExtraUnrec
+    ? filterOwnedExtraRepos({ extraRepos, extraUnrec, extraIgn, transcriptPath: tp, curTop, curCwd: rCwd, curLedger: ledger, claimedModRaw: mod, dataDir: dDir, baseline }).filteredExtraUnrec
     : extraUnrec;
   const extraVs = cliExtraUnrec.length ? [{ rule: "R2", message: `추가 저장소/무시 파일 미검증 변경: ${cliExtraUnrec.slice(0, 5).join(", ")}` }] : [];
   const decision = decideVerificationGate({ claim: { modified_files: mod, inspected_files: insp, verification_runs: [{ command: verifyCmd, outcome: "pass" }], unverified_scope: [], self_assessment: assessment || `CLI verify 통과: ${verifyCmd}` }, ledger, gitLedger: scopedLines !== null && gl?.available ? { ...gl, diffStatLines: scopedLines } : gl, baselineChangedFiles: baseChanged, fingerprintUnavailable: fpUnavail, config: cfg, testInfra, cwd: rCwd });
