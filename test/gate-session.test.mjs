@@ -132,6 +132,19 @@ test("C4: 테스트 뒤 저장소 밖에만 쓰는 명령(mkdir·출력 저장)�
   assert.equal(testOnly.passed, true, testOnly.text);
 }));
 
+test("C4: 감사 통과 뒤 저장소 밖에만 쓴 명령은 재감사를 요구하지 않는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("권한 검사 모듈을 만들어줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/auth.mjs"), AUTH_SRC);
+  s.tool("Agent", { subagent_type: "hstack:ham-auditor", description: "독립 감사", prompt: "변경을 검토하라" }, () => ({ out: "검토 결과 결함 없음\n[감사 판정: 통과]", isError: false, toolUseResult: { status: "completed" } }));
+  assert.equal(s.bash(`mkdir -p ${join(sb.root, "audit-notes")}`).res.isError, false);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/auth.mjs"], TEST_CMD, { inspected_files: ["src/app.mjs"] }));
+  assert.equal(v.passed, true, v.text);
+}));
+
 test("C4: 테스트 뒤 저장소 안에 쓰는 셸 명령은 마지막 수정이라 다시 돌리지 않은 테스트를 반려한다", withSandbox((sb) => {
   const { repo, s } = passedBeforeEdit(sb);
   s.write(join(repo, "src/app.mjs"), APP_OK);
