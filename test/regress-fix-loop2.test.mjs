@@ -248,3 +248,22 @@ test("AUDIT-PROMPTS-01: require-case-sensitive-git-c-block은 실제 정규식 �
     rmSync(zd, { recursive: true, force: true });
   }
 });
+
+test("L5: 규칙 폴더의 깨진 JSON 규칙 파일은 조용히 빠지지 않고 loop2 rules check를 실패시킨다", async () => {
+  const d = mkdtempSync(join(tmpdir(), "hstack-rfl2-l5-"));
+  try {
+    mkdirSync(join(d, ".hstack/rules"), { recursive: true });
+    mkdirSync(join(d, "src"), { recursive: true });
+    writeFileSync(join(d, "src/a.mjs"), "export const a = 1;\n");
+    writeFileSync(join(d, ".hstack/rules/ok.json"), JSON.stringify({ id: "forbid-x", kind: "forbid_regex", pattern: "FORBIDDEN_TOKEN", fileGlobs: ["src/**"] }));
+    assert.equal(runDeclarativeRules(d).passed, true);
+    writeFileSync(join(d, ".hstack/rules/broken.json"), '{ "id": "broken", "kind": "forbid_regex",, }');
+    const res = runDeclarativeRules(d);
+    assert.equal(res.passed, false, "깨진 규칙 파일을 건너뛰고 통과하면 안 된다");
+    assert.ok(res.violations.some((v) => String(v.file).endsWith("broken.json")), JSON.stringify(res.violations));
+    const cli = await runCliLoop2(["rules", "check", "--cwd", d, "--data-dir", join(d, ".data")], { silent: true });
+    assert.equal(cli.code, 1);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
