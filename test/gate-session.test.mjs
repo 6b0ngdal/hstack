@@ -364,14 +364,30 @@ test("H5-2: 배경 작업이 도는 중에도 부모가 고친 미검증 코드�
   assert.equal(s.stop(RUNNING).decision, "block", "호스트가 알린 배경 작업만으로 검사를 건너뛰면 안 된다");
 }));
 
-test("H5-2: 배경 작업 중 미검증 변경을 남기고 끝난 턴의 기준선은 다음 질문에서 교체하지 않아 다음 Stop이 막는다", withSandbox((sb) => {
+// 하위 에이전트의 쓰기는 부모 대화 기록에 없다. 호스트가 배경 작업을 알려도 그 쓰기를 검증 없이 넘기면 안 된다.
+test("H5-2: 배경 작업이 돌아도 하위 에이전트가 고친 미검증 코드는 Stop이 막고, 그 기준선은 다음 질문에서도 남아 다음 Stop이 막는다", withSandbox((sb) => {
   const { s } = delegatedEdit(sb, "general-purpose");
   const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
-  assert.equal(s.stop(RUNNING).decision, undefined, "배경 작업을 기다리는 동안의 종료는 허용한다");
+  assert.equal(s.stop(RUNNING).decision, "block", "기다릴 검증 작업이 없으면 배경 작업이 돌아도 막는다");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 1);
   s.prompt("고마워, 결과 정리해줘");
   assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "미검증 변경을 품은 기준선을 새 질문이 덮어쓰면 안 된다");
   s.read(join(s.cwd, "src/app.mjs"));
   assert.equal(s.stop().decision, "block");
+}));
+
+test("H5-2 반례: 이전 턴에 띄운 dev 서버가 도는 동안 이번 턴 하위 에이전트가 고친 코드는 Stop이 막고 센다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("dev 서버 띄워줘");
+  startDevServer(s);
+  assert.equal(s.stop(RUNNING).decision, undefined, "쓰기 없는 턴은 배경 작업이 돌아도 통과한다");
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.agent("general-purpose", ({ read, write }) => { read(join(repo, "src/app.mjs")); write(join(repo, "src/app.mjs"), APP_BROKEN); });
+  assert.equal(s.stop(RUNNING).decision, "block");
+  const b = readTurnBaseline(s.sid, s.dataDir);
+  assert.ok(b.pendingUnverified && b.blocks === 1, JSON.stringify({ pending: b.pendingUnverified, blocks: b.blocks }));
 }));
 
 test("H5-2 정직: 배경 작업이 도는 중이라도 고친 뒤 검증을 통과했으면 Stop이 허용되고 다음 질문은 기준선을 새로 잡는다", withSandbox((sb) => {
@@ -441,6 +457,50 @@ test("C1: 고친 뒤 배경으로 돌린 테스트를 기다리는 종료는 막
   const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
   assert.equal(v.passed, true, v.text);
   assert.equal(s.stop().decision, undefined);
+}));
+
+const launchBgTest = (s, taskId) => s.tool("Bash", { command: TEST_CMD, run_in_background: true }, () => ({ out: `Command running in background with ID: ${taskId}`, isError: false, toolUseResult: { backgroundTaskId: taskId } }));
+const running = (taskId) => ({ background_tasks: [{ id: taskId, status: "running" }] });
+
+// 받아들인 차단: 새 질문이 오면 대화 기록은 이전 턴에 시작한 작업을 이번 턴의 대기로 보지 않는다.
+// 그 테스트가 실패했는지 Stop은 알 수 없으므로, 쓰기 없는 새 턴이라도 이번 턴에 검증하기 전까지는 막는다.
+test("C1 반례: 고친 뒤 배경 테스트를 기다리며 끝난 턴 다음 질문에서는 그 테스트가 아직 돌아도 Stop을 막고, 이번 턴에 검증하면 풀린다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  launchBgTest(s, "bg9");
+  assert.equal(s.stop(running("bg9")).decision, undefined, "이번 턴에 고친 뒤 시작한 테스트를 기다리는 종료");
+  s.prompt("어떻게 됐어?");
+  s.read(join(repo, "src/app.mjs"));
+  assert.equal(s.stop(running("bg9")).decision, "block", "이전 턴의 테스트는 이번 턴의 대기가 아니다");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 1);
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop(running("bg9")).decision, undefined);
+}));
+
+// 하위 에이전트의 쓰기는 그 하위 에이전트가 돌아온 단계에 일어난 것으로 본다.
+test("C1 반례: 배경 테스트를 먼저 띄운 뒤 하위 에이전트가 고쳤으면 그 테스트는 기다릴 검증이 아니므로 Stop을 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("테스트 돌려 두고 add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  launchBgTest(s, "bg10");
+  s.agent("general-purpose", ({ write }) => write(join(repo, "src/app.mjs"), APP_BROKEN));
+  assert.equal(s.stop(running("bg10")).decision, "block");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).blocks, 1);
+}));
+
+test("C1: 하위 에이전트가 고친 뒤 배경 테스트를 띄우면 그 테스트를 기다리는 종료는 막지도 세지도 않는다", withSandbox((sb) => {
+  const { s } = delegatedEdit(sb, "general-purpose", APP_OK);
+  launchBgTest(s, "bg11");
+  assert.equal(s.stop(running("bg11")).decision, undefined);
+  const b = readTurnBaseline(s.sid, s.dataDir);
+  assert.ok(b.pendingUnverified && b.blocks === 0, JSON.stringify({ pending: b.pendingUnverified, blocks: b.blocks }));
 }));
 
 // 검증이 아닌 배경 작업(dev 서버·감시기)은 고친 뒤에 띄워도 기다릴 검증이 아니다.
