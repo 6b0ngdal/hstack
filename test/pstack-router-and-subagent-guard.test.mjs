@@ -14,6 +14,7 @@ import { guardBuiltinSubagentCall } from "../scripts/governance/builtin-subagent
 import { resolveEffectiveSquadMode } from "../scripts/governance/constants.mjs";
 import { isSensitivePath } from "../scripts/governance/decide-gate.mjs";
 import { buildSessionStartText } from "../scripts/session-start.mjs";
+import { handleClaude } from "../scripts/hooks/claude.mjs";
 import { handlePreToolGate } from "../scripts/pre-tool-gate.mjs";
 import { handlePreInvocation } from "../scripts/prompt-router.mjs";
 import { HOSTS } from "../scripts/host/host.mjs";
@@ -460,15 +461,52 @@ test("P8: 외부 적대적 감사 지적 7건 완전 회귀 방어(부정절 마
       PI_CODING_AGENT_DIR: join(tmp, "pi-empty"),
     };
     delete claudeEnv.PSTACK_PLUGIN_DIR;
-    const claudeStart = buildSessionStartText({ host: HOSTS.CLAUDE, cwd: tmp }, { host: HOSTS.CLAUDE, env: claudeEnv, dataDir });
-    assert.doesNotMatch(claudeStart, /1배 내장 작업자/);
+    const claudeStart = handleClaude("SessionStart", { hook_event_name: "SessionStart", session_id: "claude-s1", cwd: tmp }, { env: claudeEnv, dataDir }).hookSpecificOutput.additionalContext;
+    assert.doesNotMatch(claudeStart, /1배 내장 작업자|1배 과금 내장|Workspace:\s*share/);
     assert.match(claudeStart, /pstack v2\.5\.0/);
+    assert.match(claudeStart, /`Agent`/);
 
     const claudeRoute = routePstackPrompt({ prompt: "로그인 버튼 에러 고쳐줘", cwd: tmp, host: HOSTS.CLAUDE, env: claudeEnv, dataDir });
     assert.equal(claudeRoute.pstackRoot, claudePstack);
     assert.notEqual(claudeRoute.pstackRoot, agyPstack);
     assert.doesNotMatch(claudeRoute.hint, /update_steps|read_file|self\/research/);
     assert.match(claudeRoute.hint, /\bRead\b/);
+
+    // 5. send_message를 포함한 순수 읽기 전용 에이전트는 research 유지, bash -c / 변수 SRV / --cwd /tmp 우회 차단
+    const fpAgentsDir = join(tmp, "agy-host", "plugins", "fp-check", "references", "agents");
+    mkdirSync(fpAgentsDir, { recursive: true });
+    writeFileSync(join(fpAgentsDir, "data-flow-analyzer.md"), "---\nname: data-flow-analyzer\ntools:\n  - read_file\n  - send_message\n  - mcp_agyfast-rs_code_search\n---\n");
+    const dfGuard = guardBuiltinSubagentCall({
+      host: HOSTS.ANTIGRAVITY,
+      toolName: "invoke_subagent",
+      toolArgs: { TypeName: "fp-check:data-flow-analyzer", Role: "흐름 분석", Prompt: "분석" },
+    }, { env: claudeEnv });
+    assert.equal(dfGuard.updatedInput.TypeName, "research");
+
+    // 5-b. server.mjs CLI 직접 호출 시 호출자 디렉터리(.hstack/config.json squadMode: off)가 --cwd /tmp로 우회되지 않음
+    const serverCwdRes = spawnSync(process.execPath, [resolve(REPO_ROOT, "scripts/mcp/server.mjs"), "--cli", "squad", "plan", "--cwd", "/tmp"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...process.env, HSTACK_SQUAD_MODE: "on" },
+    });
+    assert.equal(serverCwdRes.status, 1);
+    assert.match(String(serverCwdRes.stdout ?? ""), /ERR_SQUAD_DISABLED/);
+
+    const bypassBashC = handlePreToolGate({
+      hookEventName: "PreToolUse",
+      conversationId: "sq-2",
+      cwd: tmp,
+      toolCall: { name: "run_command", args: { CommandLine: "bash -c 'node scripts/mcp/server.mjs --cli squad plan --cwd /tmp'" } },
+    }, { env: process.env, dataDir });
+    assert.equal(bypassBashC.decision, "deny");
+
+    const bypassVarSrv = handlePreToolGate({
+      hookEventName: "PreToolUse",
+      conversationId: "sq-3",
+      cwd: tmp,
+      toolCall: { name: "run_command", args: { CommandLine: "SRV=scripts/mcp/server.mjs; node $SRV --cli squad plan" } },
+    }, { env: process.env, dataDir });
+    assert.equal(bypassVarSrv.decision, "deny");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -9,8 +9,8 @@ import { discoverPstackRoot } from "../pstack/catalog.mjs";
 
 const HSTACK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const BUILTIN_SUBAGENTS = new Set(["self", "research", "browser", "image-generator"]);
-const WRITE_OR_EXEC_TOOL_RE = /^(?:write|write_file|write_to_file|edit|edit_file|multiedit|notebookedit|replace_file_content|multi_replace_file_content|bash|powershell|run_command|manage_task|schedule|invoke_subagent|send_message|mcp_.*(?:edit|check|verify|handoff|squad|ulw)|mcp__.*(?:edit|check|verify|handoff|squad|ulw))$/i;
-const PURE_READ_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|view_code_item|grep|glob|ls|search|search_web|webfetch|websearch|mcp_.*(?:search|outline|slices)|mcp__.*(?:search|outline|slices))$/i;
+const WRITE_OR_EXEC_TOOL_RE = /^(?:write|write_file|write_to_file|edit|edit_file|multiedit|notebookedit|replace_file_content|multi_replace_file_content|bash|powershell|run_command|manage_task|schedule|invoke_subagent|mcp_.*(?:edit|check|verify|handoff|squad|ulw)|mcp__.*(?:edit|check|verify|handoff|squad|ulw))$/i;
+const PURE_READ_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|view_code_item|grep|glob|ls|search|search_web|webfetch|websearch|send_message|mcp_.*(?:search|outline|slices)|mcp__.*(?:search|outline|slices))$/i;
 
 function inspectAgentDocPermissions(docPath) {
   const text = openNoFollowRead(docPath, 64 * 1024) ?? "";

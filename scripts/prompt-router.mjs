@@ -103,14 +103,12 @@ export function handlePreInvocation(rawInput, opts = {}) {
       ? "상시 총괄 지휘(`/ham-mode`) 요청이다. 합동 분업(squad)은 사용자 설정으로 비활성(off) 상태이므로 절대 호출하지 말고, 사전 반론(`ham-challenger`), 최상위 단일 모델 직행, 기본 내장 격리 작업원 위임, 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다."
       : "상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
   }
-  let isSealedCleanAudit = false;
   if (isAuditOrBugHuntPrompt(prompt)) {
     try {
       const st = inspectTreeSealStatus(input.cwd);
       if (st.sealed) {
         const rules = runDeclarativeRules(st.repoRoot);
         if (st.allHashesMatch && rules.passed) {
-          isSealedCleanAudit = true;
           parts.push(`[봉인 무결성 판정: 변경 0건] 현재 저장소의 감사 대상 모듈(${st.auditableCount}개)이 마지막 봉인(.hstack/seal.json) 이후 수정되지 않았고 선언적 규칙(${rules.totalRules}건)도 통과했습니다. 봉인 일치는 "마지막 기록 이후 변경 없음"을 뜻할 뿐 숨은 결함 부재를 보장하지 않습니다. 추측성 방어 코드 덧대기나 재현 없는 코드 수정은 금지하되, 사용자가 감사·결함 탐색을 요청했으면 실제 코드 근거와 실행 재현으로 입증되는 결함을 자유롭게 탐색해 보고하세요.`);
         } else {
           const driftedText = st.driftedFiles.length ? st.driftedFiles.join(", ") : "없음";

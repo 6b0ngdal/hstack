@@ -168,7 +168,10 @@ export function translateHostToolNames(text, host = HOSTS.ANTIGRAVITY) {
   if (host === HOSTS.CLAUDE) {
     let out = text;
     for (const [a, c] of Object.entries(AGY_TO_CLAUDE_TOOL)) out = out.replaceAll(`\`${a}\``, `\`${c}\``);
-    return out.replace(/\binvoke_subagent\b/g, AGY_TO_CLAUDE_TOOL.invoke_subagent);
+    return out
+      .replaceAll("1배 과금 내장 research(agents/ham-auditor.md 또는 agents/ham-challenger.md 포인터) 또는 self(Workspace: share, agents/ham-agent.md 포인터)", "`Agent`(`ham-auditor` 또는 `ham-challenger`)와 `ham-agent`")
+      .replaceAll(", 1배 내장 작업자 보호 활성", "")
+      .replace(/\binvoke_subagent\b/g, AGY_TO_CLAUDE_TOOL.invoke_subagent);
   }
   if (host === HOSTS.PI) {
     let out = text;

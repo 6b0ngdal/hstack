@@ -635,8 +635,16 @@ function policyDeny(input, edits, { dataDir, getCfg, shell = false }) {
 }
 function isBlockedSquadCliCommand(cmd) {
   const raw = String(cmd ?? "");
-  // 변수 치환·환경변수 주입으로 squad 비활성 차단을 우회하려는 셸 패턴 탐지
+  // 변수 치환·환경변수 주입·서브셸(bash -c / eval)로 squad 비활성 차단을 우회하려는 셸 패턴 탐지
   if (/\bHSTACK_SQUAD_MODE\s*=\s*(?:on|1|true)\b/i.test(raw) && /(?:server\.mjs|--cli|squad|ulw|ham)/i.test(raw)) {
+    return true;
+  }
+  const hasServerMention = /(?:^|[\s"'=/$`(])server\.mjs\b/.test(raw);
+  const hasCliSquadMention = /--cli\s+["']?(?:squad|ulw|ham|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)["']?(?!\s+runners\b)/.test(raw);
+  if (hasServerMention && hasCliSquadMention) {
+    return true;
+  }
+  if (/(?:\b(?:bash|sh|zsh|dash)\s+-[a-z]*c\b|\beval\b)/.test(raw) && hasCliSquadMention) {
     return true;
   }
   let blocked = false;
@@ -644,7 +652,7 @@ function isBlockedSquadCliCommand(cmd) {
     if (blocked || idx >= tokens.length) return;
     for (let i = idx; i < tokens.length - 1; i++) {
       if (tokens[i] === "--cli") {
-        const hasServerRef = tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t));
+        const hasServerRef = hasServerMention || tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(t));
         const sub = tokens[i + 1] ?? "";
         const act = tokens[i + 2] ?? "";
         if (hasServerRef && (/^(?:squad|ulw|ham)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && act !== "runners") {
