@@ -196,7 +196,8 @@ export function buildRunnerCommandSpec({
       "--permission-prompts", "none",
       "--dangerously-skip-permissions",
     );
-    if (readOnly) args.push("--disallowed-tools", "Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit");
+    // 읽기 전용은 허용 목록으로 연다. 새 내장 도구나 MCP 도구가 저절로 열리지 않는다(2.1.352 init 도구 목록: Glob, Grep, Read).
+    if (readOnly) args.push("--tools", "Read,Grep,Glob", "--strict-mcp-config");
     return {
       bin: binPath,
       args,
