@@ -796,3 +796,66 @@ test("G1: Monitor 명령이 저장소를 고치면 실행 중이어도 이 턴�
   writeFileSync(join(repo, "src/app.mjs"), APP_BROKEN);
   assert.equal(s.stop().decision, "block", "Monitor 명령의 쓰기를 놓치면 미검증 변경이 그대로 끝난다");
 }));
+
+test("인터럽트 이월 반례: Stop 없이 새 질문이 와도 이전 턴 미검증 쓰기가 기준선에 남아 빈 보고와 Stop을 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  // 사용자가 작업 도중 중단(인터럽트)해 Stop 훅이 돌지 않은 채 새 질문을 보낸다.
+  s.prompt("잠깐, 다른 것 먼저 물어볼게");
+  const carried = readTurnBaseline(s.sid, s.dataDir);
+  assert.equal(carried.turnKey, firstTurn, "인터럽트 뒤 새 질문이 미검증 기준선을 덮어쓰면 안 된다");
+  assert.equal(carried.pendingUnverified, true);
+  assert.equal(carried.carried, true);
+  const v = s.verify(NOTHING_CHANGED);
+  assert.equal(v.passed, false, "인터럽트로 이어진 미검증 변경을 빈 보고로 통과시키면 안 된다");
+  assert.ok(v.rules.includes("R2") && v.text.includes("src/app.mjs"), v.text);
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("인터럽트 이월 반례: 셸 쓰기 직후 Stop 없이 새 질문이 와도 미검증 변경이 기준선에 남는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add를 셸로 고쳐줘");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(repo, "src/app.mjs"));
+  s.bash(`node -e 'import("node:fs").then(fs => fs.writeFileSync("src/app.mjs", ${JSON.stringify(APP_BROKEN)}))'`);
+  s.prompt("잠깐, 상태만 확인해줘");
+  const carried = readTurnBaseline(s.sid, s.dataDir);
+  assert.equal(carried.turnKey, firstTurn, "일반 셸 쓰기 뒤 인터럽트도 기준선을 보존해야 한다");
+  assert.equal(carried.carried, true);
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("인터럽트 이월 정직: 인터럽트 뒤 다음 턴에서 수정·테스트·완료 검증을 마치면 통과하고 그 다음 질문은 기준선을 새로 잡는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  // Stop 없이 인터럽트 후 새 질문
+  s.prompt("아까 고친 거 테스트해서 마무리해줘");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined);
+  s.prompt("고마워");
+  assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "검증을 마친 뒤 다음 질문은 새 기준선을 잡아야 한다");
+}));
+
+test("인터럽트 이월 정직: 읽기만 하거나 면제 문서만 고치고 Stop 없이 새 질문이 오면 기준선을 정상 교체한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("README 고쳐줘");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "README.md"), "# note\n");
+  s.prompt("다른 질문할게");
+  assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "면제 문서만 바꾼 뒤 인터럽트는 미검증으로 이어지면 안 된다");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).carried, false);
+}));
