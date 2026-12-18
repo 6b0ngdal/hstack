@@ -281,6 +281,60 @@ test("H5-2 정직: 배경 작업이 도는 중이라도 고친 뒤 검증을 통
   assert.notEqual(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn);
 }));
 
+// Claude는 감사관(Agent)을 늘 배경에서 돌린다. 고친 뒤 시작한 배경 작업을 기다리는 종료는 막지도 세지도 않고, 미검증 변경은 기준선에 남긴다.
+const notify = (s, taskId, body) => s.row({ type: "user", origin: { kind: "task-notification" }, message: { role: "user", content: `<task-notification>\n<task-id>${taskId}</task-id>\n${body}\n</task-notification>` } });
+const AUTH_SRC = "export const allow = (user) => Boolean(user);\n";
+function highRiskEditVerified(sb) {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("권한 검사 모듈을 만들어줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/auth.mjs"), AUTH_SRC);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(["src/auth.mjs"], TEST_CMD, { inspected_files: ["src/app.mjs"] }));
+  assert.ok(!v.passed && v.rules.includes("R9"), v.text);
+  return { repo, s };
+}
+const launchAuditor = (s, agentId) => s.tool("Agent", { subagent_type: "hstack:ham-auditor", description: "독립 감사", prompt: "변경을 검토하라" }, () => ({ out: `Async agent launched successfully.\nagentId: ${agentId}`, isError: false, toolUseResult: { status: "async_launched", isAsync: true, agentId } }));
+
+test("C1: 고위험 수정 뒤 배경 감사관을 기다리는 종료는 몇 번이든 막지 않고 기준선을 지키며, 감사 통과 뒤 검증하면 끝난다", withSandbox((sb) => {
+  const { s } = highRiskEditVerified(sb);
+  launchAuditor(s, "aud1");
+  for (let i = 0; i < 4; i++) assert.equal(s.stop().decision, undefined, `감사관을 기다리는 ${i + 1}번째 종료`);
+  const kept = readTurnBaseline(s.sid, s.dataDir);
+  assert.ok(kept.exists && kept.pendingUnverified && kept.blocks === 0, JSON.stringify({ exists: kept.exists, pending: kept.pendingUnverified, blocks: kept.blocks }));
+  notify(s, "aud1", "<status>completed</status>\n<summary>Agent \"독립 감사\" finished</summary>\n<result>검토 결과 결함 없음\n[감사 판정: 통과]</result>");
+  const v = s.verify(claimFor(["src/auth.mjs"], TEST_CMD, { inspected_files: ["src/app.mjs"] }));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined);
+}));
+
+test("C1: 배경 감사관을 기다리며 끝난 턴의 미검증 변경은 다음 질문으로 이어져, 기다릴 작업이 없는 다음 종료에서 막힌다", withSandbox((sb) => {
+  const { s } = highRiskEditVerified(sb);
+  launchAuditor(s, "aud2");
+  const firstTurn = readTurnBaseline(s.sid, s.dataDir).turnKey;
+  assert.equal(s.stop().decision, undefined);
+  s.prompt("결과 알려줘");
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).turnKey, firstTurn, "미검증 변경을 품은 기준선을 새 질문이 덮어쓰면 안 된다");
+  s.read(join(s.cwd, "src/auth.mjs"));
+  assert.equal(s.stop().decision, "block");
+}));
+
+test("C1: 고친 뒤 배경으로 돌린 테스트를 기다리는 종료는 막지 않고, 끝난 알림 뒤 검증하면 통과한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  const bg = s.tool("Bash", { command: TEST_CMD, run_in_background: true }, () => ({ out: "Command running in background with ID: bg7", isError: false, toolUseResult: { backgroundTaskId: "bg7" } }));
+  for (let i = 0; i < 4; i++) assert.equal(s.stop().decision, undefined, `배경 테스트를 기다리는 ${i + 1}번째 종료`);
+  assert.equal(readTurnBaseline(s.sid, s.dataDir).pendingUnverified, true);
+  notify(s, "bg7", `<tool-use-id>${bg.id}</tool-use-id>\n<status>completed</status>\n<summary>Background command "${TEST_CMD}" completed (exit code 0)</summary>`);
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+  assert.equal(s.stop().decision, undefined);
+}));
+
 // 하위 에이전트가 기준선에 없던 별도 저장소(변이 복사본)에서 일하고, 그 저장소가 세션 밖에서 지워진다.
 function scratchRepoRemoved(sb, { writeInside }) {
   const repo = sb.makeRepo(), scratch = sb.makeRepo();
