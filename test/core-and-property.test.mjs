@@ -108,6 +108,15 @@ test("속성 불변식 퍼저 1: 쉘 명령 분류기 — 위험 구문·주입�
   }
   assert.equal(classifyCommand("node --test && node test/tiers.mjs fast"), "verification");
   assert.equal(classifyCommand("git log --oneline | head -5"), "readonly");
+  // AGENTS.md의 정식 직접 테스트 명령: env 접두어(-u VAR, VAR=값)를 벗기고 분류한다
+  assert.equal(classifyCommand("env -u PLUGIN_DATA -u PLUGIN_ROOT node --test test/*.test.mjs"), "verification");
+  for (const ok of ["env FOO=1 node --test", "env -i node --test", "env --unset=A -u B node --check x.mjs", "env -u A FOO=1 node --test && node test/tiers.mjs fast"]) {
+    assert.equal(classifyCommand(ok), "verification", ok);
+  }
+  // 명령을 바꾸는 env 옵션(-S 분할 실행, -C 폴더 이동)과 위험 환경변수는 계속 검증으로 인정하지 않는다
+  for (const bad of ["env -S \"node --test\"", "env -C /tmp node --test", "env --chdir=/tmp node --test", "env NODE_OPTIONS=--require=x node --test", "env -u X sh -c \"node --test\"", "env -u A"]) {
+    assert.notEqual(classifyCommand(bad), "verification", bad);
+  }
   assert.equal(isStrictlyReadOnlyShell("git status && ls -la"), true);
   assert.equal(isStrictlyReadOnlyShell("git -c core.fsmonitor=sh status"), false);
   // 독립 감사 회귀 방어: 위험 플래그·붙여쓰기 -c·비실행 테스트 플래그 차단
