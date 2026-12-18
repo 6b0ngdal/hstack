@@ -10,7 +10,7 @@ import {
   normalizeHookInput, queueAgyContext, resolveToolArgBaseDir, shortMcpToolName,
 } from "./host/host.mjs";
 import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
-import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
+import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, shellTouchesOutsideOnly, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
 import {
@@ -794,6 +794,8 @@ function decidePreToolGate(input, opts, dataDir) {
     }
   }
   const isDryRun = isWrite && input.toolArgs?.dryRun === true;
+  // 부모 대화 기록에 드러나지 않는 호출: Claude 하위 에이전트(agent_id)와 Antigravity 작업원
+  const sideCall = Boolean((input.host === HOSTS.CLAUDE && input.agentId) || (input.rootConversationId && input.conversationId && input.rootConversationId !== input.conversationId));
   const shell = isShell ? resolveShellCwds(toolName, input.toolArgs, input.cwd) : null;
   if (shell?.items.some(({ cmd, base }) => protectedConfigWrite(cmd, base))) {
     return formatPreToolResponse({ decision: "deny", reason: protectedConfigReason(".hstack/config.json") }, input.host);
@@ -861,7 +863,18 @@ function decidePreToolGate(input, opts, dataDir) {
     if (input.sendInput && shell.items.some(({ cmd, base }) => cwdDependentWrite(cmd, base))) {
       return formatPreToolResponse({ decision: "deny", reason: "[작업 폴더 불명 입력 차단] 실행 중인 셸(manage_task send_input)의 작업 폴더를 알 수 없어 상대 경로에 쓰는 입력을 막았습니다. 절대 경로를 쓰거나 run_command로 Cwd를 지정해 실행하세요." }, input.host);
     }
-    if (input.baselineKey && targets.size) recordSessionWrites(input.baselineKey, [...targets.values()].filter((e) => e.gitRoot && e.path && !isExemptDocOrAssetPath(e.path)).map((e) => ({ top: e.gitRoot, rel: e.path })), dataDir);
+    if (input.baselineKey) {
+      const entries = [...targets.values()].filter((e) => e.gitRoot && e.path && !isExemptDocOrAssetPath(e.path)).map((e) => ({ top: e.gitRoot, rel: e.path, side: sideCall }));
+      // 하위 호출의 셸 변경은 대상을 모르더라도 그 저장소에 쓴 것으로 남긴다(부모 기록이 보지 못하므로).
+      if (sideCall) {
+        for (const { cmd, base } of shell.items) {
+          if (isStrictlyReadOnlyShell(cmd) || classifyCommand(cmd) !== "mutation") continue;
+          const top = resolveGitTopFast(firstCdCwd(base, cmd)) || resolveGitTopFast(base);
+          if (top && !shellTouchesOutsideOnly(cmd, base, top)) entries.push({ top, rel: null, side: true });
+        }
+      }
+      if (entries.length) recordSessionWrites(input.baselineKey, entries, dataDir);
+    }
   }
   if (isWrite && !isDryRun) {
     const effBase = resolveToolArgBaseDir(input.toolArgs, input.cwd) || resolve(input.cwd);
@@ -895,7 +908,7 @@ function decidePreToolGate(input, opts, dataDir) {
         if (!byRepo.get(e.gitRoot).has(e.path)) byRepo.get(e.gitRoot).set(e.path, { absPath: e.realAbs, gitTop: e.gitRoot, relPath: e.path });
       }
       recordIgnoredBatch(input.baselineKey, byRepo, dataDir);
-      recordSessionWrites(input.baselineKey, edits.filter((e) => !e.unresolvable && e.path && !e.path.startsWith("../") && !isExemptDocOrAssetPath(e.path) && resolveGitRootFast(e.gitRoot) === e.gitRoot).map((e) => ({ top: e.gitRoot, rel: e.path })), dataDir);
+      recordSessionWrites(input.baselineKey, edits.filter((e) => !e.unresolvable && e.path && !e.path.startsWith("../") && !isExemptDocOrAssetPath(e.path) && resolveGitRootFast(e.gitRoot) === e.gitRoot).map((e) => ({ top: e.gitRoot, rel: e.path, side: sideCall })), dataDir);
     }
     const isWorker = Boolean(input.rootConversationId && input.conversationId && input.rootConversationId !== input.conversationId);
     const tokens = Number(ledger?.latestContextTokens ?? 0);

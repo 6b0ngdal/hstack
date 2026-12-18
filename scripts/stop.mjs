@@ -11,7 +11,7 @@ import { resetSessionFieldIfPresent, updateSessionState } from "./governance/han
 import {
   clearTurnBaseline, computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffTreesChangedFiles,
   filterGitIgnoredFiles, findUnverifiedIgnoredWrites, hasConcurrentRepoBaseline, hasTreeReceipt, hasWorkerTreeReceipt,
-  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead,
+  incrementTurnBaselineBlocks, readTurnBaseline, resolveGitPathsAndHead, sessionWritesIn,
 } from "./governance/tree-receipt.mjs";
 import { listUnnotifiedFinishedRuns, markNotified } from "./ulw/control.mjs";
 
@@ -131,13 +131,15 @@ export function handleStop(rawInput, opts = {}) {
     if (wl?.available && !wl.hasNonExemptWrite && wl.lastWriteStepIndex < 0) return allow();
   }
   const turnLedger = input.transcriptPath ? getLedger() : null;
+  const baseline = readTurnBaseline(key, dataDir, input.cwd);
+  // 하위 에이전트·작업원의 쓰기는 부모 대화 기록에 보이지 않으므로 기준선의 세션 쓰기 기록으로 본다.
+  const sideAtMs = sessionWritesIn(baseline).sideAtMs, sideRepo = (top) => sessionWritesIn(baseline, top).sideAtMs > 0;
   if (!isWorker && turnLedger?.available) {
     // 본 대화창이 마지막 쓰기 이후 이미 완료 검증 게이트를 통과했다면 타 세션의 후속 편집으로 중복 재차단하지 않음
-    if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex) return checkProseAtStop();
+    if (turnLedger.lastGatePassed && turnLedger.lastGateStepIndex >= turnLedger.lastWriteStepIndex && baseline.lastGatePassAtMs >= sideAtMs) return checkProseAtStop();
     // 본 대화창이 읽기·조회 도구만 실행하고 쓰기는 0건이면 타 세션의 cwd 변경에 오염되지 않고 즉시 통과
-    if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity) return checkProseAtStop();
+    if (!turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && turnLedger.hasToolActivity && !sideAtMs) return checkProseAtStop();
   }
-  const baseline = readTurnBaseline(key, dataDir, input.cwd);
   if (!baseline.exists) return checkProseAtStop();
   const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
   const failedTops = new Set((baseline.failedTrees ?? []).filter((t) => typeof t === "string" && t));
@@ -150,7 +152,7 @@ export function handleStop(rawInput, opts = {}) {
       if (fb?.decision === "block") nonGitReason = fb.reason; else return fb;
     } else if (bt) repoEntries.push([input.cwd, bt]);
   }
-  if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0
+  if (!isWorker && turnLedger?.available && !turnLedger.hasNonExemptWrite && turnLedger.lastWriteStepIndex < 0 && !sideAtMs
     && repoEntries.length > 0 && repoEntries.every(([repoTop]) => hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
     return checkProseAtStop();
   }
@@ -168,7 +170,7 @@ export function handleStop(rawInput, opts = {}) {
   let inspectedOwnedRepo = false;
   for (const [repoTop, baseTree] of repoEntries) {
     const rl = ledgerForRepo(repoTop);
-    if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0
+    if (!isWorker && rl?.available && !rl.hasInRepoNonExemptWrite && rl.lastInRepoWriteStepIndex < 0 && !sideRepo(repoTop)
       && (turnLedger.hasNonExemptWrite || turnLedger.lastWriteStepIndex >= 0 || rl.hasToolActivity || hasConcurrentRepoBaseline(key, repoTop, dataDir))) {
       continue;
     }
@@ -202,7 +204,7 @@ export function handleStop(rawInput, opts = {}) {
   }
   if (!unverified && fpUnavail) {
     const l = getLedger();
-    if (Boolean(l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0)) || hasDirtyGit([...failedTops])) unverified = "FINGERPRINT_UNAVAILABLE";
+    if (Boolean(l?.available && (l.hasNonExemptWrite || l.lastWriteStepIndex >= 0)) || sideAtMs > 0 || hasDirtyGit([...failedTops])) unverified = "FINGERPRINT_UNAVAILABLE";
   }
   if (!unverified) return checkProseAtStop();
   if (!isWorker) {

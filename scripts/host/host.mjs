@@ -145,6 +145,7 @@ export function normalizeHookInput(raw, explicitHost = null) {
     prompt: String(o.prompt ?? o.lastUserInput ?? o.userPrompt ?? o.user_prompt ?? o.message ?? ""),
     rawToolName: rawTool, toolName: lazy.toolName, isLazyMcpWrapper: lazy.isLazyMcpWrapper,
     toolUseId: String(tc?.id ?? o.tool_use_id ?? o.toolUseId ?? o.toolCallId ?? "").trim(), toolArgs,
+    agentId: String(o.agent_id ?? o.agentId ?? "").trim(),
     terminationReason: typeof (o.terminationReason ?? o.termination_reason) === "string" ? (o.terminationReason ?? o.termination_reason) : "",
     fullyIdle: typeof (o.fullyIdle ?? o.fully_idle) === "boolean" ? (o.fullyIdle ?? o.fully_idle) : undefined, raw: o,
   };

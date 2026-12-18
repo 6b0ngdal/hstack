@@ -62,7 +62,7 @@ function isLoopbackReadOnlyCurl(cmd) {
   if (!segs.length || hasNonAnd || hasHazard) return false;
   return segs.some(isLoopbackReadOnlyCurlPart) && segs.every((p) => isLoopbackReadOnlyCurlPart(p) || isReadOnlyPart(p) || SAFE_CD_RE.test(tokenizeShellSegment(p).join(" ") || p));
 }
-function shellTouchesOutsideOnly(cmd, baseCwd, gitRoot) {
+export function shellTouchesOutsideOnly(cmd, baseCwd, gitRoot) {
   if (!cmd || !gitRoot) return false;
   if (isLoopbackReadOnlyCurl(cmd)) return true;
   const cleaned = String(cmd).trim().replace(SAFE_REDIR_RE, " ").trim();
