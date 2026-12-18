@@ -279,13 +279,9 @@ test("S4-4: manage_squad wait는 제한 시간 뒤 done: false와 진행 상황�
     assert.equal(child.status, 0, child.stderr);
     const parsedRpc = JSON.parse(child.stdout.trim().split(/\r?\n/)[0]);
     assert.equal(parsedRpc.id, 77);
-    // 하위 프로세스는 사용자 전역 설정을 따른다(전역 squadMode off이면 잠금으로 막힌다)
-    if (userGlobalSquadOff()) {
-      assert.equal(JSON.parse(parsedRpc.result.content[0].text).code, "ERR_SQUAD_DISABLED");
-    } else {
-      assert.notEqual(parsedRpc.result?.isError, true);
-      assert.equal(JSON.parse(parsedRpc.result.content[0].text).done, true);
-    }
+    // wait는 이미 띄운 실행을 기다리는 동작이라 사용자 전역 squadMode가 off여도 막히지 않는다(P1)
+    assert.notEqual(parsedRpc.result?.isError, true);
+    assert.equal(JSON.parse(parsedRpc.result.content[0].text).done, true);
 
     // defaults.control 주입과 timeout_ms 클램프(기본 25000, 최소 10, 최대 50000) 검증
     const seenTimeouts = [];
@@ -416,11 +412,11 @@ test("S4-7: 입력 스키마의 action 목록에 새 동작 4개와 관련 인�
       "utf8",
     );
 
-    // 실제 하위 프로세스는 사용자 전역 설정을 따르며 환경변수로 덮어쓸 수 없다. 전역 squadMode off인 컴퓨터에서는 4종 모두 잠금으로 막힌다.
+    // 실제 하위 프로세스는 사용자 전역 설정을 따르며 환경변수로 덮어쓸 수 없다. 전역 squadMode off인 컴퓨터에서는 steer만 잠금으로 막히고 조회·대기·중단은 통과한다(P1).
     const globalOff = userGlobalSquadOff();
     const cli = (args) => {
       const r = spawnSync(process.execPath, [SERVER_PATH, "--cli", "squad", ...args], { encoding: "utf8", timeout: 10_000 });
-      if (globalOff) {
+      if (globalOff && args[0] === "steer") {
         assert.equal(r.status, 1, r.stderr || r.stdout);
         assert.equal(JSON.parse(r.stdout).code, "ERR_SQUAD_DISABLED");
         return null;

@@ -9,7 +9,7 @@ import {
   extractFilePathsFromToolArgs, extractWriteOperations, formatPreToolResponse, HOSTS, issueMcpContext,
   normalizeHookInput, queueAgyContext, resolveToolArgBaseDir, shortMcpToolName,
 } from "./host/host.mjs";
-import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
+import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, isSquadOffAllowedAction, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, squadCliAction, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
 import { classifyCommand, isShellWriteCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, shellTouchesOutsideOnly, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
@@ -712,7 +712,7 @@ function isBlockedSquadCliCommand(cmd) {
     return true;
   }
   const hasServerMention = /(?:^|[\s"'=/$`(])server\.mjs\b/.test(raw);
-  const hasCliSquadMention = /--cli\s+["']?(?:squad|ulw|ham|__mcp-rpc|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)["']?(?!\s+runners\b)/.test(raw);
+  const hasCliSquadMention = /--cli\s+["']?(?:squad|ulw|ham|__mcp-rpc|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)["']?(?!\s+(?:runners|status|wait|events|cancel|library\s+list)(?=$|[\s;&|)]))/.test(raw);
   if (hasServerMention && hasCliSquadMention) {
     return true;
   }
@@ -726,8 +726,8 @@ function isBlockedSquadCliCommand(cmd) {
       if (tokens[i] === "--cli") {
         const hasServerRef = hasServerMention || tokens.slice(idx, i).some((t) => /(?:^|\/)server\.mjs$/.test(t) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(t));
         const sub = tokens[i + 1] ?? "";
-        const act = tokens[i + 2] ?? "";
-        if (hasServerRef && (/^(?:squad|ulw|ham|__mcp-rpc)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && act !== "runners") {
+        const act = squadCliAction(tokens.slice(i + 2));
+        if (hasServerRef && (/^(?:squad|ulw|ham|__mcp-rpc)$/.test(sub) || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(sub)) && (sub === "__mcp-rpc" || !isSquadOffAllowedAction(act))) {
           blocked = true;
         }
       }
@@ -754,7 +754,7 @@ function decidePreToolGate(input, opts, dataDir) {
   }
   if (ULW_TOOL_NAMES.has(toolName) || ULW_TOOL_NAMES.has(rawName)) {
     const cfg = loadProjectConfig(input.cwd, null, env);
-    if (resolveEffectiveSquadMode(cfg, env) === "off" && String(input.toolArgs?.action ?? "").trim() !== "runners") {
+    if (resolveEffectiveSquadMode(cfg, env) === "off" && !isSquadOffAllowedAction(input.toolArgs?.action)) {
       return formatPreToolResponse({
         decision: "deny",
         reason: "[squad 비활성] 합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 호출할 수 없습니다. 현재 모델과 기본 내장 에이전트로 직접 처리하세요.",

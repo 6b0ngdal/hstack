@@ -9,7 +9,7 @@ import {
   openNoFollowRead, readJsonSafe, readProcessStartTicks, resolveGitRootFast, runSubprocessAsync,
   safeParseJson, sha256, writeFileAtomic, writeJsonAtomic,
 } from "../core/io.mjs";
-import { SQUAD_DISABLED } from "../governance/constants.mjs";
+import { isSquadOffAllowedAction, SQUAD_DISABLED, squadCliAction } from "../governance/constants.mjs";
 import { isSensitivePath } from "../governance/decide-gate.mjs";
 import { isSquadDisabled } from "../governance/fact-ledger.mjs";
 import {
@@ -2756,7 +2756,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
   }
   const root = resolve(cwd), dDir = resolve(dataDir);
   if (hasUnsafePathSymlink(root) || hasUnsafePathSymlink(dDir)) return emit({ ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." }, 1);
-  const locked = sub === "runners" ? null : squadLock(root, env);
+  const locked = isSquadOffAllowedAction(squadCliAction(argv)) ? null : squadLock(root, env);
   if (locked) return emit(locked, 1);
 
   try {

@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultDataDir, hasUnsafePathSymlink, isMainModule, isSymlink, normalizeRelPath, resolveGitRootFast, resolveSharedHandoffBaseDir, runSubprocessAsync, safeParseJson, writeFileAtomic } from "../core/io.mjs";
 import { consumeMcpContext, HOSTS, translateHostToolNames } from "../host/host.mjs";
-import { isExemptDocOrAssetPath, SQUAD_DISABLED } from "../governance/constants.mjs";
+import { isExemptDocOrAssetPath, isSquadOffAllowedAction, SQUAD_DISABLED, squadCliAction } from "../governance/constants.mjs";
 import { classifyCommand, detectTestInfrastructure, isSquadDisabled, loadProjectConfig, readGitLedger, readTurnLedger } from "../governance/fact-ledger.mjs";
 import { clearHandoffSnapshots, computeWorkspaceKey, listHandoffSnapshots, loadHandoffSnapshot, saveHandoffSnapshot, setHandoffPin } from "../governance/handoff-store.mjs";
 import { applyNativeVerificationToDecision, decideVerificationGate } from "../governance/decide-gate.mjs";
@@ -402,7 +402,7 @@ export function createMcpServerHandler(defaults = {}) {
       const sEnv = defaults.env ?? process.env;
       try {
         if (act === "runners") return textResult(JSON.stringify(inspectUlwReadiness({ env: sEnv, root: ctx.cwd }), null, 2), false, ctx.host);
-        if (isSquadDisabled([ctx.cwd, defaults.cwd ?? process.cwd()], sEnv)) return textResult(JSON.stringify(SQUAD_DISABLED), true, ctx.host);
+        if (!isSquadOffAllowedAction(act) && isSquadDisabled([ctx.cwd, defaults.cwd ?? process.cwd()], sEnv)) return textResult(JSON.stringify(SQUAD_DISABLED), true, ctx.host);
         if (act === "plan") {
           const res = planUlwRun({ ...(args.spec ?? {}), env: defaults.env ?? process.env });
           return textResult(JSON.stringify(res, null, 2), !res.ok, ctx.host);
@@ -799,7 +799,7 @@ if (isMainModule(import.meta.url)) {
       for (let i = 0; i < argv.length - 1; i++) {
         if (argv[i] === "--cwd" && argv[i + 1]) candidateCwds.add(resolve(argv[i + 1]));
       }
-      if (argv[0] !== "runners" && isSquadDisabled([...candidateCwds], process.env)) process.exit(outJson(SQUAD_DISABLED, 1));
+      if (!isSquadOffAllowedAction(squadCliAction(argv)) && isSquadDisabled([...candidateCwds], process.env)) process.exit(outJson(SQUAD_DISABLED, 1));
       if (["wait", "events", "cancel", "steer"].includes(argv[0])) process.exit(await runCliSquadControl(argv));
       const { runCliUlw } = await import("../ulw/engine.mjs");
       process.exit((await runCliUlw(argv)).code ?? 1);

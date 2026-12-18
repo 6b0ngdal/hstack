@@ -103,6 +103,11 @@ export function resolveEffectiveHamMode(config = DEFAULT_CONFIG, env = process.e
   return String(config?.hamMode ?? "on").trim().toLowerCase() === "off" ? "off" : "on";
 }
 export const SQUAD_DISABLED = Object.freeze({ ok: false, code: "ERR_SQUAD_DISABLED", error: "합동 분업(squad) 기능이 사용자 설정으로 비활성화(off)되어 있습니다." });
+// squad가 꺼져 있어도 쓰는 동작: 진단, 이미 띄운 실행의 조회·대기·중단, 템플릿 목록. 새 실행·지시·재시도·템플릿 변경은 막는다.
+const SQUAD_OFF_ALLOWED_ACTIONS = new Set(["runners", "status", "wait", "events", "cancel", "library_list"]);
+export const isSquadOffAllowedAction = (action) => SQUAD_OFF_ALLOWED_ACTIONS.has(String(action ?? "").trim());
+// CLI 인자(squad 뒤)를 도구 action 이름으로 바꾼다. 엔진과 같게 빈 하위 명령은 runners, library의 기본은 list다.
+export const squadCliAction = (argv = []) => { const sub = argv[0] || "runners"; return sub === "library" ? `library_${argv[1] || "list"}` : sub; };
 export function resolveEffectiveSquadMode(config = DEFAULT_CONFIG, env = process.env) {
   if (String(env?.HSTACK_ULW_WORKER ?? "").trim() === "1") return "off";
   // 비용 보호 fail-closed: 설정(loadProjectConfig가 전역·프로젝트 중 하나라도 off면 off로 병합)이나 환경변수 어느 한쪽이라도 off면 off
