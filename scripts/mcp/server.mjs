@@ -27,8 +27,8 @@ import {
 import { assertSafeId } from "../ulw/worktree.mjs";
 import {
   computeRuntimeCodeHash, computeWorktreeFingerprint, diffHeadChangedFiles, diffStatLinesForTrees, diffTreesChangedFiles,
-  findUnverifiedIgnoredWrites, hasTreeReceipt, markIgnoredWritesVerified, readLatestVerifyTree, readTurnBaseline,
-  readVerifyTree, recordTurnGateOutcome, resolveGitPathsAndHead, runStorageGc, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
+  findUnverifiedIgnoredWrites, foreignSessionFiles, hasTreeReceipt, markIgnoredWritesVerified, readLatestVerifyTree, readTurnBaseline,
+  readVerifyTree, recordTurnGateOutcome, resolveGitPathsAndHead, runStorageGc, sessionWritesIn, writeTreeReceiptForOid, writeWorkerTreeReceiptForOid,
 } from "../governance/tree-receipt.mjs";
 
 const SERVER_INFO = { name: "hstack-gate", version: "0.1.1" };
@@ -281,7 +281,9 @@ export function createMcpServerHandler(defaults = {}) {
       const effGit = untouchedCurRepo
         ? (gitLedger?.available ? { ...gitLedger, modifiedFiles: [], untrackedFiles: [], allDirtyFiles: [], diffStatLines: 0 } : gitLedger)
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
-      const decision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd });
+      const ownFiles = new Set([...sessionWritesIn(baseline, curTop).files, ...(ledger?.inRepoModifiedFiles ?? []).map((f) => normalizeRelPath(f, curTop))]);
+      const foreignFiles = curTop && baseKey ? [...foreignSessionFiles(baseKey, curTop, ctx.dataDir)].filter((f) => !ownFiles.has(f)).map((f) => join(curTop, f)) : [];
+      const decision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles });
       const workerDefer = !decision.passed && isWorker && decision.violations.length > 0 && decision.violations.every((v) => v.rule === "R9");
       let finalDecision = decision;
       if (decision.passed || workerDefer) {

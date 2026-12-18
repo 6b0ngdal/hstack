@@ -172,7 +172,7 @@ function isBaselineOwnerAlive(rec, mtimeMs = 0, now = Date.now(), freshFallbackM
 }
 function initBaselineRec(gh, tree, turnKey = null) {
   const vt = isValidTreeOid(tree) ? tree : null;
-  return { tree: vt, top: gh?.top ?? null, head: gh?.head ?? null, trees: gh && vt ? { [gh.top]: vt } : {}, heads: gh?.head ? { [gh.top]: gh.head } : {}, failedTrees: gh && !vt ? [gh.top] : [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, turnKey, blocks: 0, lastGateFailure: null, ...currentBaselineOwnerMeta() };
+  return { tree: vt, top: gh?.top ?? null, head: gh?.head ?? null, trees: gh && vt ? { [gh.top]: vt } : {}, heads: gh?.head ? { [gh.top]: gh.head } : {}, failedTrees: gh && !vt ? [gh.top] : [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, writes: {}, turnKey, blocks: 0, lastGateFailure: null, ...currentBaselineOwnerMeta() };
 }
 export function ensureTurnBaseline(cid, cwd, dataDir = defaultDataDir(), turnKey = null) {
   if (!cid) return false;
@@ -221,7 +221,7 @@ export function replaceTurnBaseline(cid, cwd, dataDir = defaultDataDir(), { turn
   } catch { return false; }
 }
 export function readTurnBaseline(cid, dataDir = defaultDataDir(), cwd = null) {
-  const empty = { exists: false, tree: null, top: null, head: null, trees: {}, heads: {}, failedTrees: [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, turnKey: null, blocks: 0, lastGateFailure: null, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
+  const empty = { exists: false, tree: null, top: null, head: null, trees: {}, heads: {}, failedTrees: [], ignoredSnapshots: {}, verifiedIgnoredSnapshots: {}, workerVerifiedIgnoredSnapshots: {}, writes: {}, turnKey: null, blocks: 0, lastGateFailure: null, lastGatePassAtMs: 0, pendingUnverified: false, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
   if (!cid) return empty;
   const p = baselinePath(cid, dataDir);
   if (!existsSync(p) || isSymlink(p)) return empty;
@@ -229,7 +229,7 @@ export function readTurnBaseline(cid, dataDir = defaultDataDir(), cwd = null) {
   if (!o || typeof o !== "object") return empty;
   const trees = { ...(o.trees ?? {}) }, heads = { ...(o.heads ?? {}) }, legacy = isValidTreeOid(o.tree) ? o.tree : null;
   if (legacy && o.top && !trees[o.top]) { trees[o.top] = legacy; if (isValidTreeOid(o.head)) heads[o.top] = o.head; }
-  const base = { ...empty, exists: true, tree: legacy, top: o.top ?? null, head: isValidTreeOid(o.head) ? o.head : null, trees, heads, failedTrees: Array.isArray(o.failedTrees) ? o.failedTrees : [], ignoredSnapshots: o.ignoredSnapshots ?? {}, verifiedIgnoredSnapshots: o.verifiedIgnoredSnapshots ?? {}, workerVerifiedIgnoredSnapshots: o.workerVerifiedIgnoredSnapshots ?? {}, turnKey: o.turnKey ?? null, blocks: Math.max(0, Number(o.blocks) || 0), lastGateFailure: o.lastGateFailure ?? null, matchedTree: legacy, matchedHead: isValidTreeOid(o.head) ? o.head : null, isGitRepo: Boolean(o.top || legacy || o.failedTrees?.length) };
+  const base = { ...empty, exists: true, tree: legacy, top: o.top ?? null, head: isValidTreeOid(o.head) ? o.head : null, trees, heads, failedTrees: Array.isArray(o.failedTrees) ? o.failedTrees : [], ignoredSnapshots: o.ignoredSnapshots ?? {}, verifiedIgnoredSnapshots: o.verifiedIgnoredSnapshots ?? {}, workerVerifiedIgnoredSnapshots: o.workerVerifiedIgnoredSnapshots ?? {}, writes: normalizeWrites(o.writes), turnKey: o.turnKey ?? null, blocks: Math.max(0, Number(o.blocks) || 0), lastGateFailure: o.lastGateFailure ?? null, lastGatePassAtMs: Math.max(0, Number(o.lastGatePassAtMs) || 0), pendingUnverified: o.pendingUnverified === true, matchedTree: legacy, matchedHead: isValidTreeOid(o.head) ? o.head : null, isGitRepo: Boolean(o.top || legacy || o.failedTrees?.length) };
   if (!cwd) return base;
   const top = resolveGitTopFast(cwd) ?? resolveGitPathsAndHead(cwd)?.top ?? null;
   if (!top) return { ...base, cwdTop: null, matchedTree: null, matchedHead: null, isGitRepo: false };
@@ -246,7 +246,7 @@ export function recordTurnGateOutcome(cid, outcome = {}, dataDir = defaultDataDi
     return withFileLock(baseLock(cid, dataDir), () => {
       const r = readJsonSafe(p, null);
       if (!r) return false;
-      writeJsonAtomic(p, { ...r, lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
+      writeJsonAtomic(p, { ...r, ...(outcome.passed ? { lastGatePassAtMs: Date.now() } : {}), lastGateFailure: outcome.passed ? null : { rules: outcome.rules ?? [], summary: String(outcome.summary ?? "").slice(0, 600), serverRuntimeHash: outcome.serverRuntimeHash ?? null, diskRuntimeHash: outcome.diskRuntimeHash ?? null, codeDrifted: Boolean(outcome.codeDrifted) } }, 0o600);
       return true;
     });
   } catch { return false; }
@@ -258,10 +258,12 @@ export function clearTurnBaseline(cid, dataDir = defaultDataDir()) {
   try { unlinkSync(verifyTreesPath(cid, dataDir)); } catch {}
   try { rmSync(join(resolve(dataDir), "worker-receipts", sha256(cid)), { recursive: true, force: true }); } catch {}
 }
-export function hasConcurrentRepoBaseline(cid, repoTop, dataDir = defaultDataDir(), maxAgeMs = 12 * 3600e3) {
-  if (!cid || !repoTop) return false;
+// 같은 저장소를 기준선에 둔, 소유 프로세스가 살아 있는 다른 세션의 기준선 기록들
+function liveOtherRepoBaselines(cid, repoTop, dataDir, maxAgeMs = 12 * 3600e3) {
+  const out = [];
+  if (!cid || !repoTop) return out;
   const dir = join(resolve(dataDir), "turn-baselines");
-  if (!existsSync(dir) || isSymlink(dir)) return false;
+  if (!existsSync(dir) || isSymlink(dir)) return out;
   const selfName = `${sha256(String(cid))}.json`, now = Date.now();
   try {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -272,12 +274,59 @@ export function hasConcurrentRepoBaseline(cid, repoTop, dataDir = defaultDataDir
         if (st.isSymbolicLink() || !st.isFile() || (now - st.mtimeMs) > maxAgeMs) continue;
         const rec = readJsonSafe(full, null);
         if (!rec || typeof rec !== "object") continue;
-        if (!(rec.top === repoTop || Boolean(rec.trees && Object.hasOwn(rec.trees, repoTop)))) continue;
-        if (isBaselineOwnerAlive(rec, st.mtimeMs, now)) return true;
+        if (!(rec.top === repoTop || Boolean(rec.trees && Object.hasOwn(rec.trees, repoTop)) || Boolean(rec.writes && Object.hasOwn(rec.writes, repoTop)))) continue;
+        if (isBaselineOwnerAlive(rec, st.mtimeMs, now)) out.push(rec);
       } catch {}
     }
   } catch {}
-  return false;
+  return out;
+}
+export const hasConcurrentRepoBaseline = (cid, repoTop, dataDir = defaultDataDir(), maxAgeMs = 12 * 3600e3) => liveOtherRepoBaselines(cid, repoTop, dataDir, maxAgeMs).length > 0;
+
+// 세션 쓰기 기록: PreToolUse가 허용한 쓰기를 저장소별로 남긴다. files는 대상이 확인된 저장소 기준 경로다.
+// sideAtMs는 대화 기록(부모 트랜스크립트)에 드러나지 않는 호출(서브에이전트·작업원)이 마지막으로 쓴 시각이다.
+const MAX_WRITE_FILES_PER_REPO = 2000;
+function normalizeWrites(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [top, w] of Object.entries(raw)) {
+    if (!top || !w || typeof w !== "object") continue;
+    out[top] = { files: Array.isArray(w.files) ? w.files.filter((f) => typeof f === "string" && f) : [], lastAtMs: Math.max(0, Number(w.lastAtMs) || 0), sideAtMs: Math.max(0, Number(w.sideAtMs) || 0) };
+  }
+  return out;
+}
+export function recordSessionWrites(cid, entries = [], dataDir = defaultDataDir()) {
+  const p = baselinePath(cid, dataDir);
+  const valid = (Array.isArray(entries) ? entries : []).filter((e) => e?.top && typeof e.top === "string");
+  if (!cid || !valid.length || !existsSync(p) || isSymlink(p)) return false;
+  try {
+    return withFileLock(baseLock(cid, dataDir), () => {
+      const raw = readJsonSafe(p, null);
+      if (!raw) return false;
+      const writes = normalizeWrites(raw.writes), now = Date.now();
+      for (const e of valid) {
+        const w = writes[e.top] ?? { files: [], lastAtMs: 0, sideAtMs: 0 };
+        if (e.rel && !w.files.includes(e.rel) && w.files.length < MAX_WRITE_FILES_PER_REPO) w.files.push(e.rel);
+        w.lastAtMs = now;
+        if (e.side) w.sideAtMs = now;
+        writes[e.top] = w;
+      }
+      writeJsonAtomic(p, { ...raw, writes }, 0o600);
+      return true;
+    });
+  } catch { return false; }
+}
+// 기준선 쓰기 기록 요약. top을 주면 그 저장소만 본다.
+export function sessionWritesIn(baseline, top = null) {
+  const writes = baseline?.writes ?? {};
+  const list = top ? (writes[top] ? [writes[top]] : []) : Object.values(writes);
+  return { files: [...new Set(list.flatMap((w) => w.files))], lastAtMs: Math.max(0, ...list.map((w) => w.lastAtMs)), sideAtMs: Math.max(0, ...list.map((w) => w.sideAtMs)) };
+}
+// 같은 저장소에서 살아 있는 다른 세션이 쓴 것으로 기록된 파일(저장소 기준 경로)
+export function foreignSessionFiles(cid, repoTop, dataDir = defaultDataDir()) {
+  const out = new Set();
+  for (const rec of liveOtherRepoBaselines(cid, repoTop, dataDir)) for (const f of normalizeWrites(rec.writes)[repoTop]?.files ?? []) out.add(f);
+  return out;
 }
 export function recordVerifyTree(cid, itemKey, treeOid, dataDir = defaultDataDir(), cwd = null, opts = {}) {
   if (!cid || !itemKey) return false;

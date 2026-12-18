@@ -14,7 +14,7 @@ import { classifyCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLe
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
 import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
 import {
-  computeWorktreeFingerprint, ensureTurnBaseline, filterGitIgnoredFiles, recordIgnoredWriteBaseline, recordVerifyTree,
+  computeWorktreeFingerprint, ensureTurnBaseline, filterGitIgnoredFiles, recordIgnoredWriteBaseline, recordSessionWrites, recordVerifyTree,
   resolveGitPathsAndHead, resolveGitTopFast,
 } from "./governance/tree-receipt.mjs";
 import { hashFileSha256, isAuditOrBugHuntPrompt, isTestFilePath, loadTreeSeal } from "./loop2/scope.mjs";
@@ -861,6 +861,7 @@ function decidePreToolGate(input, opts, dataDir) {
     if (input.sendInput && shell.items.some(({ cmd, base }) => cwdDependentWrite(cmd, base))) {
       return formatPreToolResponse({ decision: "deny", reason: "[작업 폴더 불명 입력 차단] 실행 중인 셸(manage_task send_input)의 작업 폴더를 알 수 없어 상대 경로에 쓰는 입력을 막았습니다. 절대 경로를 쓰거나 run_command로 Cwd를 지정해 실행하세요." }, input.host);
     }
+    if (input.baselineKey && targets.size) recordSessionWrites(input.baselineKey, [...targets.values()].filter((e) => e.gitRoot && e.path && !isExemptDocOrAssetPath(e.path)).map((e) => ({ top: e.gitRoot, rel: e.path })), dataDir);
   }
   if (isWrite && !isDryRun) {
     const effBase = resolveToolArgBaseDir(input.toolArgs, input.cwd) || resolve(input.cwd);
@@ -894,6 +895,7 @@ function decidePreToolGate(input, opts, dataDir) {
         if (!byRepo.get(e.gitRoot).has(e.path)) byRepo.get(e.gitRoot).set(e.path, { absPath: e.realAbs, gitTop: e.gitRoot, relPath: e.path });
       }
       recordIgnoredBatch(input.baselineKey, byRepo, dataDir);
+      recordSessionWrites(input.baselineKey, edits.filter((e) => !e.unresolvable && e.path && !e.path.startsWith("../") && !isExemptDocOrAssetPath(e.path) && resolveGitRootFast(e.gitRoot) === e.gitRoot).map((e) => ({ top: e.gitRoot, rel: e.path })), dataDir);
     }
     const isWorker = Boolean(input.rootConversationId && input.conversationId && input.rootConversationId !== input.conversationId);
     const tokens = Number(ledger?.latestContextTokens ?? 0);

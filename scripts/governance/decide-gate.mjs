@@ -69,7 +69,7 @@ export function resolveClaimedPath(file, { root, cwd = null, known = new Set() }
   const cwdRel = normalizeRelPath(resolve(cwd, s), root);
   return known.has(cwdRel) || !known.has(rootRel) ? cwdRel : rootRel;
 }
-export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null } = {}) {
+export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [] } = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }, root = gitLedger?.gitRoot || ledger?.cwd || process.cwd();
   const normList = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((f) => normalizeRelPath(f, root)).filter(Boolean))];
   const runs = Array.isArray(claim.verification_runs) ? claim.verification_runs : [];
@@ -82,7 +82,9 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const violations = [], add = (rule, message) => violations.push({ rule, message });
 
   if (String(claim.self_assessment ?? "").trim().length < 5) add("R1", "self_assessment에 확인한 근거와 완료 상태를 구체적으로 작성해야 합니다.");
-  const reqMod = [...new Set([...ledgerMod, ...baseNonEx, ...(fingerprintUnavailable ? normList(gitLedger?.allDirtyFiles ?? []).filter((f) => !isExemptDocOrAssetPath(f)) : [])])];
+  // 같은 저장소의 다른 활성 세션이 쓴 것으로 기록된 파일은 트리 변화에서 왔더라도 이 세션의 보고 의무에서 뺀다(이 세션 기록에 남은 파일은 그대로 요구).
+  const foreign = new Set(normList(foreignFiles)), notForeign = (f) => !foreign.has(f);
+  const reqMod = [...new Set([...ledgerMod, ...[...baseNonEx, ...(fingerprintUnavailable ? normList(gitLedger?.allDirtyFiles ?? []).filter((f) => !isExemptDocOrAssetPath(f)) : [])].filter(notForeign)])];
   const unrep = reqMod.filter((f) => !claimedMod.includes(f));
   if (unrep.length) add("R2", `실제 수정된 파일이 modified_files에서 누락되었습니다: ${unrep.slice(0, 8).join(", ")}`);
   else if (fingerprintUnavailable && ledger?.available && ledger.lastWriteStepIndex >= 0 && !claimedMod.length) add("R2", "셸 변경 명령이 실행되었으나 modified_files가 비어 있습니다.");
