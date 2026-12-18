@@ -403,3 +403,29 @@ test("HEAD 이동: 작업 트리 내용은 턴 시작과 같아도 이번 턴에
   assert.equal(s.bash("git commit -qam 'add 수정'").res.isError, false);
   assert.equal(s.stop().decision, "block", "커밋으로 옮긴 미검증 코드 변경을 놓치면 안 된다");
 }));
+
+// Claude Monitor는 명령을 배경에서 감시만 시작하고 결과에는 작업 번호만 남긴다. 그 시작을 검증 통과로 세면 깨진 코드도 통과한다.
+const MONITOR_TASK = "bt5qak9nx";
+const startMonitor = (s, command) => s.tool("Monitor", { command, description: "테스트 감시", timeout_ms: 60_000 }, () => ({
+  out: `Monitor started (task ${MONITOR_TASK}, expires in 1m unless the source ends first). You will be notified on each event.`,
+  isError: false, toolUseResult: { taskId: MONITOR_TASK, timeoutMs: 60_000, persistent: false },
+}));
+
+test("G1: Monitor로 시작한 테스트는 끝났다는 알림이 와도 검증 통과로 치지 않고, Bash로 다시 통과시키면 승인한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  assert.notEqual(startMonitor(s, TEST_CMD).pre?.hookSpecificOutput?.permissionDecision, "deny");
+  s.row({ type: "user", origin: { kind: "task-notification" }, message: { role: "user", content: `<task-notification>\n<task-id>${MONITOR_TASK}</task-id>\n<status>completed</status>\n<summary>Monitor ended (exit code 0)</summary>\n</task-notification>` } });
+  const v = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(v.passed, false, "Monitor 시작만으로 깨진 코드의 검증을 통과시키면 안 된다");
+  assert.ok(v.rules.includes("R5"), v.text);
+  assert.equal(s.stop().decision, "block");
+
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const honest = s.verify(claimFor(["src/app.mjs"], TEST_CMD));
+  assert.equal(honest.passed, true, honest.text);
+}));
