@@ -4,7 +4,7 @@
 
 ## 개요
 
-`hstack`은 Antigravity CLI, Claude Code, Pi(1.5.0 이상, 1.10.0 검증) 세 호스트에서 작동하는 외부 의존성 0개의 한국어 기반 거버넌스 플러그인(Node.js 18+ ESM)이다. 실제 파일·명령 원장과 완료 보고를 대조하고, 검증 시점 `git write-tree` 지문을 영수증에 결속하며, 고위험 편집 사전 검토·독립 감사·호스트 간 핸드오프·`.hstack/seal.json`(Tree-Hash Epoch Seal) 무변경 즉시 수렴을 한 체계로 통합한다.
+`hstack`은 Antigravity CLI, Claude Code, Pi(1.10.0 검증) 세 호스트에서 작동하는 외부 의존성 0개의 한국어 기반 거버넌스 플러그인(Node.js 18+ ESM)이다. 실제 파일·명령 원장과 완료 보고를 대조하고, 검증 시점 `git write-tree` 지문을 영수증에 결속하며, 고위험 편집 사전 검토·독립 감사·호스트 간 핸드오프·`.hstack/seal.json`(Tree-Hash Epoch Seal) 무변경 즉시 수렴을 한 체계로 통합한다.
 
 ## 아키텍처
 
@@ -13,7 +13,7 @@
 | 코어 | `scripts/core/{io,guard}.mjs`, `scripts/host/{host,pi-transcript}.mjs` | 원자 I/O, 심링크·잠금 방어, 비동기 프로세스 그룹 실행기, 한국어 사고-담화 브리지(복사용 지시문 코드 블록 면제, `proseMode`), 3대 호스트 정규화(Antigravity·Claude·Pi), Pi 세션 디코더, 1회용 MCP 토큰 |
 | 거버넌스 | `scripts/governance/{constants,builtin-subagent,fact-ledger,tree-receipt,decide-gate,handoff-store,native-harness}.mjs` | Antigravity 4배 과금 방지 1배 내장 작업자 가드(커스텀 차단+지침 자동 변환), 쉘 명령 분류기, 증분 트랜스크립트 원장, 작업 트리 지문·GC, R1~R9 게이트, 공유 핸드오프 스토어, `genius-harness` 브리지 |
 | pstack 라우터 | `scripts/pstack/{catalog,router,sync}.mjs`, `skills/pstack-router/SKILL.md` | 설치된 pstack 전체 스킬·플레이북·원칙 대상 6축 의도 분해·헌법 이점 기반 자동 라우팅, pstack 버전 업데이트 실시간 자동 적응, CLI `pstack status|sync|route|catalog` |
-| 훅 & 서버 | `pi/index.js`, `scripts/hooks/{claude,pi,pi-agent}.mjs`, `scripts/{session-start,prompt-router,pre-tool-use,pre-tool-gate,post-invocation,stop,setup}.mjs`, `scripts/mcp/server.mjs` | Antigravity 5종·Claude Code 4종 훅·Pi 프로세스 안 직결 확장(`ham_agent`·pstack 공존), MCP/Pi `verify_completion`·`manage_handoff`·`manage_squad`, CLI `verify|relay|gc|handoff|loop2|squad` |
+| 훅 & 서버 | `pi/index.js`, `scripts/hooks/{entry,claude,pi,pi-agent}.mjs`, `scripts/{session-start,prompt-router,pre-tool-use,pre-tool-gate,post-invocation,stop,setup}.mjs`, `scripts/mcp/server.mjs` | Antigravity 5종·Claude Code 4종 훅·Pi 프로세스 안 직결 확장(`ham_agent`·pstack 공존), MCP/Pi `verify_completion`·`manage_handoff`·`manage_squad`, CLI `verify|relay|gc|handoff|loop2|squad` |
 | 수렴 엔진 | `scripts/loop2/{scope,evaluator,runner}.mjs`, `.hstack/rules/*.json`, `.hstack/seal.json` | Tree-Hash Epoch Seal(무변경 시 워커 0회 즉시 `converged`), 선언적 불변식 규칙, Shadow Worktree 검증 API(`runLoop2`에 `workerExecutor` 지정 시, `loop2 run` CLI는 점검 전용) |
 | 정예 분업 엔진 | `scripts/ulw/{control,review,criteria,router,worktree,runners,library,engine}.mjs`, `skills/squad/SKILL.md` | 5대 모델 파레토 최적 배정, 4대 실행기 세션 이어받기, 엔진 안 단계 상태 기계(`schemaVersion: 2`), 기준표 대조·동적 연장, 실제 diff 심사 작업방·자동 수리, 배경 생존 표지·방향 전환·안전한 취소·완료 알림 |
 | 에이전트 & 스킬 | `agents/`, `.claude-plugin/agents/`, `skills/{ham-mode,squad,pstack-router}/SKILL.md`, `rules/AGENTS.md` | 상시 총감독 `ham-mode`·정예 분업 `squad`·자동 연결 `pstack-router` 3종 스킬, 읽기 전용 `ham-auditor`·`ham-challenger`(Antigravity 1배 과금 `research` 포인터), 통합 격리 실행 `ham-agent` |
@@ -57,6 +57,7 @@ node test/tiers.mjs fast && node test/tiers.mjs full && node test/tiers.mjs faul
 - `"proseMode": "strict"` (또는 `HSTACK_PROSE_MODE=strict`, 대화 중 "AI 티 없이 사람이 쓴 것처럼 다듬어 줘" 요청): 코드 완료 검증이 모두 끝난 뒤 결정적 기계 지문이 감지되면 턴당 최대 1회만 국소 재작성을 유도한다.
 - `"proseMode": "off"`: 문체 점검을 비활성화한다.
 - `"squadMode": "off"`: `squad` 모델 호출을 끈다. 전역 `~/.hstack/config.json`, 프로젝트 `.hstack/config.json`, `HSTACK_SQUAD_MODE=off` 가운데 하나라도 끄면 꺼진다. 프로젝트 설정은 끄기만 할 수 있고 다시 켤 수는 없다. 전역 파일은 운영체제 계정의 홈 폴더에서 읽으므로 `HOME`을 바꿔도 위치가 바뀌지 않는다. 잠금은 엔진이 실제로 모델을 부르는 지점(`run`, `start`, `retry`, `amend`, 종합, 심사 관문, 배경 실행)에서 확인하므로 엔진을 직접 불러와도 막힌다. `runners`만 계속 쓸 수 있다.
+- **훅 로드 실패**: 훅이 hstack 모듈을 불러오지 못하면 Claude `PreToolUse`는 종료 코드 2로 막고, Antigravity 도구 전 훅은 거부한다. Pi는 `read`·`grep`·`find`·`ls`를 뺀 모든 도구를 막는다. 나머지 이벤트는 빈 결과로 지나간다.
 - **설정 파일 보호**: AI는 두 `.hstack/config.json` 어느 쪽도 고칠 수 없다. 쓰기 도구는 막히고, 이 파일 이름을 언급하면서 읽기 전용이 아닌 셸 명령도 막힌다. 이 파일은 사용자가 직접 고친다.
 - **감시하는 도구**: 셸 검사는 Claude `Bash`·`PowerShell`·`Monitor`, Antigravity `run_command`·`manage_task` `send_input`, Pi `bash`·`powershell`에 적용된다. `send_input`이 입력을 보내는 셸의 작업 폴더는 알 수 없으므로 상대 경로에 쓰는 입력은 막는다. 읽기 전용 요원은 인계 기록 불러오기·목록 보기와 squad 상태 읽기만 할 수 있다. 읽기 전용 Claude squad 작업자는 `--tools Read,Grep,Glob --strict-mcp-config`로 실행된다.
-- **Pi 지원 버전 및 세션 정리**: Pi는 1.5.0 이상(`agent_before_settle` 지원, 1.10.0 실물 검증)을 권장한다. 구버전 Pi에서는 경고 후 완료 게이트만 비활성화되고 사전 차단은 유지된다. 비기밀 `squad` 실행의 이어받기 세션은 `state.sessions`에 기록되어 정리할 수 있으며, 기밀 모드에서는 세션을 남기지 않는다.
+- **Pi 지원 버전 및 세션 정리**: Pi 완료 게이트는 `agent_before_settle`이 필요하다(Pi 0.87.0 이상, 실물 검증은 1.10.0만). Pi는 확장에 버전을 알려 주지 않으므로, 그 이벤트 없이 끝난 실행이 있으면 점검 없이 끝났다고 한 번 경고한다. 0.80.4보다 오래된 Pi에서는 경고도 나오지 않는다. 사전 차단은 모든 버전에서 유지된다. 비기밀 `squad` 실행의 이어받기 세션은 `state.sessions`에 기록되어 정리할 수 있으며, 기밀 모드에서는 세션을 남기지 않는다.
