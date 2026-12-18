@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { scrubHostEnv } from "./tiers.mjs";
 scrubHostEnv(process.env);
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readTurnBaseline } from "../scripts/governance/tree-receipt.mjs";
 import { APP_BROKEN, APP_OK, ClaudeSession, claimFor, createSandbox } from "./session-harness.mjs";
@@ -312,4 +312,94 @@ test("L7b: 세션이 쓴 뒤 사라진 저장소는 지문 오류 대신 사라�
   const disclosed = s.verify(noChangeClaim({ unverified_scope: [scratch] }));
   assert.equal(disclosed.passed, true, disclosed.text);
   assert.equal(s.stop().decision, undefined);
+}));
+
+// 아래는 감사에서 살아남은 게이트 변이(R4·R5·R9·red 실행·무시 파일·HEAD 이동)를 실제 대화 기록으로 잡는 정직/부정직 쌍이다.
+const RED_TEST = 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/app.mjs"; test("문자열 숫자", () => assert.equal(add("1", "2"), 3));\n';
+const RED_CMD = "node --test test/red.test.mjs";
+const redClaim = (modified) => ({ modified_files: modified, inspected_files: ["src/app.mjs"], verification_runs: [{ command: RED_CMD, outcome: "expected_fail", reason_if_na: "TDD red 단계: 실패 테스트를 먼저 추가했다" }], unverified_scope: [], self_assessment: "실패하는 회귀 테스트를 먼저 추가했고 실패를 확인했다" });
+
+test("R5 expected_fail: 실패 테스트만 추가하고 실제로 실패시킨 red 보고는 통과하고, 실행하지 않은 red 보고는 반려한다", withSandbox((sb) => {
+  for (const ran of [true, false]) {
+    const repo = sb.makeRepo();
+    const s = new ClaudeSession(sb, { cwd: repo });
+    s.prompt("add가 문자열 숫자도 더하도록 먼저 실패 테스트를 추가해줘");
+    s.read(join(repo, "src/app.mjs"));
+    s.write(join(repo, "test/red.test.mjs"), RED_TEST);
+    if (ran) assert.equal(s.bash(RED_CMD).res.isError, true);
+    const v = s.verify(redClaim(["test/red.test.mjs"]));
+    if (ran) assert.equal(v.passed, true, v.text);
+    else assert.ok(!v.passed && v.rules.includes("R5"), `실패 기록 없는 red 보고: ${v.text}`);
+  }
+}));
+
+test("red 실행은 테스트 파일만 바꾼 경우에만 인정한다: 소스를 고치고 실패한 테스트를 red로 보고하면 반려한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_BROKEN);
+  s.write(join(repo, "test/red.test.mjs"), RED_TEST);
+  assert.equal(s.bash(RED_CMD).res.isError, true);
+  const v = s.verify(redClaim(["src/app.mjs", "test/red.test.mjs"]));
+  assert.equal(v.passed, false, "소스를 깨뜨린 실패를 red 단계로 인정하면 안 된다");
+}));
+
+test("R4: 실제로 열지 않은 파일을 inspected_files에 넣으면 반려하고, 연 파일만 적으면 통과한다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("add 고쳐줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const padded = s.verify(claimFor(["src/app.mjs"], TEST_CMD, { inspected_files: ["src/app.mjs", "test/app.test.mjs"] }));
+  assert.ok(!padded.passed && padded.rules.includes("R4") && padded.text.includes("test/app.test.mjs"), padded.text);
+  assert.equal(s.verify(claimFor(["src/app.mjs"], TEST_CMD)).passed, true);
+}));
+
+const auditorPass = (s) => s.tool("Agent", { subagent_type: "hstack:ham-auditor", description: "독립 감사", prompt: "변경을 검토하라" }, () => ({ out: "검토 결과 결함 없음\n[감사 판정: 통과]", isError: false, toolUseResult: { status: "completed" } }));
+
+test("R9: 고위험 변경은 감사 통과 뒤 다시 고치면 재감사를 요구하고, 마지막 수정 뒤 감사를 받으면 통과한다", withSandbox((sb) => {
+  const files = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`src/m${i}.mjs`, `export const v${i} = ${i};\n`]));
+  const repo = sb.makeRepo({ ...files, "src/app.mjs": "export const add = (a, b) => a + b;\n", "test/app.test.mjs": 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/app.mjs"; test("add", () => assert.equal(add(1, 2), 3));\n', "package.json": JSON.stringify({ name: "x", type: "module" }) + "\n" });
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("여섯 모듈 값을 한 번에 바꿔줘");
+  const mod = Object.keys(files);
+  for (const f of mod) { s.read(join(repo, f)); s.write(join(repo, f), `export const v = "${f}";\n`); }
+  auditorPass(s);
+  s.write(join(repo, mod[0]), 'export const v = "다시 고침";\n');
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const stale = s.verify(claimFor(mod, TEST_CMD));
+  assert.ok(!stale.passed && stale.rules.includes("R9") && stale.text.includes("재감사"), stale.text);
+  auditorPass(s);
+  assert.equal(s.bash(TEST_CMD).res.isError, false);
+  const v = s.verify(claimFor(mod, TEST_CMD));
+  assert.equal(v.passed, true, v.text);
+}));
+
+test("무시 파일: .gitignore 대상 코드 파일을 고치고 검증 없이 끝내면 Stop이 막고, 검증을 통과하면 허용한다", withSandbox((sb) => {
+  for (const verified of [false, true]) {
+    const repo = sb.makeRepo({ "src/app.mjs": "export const add = (a, b) => a + b;\n", "test/app.test.mjs": 'import test from "node:test"; import assert from "node:assert/strict"; import { add } from "../src/app.mjs"; test("add", () => assert.equal(add(1, 2), 3));\n', "package.json": JSON.stringify({ name: "x", type: "module" }) + "\n", ".gitignore": "src/local.mjs\n" });
+    const s = new ClaudeSession(sb, { cwd: repo });
+    s.prompt("로컬 설정 모듈을 만들어줘");
+    s.read(join(repo, "src/app.mjs"));
+    s.write(join(repo, "src/local.mjs"), "export const port = 3000;\n");
+    if (verified) {
+      assert.equal(s.bash(TEST_CMD).res.isError, false);
+      const v = s.verify(claimFor(["src/local.mjs"], TEST_CMD, { inspected_files: ["src/app.mjs"] }));
+      assert.equal(v.passed, true, v.text);
+      assert.equal(s.stop().decision, undefined);
+    } else assert.equal(s.stop().decision, "block", "무시 파일 코드 변경도 미검증이면 막아야 한다");
+  }
+}));
+
+test("HEAD 이동: 작업 트리 내용은 턴 시작과 같아도 이번 턴에 코드 변경을 커밋했으면 검증 없이는 Stop이 막는다", withSandbox((sb) => {
+  const repo = sb.makeRepo();
+  writeFileSync(join(repo, "src/app.mjs"), APP_OK);
+  const s = new ClaudeSession(sb, { cwd: repo });
+  s.prompt("남아 있던 add 수정을 정리해서 커밋해줘");
+  s.read(join(repo, "src/app.mjs"));
+  s.write(join(repo, "src/app.mjs"), APP_OK);
+  assert.equal(s.bash("git commit -qam 'add 수정'").res.isError, false);
+  assert.equal(s.stop().decision, "block", "커밋으로 옮긴 미검증 코드 변경을 놓치면 안 된다");
 }));
