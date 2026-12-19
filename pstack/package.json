@@ -1,0 +1,7 @@
+{
+  "name": "hstack-pstack-core",
+  "version": "0.15.51-hstack.1",
+  "upstreamVersion": "0.15.51",
+  "bundledIn": "hstack",
+  "license": "MIT"
+}

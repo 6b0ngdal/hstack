@@ -1,5 +1,6 @@
 // 계층 3 훅: PreToolUse 게이트 (1회용 MCP 컨텍스트 주입, 기준선/검증 트리 기록, 파괴적 편집 서킷브레이커, 선제 핸드오프)
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   defaultDataDir, isMainModule, normalizeRelPath, openNoFollowRead, readJsonSafe, resolveGitRootFast, resolvePathRealOrMissing, runGit, runHookCli,
@@ -12,7 +13,7 @@ import {
 import { ALL_HSTACK_MCP_TOOLS, HANDOFF_TOOL_NAMES, isExemptDocOrAssetPath, isSquadOffAllowedAction, resolveEffectiveSquadMode, RUN_CHECKS_TOOL_NAMES, squadCliAction, SHELL_TOOL_NAMES, ULW_TOOL_NAMES, WRITE_TOOL_NAMES } from "./governance/constants.mjs";
 import { classifyCommand, isShellWriteCommand, isStrictlyReadOnlyShell, loadProjectConfig, readTurnLedger, shellTouchesOutsideOnly, splitShellSegments, tokenizeShellSegment } from "./governance/fact-ledger.mjs";
 import { detectDestructiveEdit, isSensitivePath } from "./governance/decide-gate.mjs";
-import { saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
+import { readSessionState, saveHandoffSnapshot, updateSessionState } from "./governance/handoff-store.mjs";
 import {
   computeWorktreeFingerprint, ensureTurnBaseline, filterGitIgnoredFiles, recordIgnoredWriteBaseline, recordSessionWrites, recordVerifyTree,
   resolveGitPathsAndHead, resolveGitTopFast,
@@ -652,6 +653,23 @@ function protectedConfigWrite(cmd, base) {
   const seen = new Set();
   shellWriteTargets(cmd, base, seen);
   if ([...seen].some(hitsProtectedConfig)) return true;
+  // --target-dir 옵션으로 .hstack 폴더나 보호 설정 상위 경로를 덮어쓰는 CLI 호출 차단
+  let targetHit = false;
+  walkShellSegments(cmd, base, ({ tokens, idx, curBase, isCd }) => {
+    if (targetHit || isCd || idx >= tokens.length) return;
+    for (let i = idx; i < tokens.length; i++) {
+      let val = "";
+      if (tokens[i] === "--target-dir" && tokens[i + 1]) val = tokens[++i];
+      else if (tokens[i].startsWith("--target-dir=")) val = tokens[i].slice("--target-dir=".length);
+      if (!val) continue;
+      const expanded = val === "~" || val.startsWith("~/") ? join(homedir(), val.slice(2)) : val.replace(/^\$HOME(?=\/|$)/, homedir());
+      const abs = resolve(curBase, expanded).replace(/\\/g, "/");
+      if (hitsProtectedConfig(abs) || /(?:^|\/)\.hstack(?:\/|$)/i.test(abs) || abs === resolve(homedir()).replace(/\\/g, "/") || existsSync(join(abs, ".hstack"))) {
+        targetHit = true;
+      }
+    }
+  });
+  if (targetHit) return true;
   const flat = cmd.replace(/["'\\]/g, "");
   if (seen.size && /\.hstack\b/.test(flat) && /\bconfig\b/.test(flat)) return true;
   // 대상을 풀지 못한 인라인 코드는 hstack 폴더를 언급할 때만 막는다(쪼갠 문자열은 이어 붙여 본다). config.json만으로는 일반 프로젝트 설정과 구별할 수 없다.
@@ -749,7 +767,26 @@ function decidePreToolGate(input, opts, dataDir) {
   if (uiDenied) return uiDenied;
   if (input.host === HOSTS.ANTIGRAVITY && (toolName === "invoke_subagent" || toolName === "define_subagent" || rawName === "invoke_subagent" || rawName === "define_subagent")) {
     const subCfg = loadProjectConfig(input.cwd, null, env);
-    const subRes = guardBuiltinSubagentCall(input, { env, config: subCfg });
+    let sessionRoute = null;
+    if (input.conversationId) {
+      try { sessionRoute = readSessionState(input.conversationId, dataDir)?.agyRouteContext ?? null; } catch {}
+    }
+    const nextPanelSeat = input.conversationId
+      ? () => {
+        let assigned = null;
+        try {
+          updateSessionState(input.conversationId, (prev) => {
+            const cur = Number.isInteger(prev.agyPanelCursor) && prev.agyPanelCursor >= 0 ? prev.agyPanelCursor : 0;
+            assigned = cur;
+            return { ...prev, agyPanelCursor: cur + 1 };
+          }, dataDir);
+        } catch {
+          assigned = null;
+        }
+        return assigned;
+      }
+      : null;
+    const subRes = guardBuiltinSubagentCall(input, { env, config: subCfg, sessionRoute, nextPanelSeat });
     if (subRes) return formatPreToolResponse(subRes, input.host);
   }
   if (ULW_TOOL_NAMES.has(toolName) || ULW_TOOL_NAMES.has(rawName)) {

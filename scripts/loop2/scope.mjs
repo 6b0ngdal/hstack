@@ -19,8 +19,8 @@ export function hashFileSha256(absPath) {
   return buf !== null ? sha256(buf) : null;
 }
 
-const GOVERNANCE_RE = /^package\.json$|^(?:\.claude-plugin\/)?(?:hooks|mcp|plugin)\.json$|^(?:mcp_config|\.claude-plugin\/marketplace)\.json$|^(?:\.claude-plugin\/)?agents\/[^/]+\.md$|^skills\/[^/]+\/SKILL\.md$|^rules\/AGENTS\.md$|^\.hstack\/rules\/[^/]+\.json$|^test\/tiers\.mjs$/;
-const GOVERNANCE_DIRS = ["", ".claude-plugin", "agents", ".claude-plugin/agents", "rules", ".hstack/rules", "test"];
+const GOVERNANCE_RE = /^package\.json$|^(?:\.claude-plugin\/)?(?:hooks|mcp|plugin)\.json$|^(?:mcp_config|\.claude-plugin\/marketplace)\.json$|^(?:\.claude-plugin\/)?agents\/[^/]+\.md$|^skills\/[^/]+\/SKILL\.md$|^rules\/AGENTS\.md$|^\.hstack\/rules\/[^/]+\.json$|^test\/tiers\.mjs$|^pstack\/(?:package|upstream)\.json$|^pstack\/skills\/poteto-mode\/scripts\/check-playbooks\.mjs$/;
+const GOVERNANCE_DIRS = ["", ".claude-plugin", "agents", ".claude-plugin/agents", "rules", ".hstack/rules", "test", "pstack", "pstack/skills/poteto-mode/scripts"];
 
 const isGovernancePath = (rel) => GOVERNANCE_RE.test(String(rel ?? "").replace(/\\/g, "/"));
 
@@ -56,7 +56,9 @@ export function collectAuditableFiles(repoRoot, { includeTests = false, allowSel
       if (e.isSymbolicLink()) continue;
       if (e.isDirectory()) {
         if (IGNORE_DIRS.has(e.name) || e.name.startsWith(".")) continue;
-        walk(join(abs, e.name), relPrefix ? `${relPrefix}/${e.name}` : e.name);
+        const nextRel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+        if (nextRel === "pstack") continue;
+        walk(join(abs, e.name), nextRel);
         continue;
       }
       if (!e.isFile()) continue;

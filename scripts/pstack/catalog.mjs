@@ -1,11 +1,15 @@
 // pstack 91개(스킬 69 + 플레이북 22) 헌법급 설계 의도·이점·관문 사전, 포터블 탐지, 버전·지문 실시간 자동 적응 로더
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   defaultDataDir, ensureDir, hasUnsafePathSymlink, isSymlink, openNoFollowRead, readJsonSafe,
   resolveClaudeConfigDir, resolvePiAgentDir, sha256, writeJsonAtomic,
 } from "../core/io.mjs";
+
+const HSTACK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const BUNDLED_PSTACK_ROOT = join(HSTACK_ROOT, "pstack");
 
 const e = (kind, tier, category, ko, en, pairs = [], avoid = "", agyNote = "", constitution = null) => Object.freeze({
   kind, tier, category,
@@ -427,42 +431,84 @@ function resolveInstalledPluginPaths(baseDir, prefix) {
   return out;
 }
 
+export function isBundledPstackRoot(pstackRoot) {
+  if (!pstackRoot) return false;
+  const abs = resolve(String(pstackRoot));
+  if (abs === BUNDLED_PSTACK_ROOT) return true;
+  return /[\\/]hstack(?:[\\/][^\\/]+)?[\\/]pstack$/.test(abs);
+}
+
+function isIsolatedSandboxEnv(env = process.env) {
+  const explicitBundled = String(env?.HSTACK_BUNDLED_PSTACK ?? "").trim().toLowerCase();
+  if (explicitBundled === "on" || explicitBundled === "1" || explicitBundled === "true") return false;
+  if (explicitBundled === "off" || explicitBundled === "0" || explicitBundled === "false") return true;
+  if (env?.AGY_CONFIG_DIR?.trim() && env?.CLAUDE_CONFIG_DIR?.trim() && env?.PI_CODING_AGENT_DIR?.trim()) return true;
+  const envHome = typeof env?.HOME === "string" && env.HOME.trim() ? resolve(env.HOME.trim()) : "";
+  const osHome = resolve(homedir());
+  if (envHome && envHome !== osHome) return true;
+  return false;
+}
+
 export function discoverPstackRoot(env = process.env, opts = {}) {
   const candidates = [];
   if (typeof opts.pstackRoot === "string" && opts.pstackRoot.trim()) candidates.push(resolve(opts.pstackRoot.trim()));
-  if (typeof env?.PSTACK_PLUGIN_DIR === "string" && env.PSTACK_PLUGIN_DIR.trim()) candidates.push(resolve(env.PSTACK_PLUGIN_DIR.trim()));
+  const envDirRaw = typeof env?.PSTACK_PLUGIN_DIR === "string" ? env.PSTACK_PLUGIN_DIR.trim() : "";
+  if (envDirRaw) {
+    if (/^(?:off|none|0|false)$/i.test(envDirRaw)) return null;
+    candidates.push(resolve(envDirRaw));
+  }
   const home = resolve(env?.HOME?.trim() || homedir());
   const agyDir = resolve(env?.AGY_CONFIG_DIR?.trim() || join(home, ".gemini", "config"));
   const claudeDir = resolveClaudeConfigDir(env);
   const piDir = resolvePiAgentDir(env);
 
-  const agyCands = [join(agyDir, "plugins", "pstack")];
-  const claudeCands = [join(claudeDir, "plugins", "pstack"), ...resolveInstalledPluginPaths(claudeDir, "pstack@")];
-  const piCands = [];
+  const agyBundled = [join(agyDir, "plugins", "hstack", "pstack")];
+  const agyExternal = [join(agyDir, "plugins", "pstack")];
+  const claudeBundled = [
+    ...resolveInstalledPluginPaths(claudeDir, "hstack@").map((p) => join(p, "pstack")),
+    join(claudeDir, "plugins", "hstack", "pstack"),
+  ];
+  const claudeExternal = [
+    join(claudeDir, "plugins", "pstack"),
+    ...resolveInstalledPluginPaths(claudeDir, "pstack@"),
+  ];
   const piSettingsPath = join(piDir, "settings.json");
   const piSettings = !hasUnsafePathSymlink(piSettingsPath) ? readJsonSafe(piSettingsPath, null) : null;
   const piGitBase = join(piDir, "git");
+  const piHstackCands = [];
+  const piExtCands = [];
   for (const pkg of Array.isArray(piSettings?.packages) ? piSettings.packages : []) {
     const src = typeof pkg === "string" ? pkg : (typeof pkg?.source === "string" ? pkg.source : "");
-    if (!/pstack/i.test(src)) continue;
+    if (!/(?:hstack|pstack)/i.test(src)) continue;
+    const isHstackPkg = /hstack/i.test(src);
+    const dstArr = isHstackPkg ? piHstackCands : piExtCands;
     if (src.startsWith("git:")) {
       const cleaned = src.slice(4).replace(/^https?:\/\//i, "").replace(/\.git$/i, "").replace(/[@#].*$/, "");
       if (!cleaned || /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) continue;
       const base = resolve(piGitBase, cleaned);
       if (existsSync(piGitBase) && !hasUnsafePathSymlink(base) && isWithinRealBase(base, piGitBase)) {
-        piCands.push(base, join(base, "plugins", "pstack"));
+        if (isHstackPkg) dstArr.push(join(base, "pstack"));
+        else dstArr.push(base, join(base, "plugins", "pstack"));
       }
     } else {
       const base = isAbsolute(src) ? resolve(src) : resolve(piDir, src);
-      if (!hasUnsafePathSymlink(base)) piCands.push(base, join(base, "plugins", "pstack"));
+      if (!hasUnsafePathSymlink(base)) {
+        if (isHstackPkg) dstArr.push(join(base, "pstack"));
+        else dstArr.push(base, join(base, "plugins", "pstack"));
+      }
     }
   }
 
-  // 호스트별 자기 설치본 최우선 탐색 (Claude에서 Antigravity 경로를 잘못 가리키지 않도록 분리)
+  // 호스트별 hstack 내장본 -> (비격리 시) 저장소 내장 코어 -> 호스트별 외부 pstack 순으로 탐색
+  const bundledFallback = isIsolatedSandboxEnv(env) ? [] : [BUNDLED_PSTACK_ROOT];
   const host = opts.host || env?.HSTACK_HOST || "";
-  if (host === "claude") candidates.push(...claudeCands, ...agyCands, ...piCands);
-  else if (host === "pi") candidates.push(...piCands, ...claudeCands, ...agyCands);
-  else candidates.push(...agyCands, ...claudeCands, ...piCands);
+  if (host === "claude") {
+    candidates.push(...claudeBundled, ...bundledFallback, ...claudeExternal, ...agyBundled, ...agyExternal, ...piHstackCands, ...piExtCands);
+  } else if (host === "pi") {
+    candidates.push(...piHstackCands, ...bundledFallback, ...piExtCands, ...claudeBundled, ...claudeExternal, ...agyBundled, ...agyExternal);
+  } else {
+    candidates.push(...agyBundled, ...bundledFallback, ...agyExternal, ...claudeBundled, ...claudeExternal, ...piHstackCands, ...piExtCands);
+  }
 
   for (const cand of candidates) {
     if (isValidPstackRoot(cand)) return cand;
@@ -641,8 +687,9 @@ export function loadLivePstackCatalog(opts = {}) {
   const env = opts.env ?? process.env;
   const pstackRoot = discoverPstackRoot(env, opts);
   if (!pstackRoot) {
-    return { installed: false, pstackRoot: null, pstackVersion: null, fingerprint: null, entries: {}, addedIds: [], removedIds: [], totalCount: 0, cacheHit: false, versionDrifted: false };
+    return { installed: false, bundled: false, pstackRoot: null, pstackVersion: null, fingerprint: null, entries: {}, addedIds: [], removedIds: [], totalCount: 0, cacheHit: false, versionDrifted: false };
   }
+  const bundled = isBundledPstackRoot(pstackRoot);
   const scan = scanPstackFiles(pstackRoot);
   const cacheDir = resolveCacheDir(opts.dataDir, env);
   const cachePath = resolveCachePath(opts.dataDir, env);
@@ -658,6 +705,7 @@ export function loadLivePstackCatalog(opts = {}) {
     ) {
       return {
         installed: true,
+        bundled,
         ...cached,
         cacheHit: true,
         versionDrifted: cached.addedIds.length > 0 || cached.removedIds.length > 0,
@@ -675,6 +723,7 @@ export function loadLivePstackCatalog(opts = {}) {
   }
   return {
     installed: true,
+    bundled,
     ...built,
     cacheHit: false,
     versionDrifted: built.addedIds.length > 0 || built.removedIds.length > 0,
@@ -685,7 +734,7 @@ export function inspectPstackHealth(opts = {}) {
   const env = opts.env ?? process.env;
   const catalog = loadLivePstackCatalog({ ...opts, forceRefresh: Boolean(opts.forceRefresh) });
   if (!catalog.installed) {
-    return { installed: false, ok: true, summary: "pstack 미설치(자동 스킵 상태)" };
+    return { installed: false, bundled: false, ok: true, summary: "pstack 미설치(자동 스킵 상태)" };
   }
   const home = resolve(env?.HOME?.trim() || homedir());
   const homePlaybooksDir = join(home, ".agents", "playbooks");
@@ -703,6 +752,7 @@ export function inspectPstackHealth(opts = {}) {
   }
   return {
     installed: true,
+    bundled: Boolean(catalog.bundled),
     ok: catalog.addedIds.length === 0 && catalog.removedIds.length === 0 && missingAgentDocs.length === 0,
     pstackRoot: catalog.pstackRoot,
     pstackVersion: catalog.pstackVersion,

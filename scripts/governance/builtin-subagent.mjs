@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { hasUnsafePathSymlink, openNoFollowRead } from "../core/io.mjs";
 import { HOSTS } from "../host/host.mjs";
 import { discoverPstackRoot } from "../pstack/catalog.mjs";
+import { resolveEffectiveAgyModelRouting, selectAgySubagentModelForCall } from "../pstack/agy-models.mjs";
 
 const HSTACK_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const BUILTIN_SUBAGENTS = new Set(["self", "research", "browser", "image-generator"]);
@@ -208,15 +209,53 @@ export function guardBuiltinSubagentCall(input, opts = {}) {
   const typeKey = hasLower && !hasUpper ? "typeName" : "TypeName";
   const otherTypeKey = typeKey === "TypeName" ? "typeName" : "TypeName";
   const promptKey = Object.hasOwn(args, "prompt") && !Object.hasOwn(args, "Prompt") ? "prompt" : "Prompt";
+  const roleKey = Object.hasOwn(args, "role") && !Object.hasOwn(args, "Role") ? "role" : "Role";
+  const hasModelUpper = Object.hasOwn(args, "Model");
+  const hasModelLower = Object.hasOwn(args, "model");
+  const currentModel = hasModelUpper ? args.Model : (hasModelLower ? args.model : undefined);
+  const routingMode = resolveEffectiveAgyModelRouting(opts.config, env);
+
+  const applyModelSelection = (baseObj, resolvedType, rawName) => {
+    const sel = selectAgySubagentModelForCall({
+      rawTypeName: rawName,
+      resolvedType,
+      role: String(baseObj[roleKey] ?? ""),
+      prompt: String(baseObj[promptKey] ?? ""),
+      currentModel,
+      routingMode,
+      sessionRoute: opts.sessionRoute ?? null,
+      nextPanelSeat: opts.nextPanelSeat ?? null,
+      conversationId: input.conversationId || "",
+    });
+    if (sel.action === "set") {
+      const next = { ...baseObj, Model: sel.model };
+      if (Object.hasOwn(next, "model")) delete next.model;
+      return { changed: true, obj: next };
+    }
+    if (sel.action === "strip") {
+      const next = { ...baseObj };
+      delete next.Model;
+      delete next.model;
+      return { changed: true, obj: next };
+    }
+    return { changed: false, obj: baseObj };
+  };
 
   if (BUILTIN_SUBAGENTS.has(typeVal)) {
+    let changed = false;
+    let next = { ...args };
     // 중복 빈 키가 섞여 있으면 제거해 단일 키로 정규화
     if (hasUpper && hasLower) {
-      const cleaned = { ...args, [typeKey]: typeVal };
-      delete cleaned[otherTypeKey];
-      return { decision: "allow", updatedInput: cleaned };
+      next = { ...next, [typeKey]: typeVal };
+      delete next[otherTypeKey];
+      changed = true;
     }
-    return null;
+    const mRes = applyModelSelection(next, typeVal, typeVal);
+    if (mRes.changed) {
+      next = mRes.obj;
+      changed = true;
+    }
+    return changed ? { decision: "allow", updatedInput: next } : null;
   }
 
   const rewrite = buildCoreAgentRewrite(typeVal, {
@@ -237,12 +276,14 @@ export function guardBuiltinSubagentCall(input, opts = {}) {
       lines.push(rewrite.extraNote);
     }
     const header = lines.length ? `${lines.join("\n")}\n\n` : "";
-    const updated = {
+    let updated = {
       ...args,
       [typeKey]: rewrite.type,
       [promptKey]: header + origPrompt,
     };
     delete updated[otherTypeKey];
+    const mRes = applyModelSelection(updated, rewrite.type, typeVal);
+    if (mRes.changed) updated = mRes.obj;
     return {
       decision: "allow",
       updatedInput: updated,

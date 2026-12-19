@@ -9,6 +9,7 @@ import { formatNativeDoctorDriftNotice } from "./governance/native-harness.mjs";
 import { maybeRunThrottledStorageGc } from "./governance/tree-receipt.mjs";
 import { inspectTreeSealStatus } from "./loop2/scope.mjs";
 import { loadLivePstackCatalog } from "./pstack/catalog.mjs";
+import { resolveEffectiveAgyModelRouting } from "./pstack/agy-models.mjs";
 import { resolveEffectivePstackRouterMode } from "./pstack/router.mjs";
 const PI_SESSION_AUTONOMOUS_CONTRACT = "무조작 자율 실행 계약: 고위험 변경은 `ham_agent`(`role: \"ham-auditor\"` 또는 `\"ham-challenger\"`) 또는 `ham_agent`(`role: \"ham-agent\"`)로 검증하고, 변경 없는 봉인 트리는 재감사하지 않는다.";
 export function buildSessionStartText(rawInput, opts = {}) {
@@ -54,8 +55,11 @@ export function buildSessionStartText(rawInput, opts = {}) {
         const drift = cat.versionDrifted
           ? ` — 변경 감지(+${cat.addedIds.length}/-${cat.removedIds.length}건, 자동 적응됨; \`--cli pstack status\`로 동기화 가능)`
           : "";
-        const hostGuardNote = input.host === HOSTS.ANTIGRAVITY ? ", 1배 내장 작업자 보호 활성" : "";
-        parts.push(`[pstack 자동연결 활성] pstack v${cat.pstackVersion} (${cat.totalCount}개${hostGuardNote})${drift}.`);
+        const bundledNote = cat.bundled ? ", 내장 일심동체" : "";
+        const hostGuardNote = input.host === HOSTS.ANTIGRAVITY
+          ? `, 1배 내장 작업자 보호 활성${resolveEffectiveAgyModelRouting(cfg, env) === "gemini4" ? ", Gemini 4 역할별 자동 배차 활성" : ""}`
+          : "";
+        parts.push(`[pstack 자동연결 활성] pstack v${cat.pstackVersion} (${cat.totalCount}개${bundledNote}${hostGuardNote})${drift}.`);
       }
     }
   } catch {}

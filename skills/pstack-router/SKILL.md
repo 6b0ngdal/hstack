@@ -36,8 +36,8 @@ description: pstack의 모든 스킬·플레이북·원칙을 확정된 작업 �
    - 비사소한 작업은 모델이 최종 채택한 **각본 최대 1개 + 보조 실행 도구 최대 2개 + 판단 원칙 최대 3개**의 실제 원문을 호스트 읽기 도구로 읽고, 핵심 관문(재현, 핀 고정, 기준선 측정, 설계 스케치, 실물 검증)을 빠뜨리지 않고 수행한다.
    - 유사 도구가 겹칠 때는 `playbooks/babysit` > `skills/babysit`, `runtime-forensics`(라이브 계측) vs `trace-forensics`(기수집 파일), `perf-issue`(단발) vs `hillclimb`(목표치 반복), `prototype`(방향 탐색) vs `feature`(확정 구현) vs `visual-parity`(픽셀 100% 일치), `arena`(동일 과제 경쟁·접목) vs `swarm`(독립 조각 분할 병렬) 경계를 엄수한다.
 3. **호스트·사용자 규칙 조화(헌법 본질 100% 보존)**:
-   - **Antigravity 1배 내장 작업자 전용**: `hstack`의 `pre-tool-gate.mjs`가 Antigravity에서 `define_subagent`를 차단하고, 실제 에이전트 문서의 도구 권한(`tools`·`commandExecutionPolicy`)을 읽어 쓰기·셸이 필요한 작업자는 `self`, 순수 읽기 작업자는 `research`로 안전 자동 변환한다. 하위 격리 작업자는 직접 `git push`나 PR 오픈을 하지 않고 결과만 부모에게 반환한다.
-   - **호스트별 맞춤 경로·도구명**: Antigravity·Claude Code·Pi 각 호스트의 자기 pstack 설치본과 표준 도구명(`read_file`/`Read`/`read`)을 분리 적용한다.
+   - **Antigravity 1배 내장 작업자 + Gemini 4 역할별 자동 배차**: `hstack`의 `pre-tool-gate.mjs`가 Antigravity에서 `define_subagent`를 차단하고, 실제 에이전트 문서의 도구 권한(`tools`·`commandExecutionPolicy`)을 읽어 쓰기·셸이 필요한 작업자는 `self`, 순수 읽기 작업자는 `research`로 안전 자동 변환한다. `"agyModelRouting": "gemini4"` 활성화 시 역할·난이도에 따라 `Gemini Neon (XHigh)`(심층 버그·사전 반론·독립 감사), `Gemini Carbon (High)`(아키텍처·영향 반경·품질 감사), `Gemini Neon (High)`(풀스택 구현·리팩터링·성능), `Gemini Helium (High)`(고속 탐색·주석 정리) 및 3인 교차 패널(`Carbon High`/`Neon High`/`Neon XHigh`)을 자동 배차한다. 하위 격리 작업자는 직접 `git push`나 PR 오픈을 하지 않고 결과만 부모에게 반환한다.
+   - **일심동체 내장 코어 및 호스트별 맞춤 경로·도구명**: `hstack/pstack/` 내장 일심동체 코어를 우선 사용하고, Antigravity·Claude Code·Pi 각 호스트의 표준 도구명(`read_file`/`Read`/`read`)을 분리 적용한다.
    - **화면·응답·마무리 규칙**: 읽기 전용·계획만·커밋 금지 요청에서는 절대 코드 수정·커밋·푸시를 하지 않으며, 실제 수정 완료 시 현재 호스트·사용자의 커밋 정책을 따른다. Antigravity `update_steps`는 자연스러운 한국어로만 쓰고, 최종 응답에 내부 도구명·원칙명을 불필요하게 노출하지 않는다.
    - **봉인 및 감사 조화**: `.hstack/seal.json` 일치는 "마지막 기록 이후 변경 없음" 사실만 표시하며, 사용자가 요청한 감사나 실제 실행 재현(Red) 결함 탐색을 막지 않는다. `ham-auditor`가 이미 수행한 독립 감사 위에 `thermos`를 중복 기동하지 않는다.
 
@@ -46,8 +46,9 @@ description: pstack의 모든 스킬·플레이북·원칙을 확정된 작업 �
 `pstack`이 새 버전으로 업데이트되어 스킬이나 플레이북이 추가·삭제·수정되면:
 
 1. **런타임 자동 무중단 적응**: `scripts/pstack/catalog.mjs`가 매번 `pstack` 버전과 파일 지문을 자동 비교해 삭제된 항목은 즉시 제외(죽은 경로 차단)하고, 신규 항목은 원문 frontmatter/요약을 파싱해 안전한 `explicit` 기본 등급으로 자동 편입한다. 요청 목표의 기준 각본 파일이 사라졌으면 라우터가 원칙 제안을 유지한 채 `[pstack 각본 누락]` 줄로 사라진 각본과 새로 생긴 각본을 알린다.
-2. **정밀 진단 CLI 실행**:
+2. **원조 최신판 원클릭 흡수 및 정밀 진단 CLI 실행**:
    ```sh
+   node <hstack-plugin>/scripts/mcp/server.mjs --cli pstack pull-upstream --cwd .
    node <hstack-plugin>/scripts/mcp/server.mjs --cli pstack status --cwd .
    node <hstack-plugin>/scripts/mcp/server.mjs --cli pstack sync --cwd .
    ```

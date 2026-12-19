@@ -51,8 +51,9 @@ node test/tiers.mjs fast && node test/tiers.mjs full && node test/tiers.mjs faul
 ## 상시 모드 및 문체 설정 (`.hstack/config.json`)
 
 - `"hamMode": "on"` (기본값): 새 대화 시작(`SessionStart`)과 매 요청에서 `ham-mode` 총감독이 자동으로 켜져 사전 반론(`ham-challenger`), `squad` 5대 모델 분업 또는 단일 직행, 기억 인계(`ham-agent`), 봉인 점검·독립 감사(`ham-auditor`)를 스스로 지휘한다. `"off"` 또는 `HSTACK_HAM_MODE=off`로 끌 수 있다.
-- `"pstackRouter": "on"` (기본값): `pstack`이 설치되어 있으면 매 요청을 6축으로 분해해 각본의 공학적 이점과 필수 관문에 맞춰 최적의 pstack 도구·각본·원칙을 자동 연결하고, pstack 버전 업데이트에도 자동 적응한다. 라우터는 부정절("~하지 말고", "~없이", "don't …")을 먼저 지운 뒤 의도를 판단한다. 편집 동사가 남지 않고 한정 표현이 있을 때만 읽기 전용으로 본다. 스킬은 `/이름`이나 `pstack:이름`으로 부른 것만 명시 요청이며, 백그라운드 작업 완료 보고는 라우팅하지 않는다. `"off"` 또는 `HSTACK_PSTACK_ROUTER=off`로 끌 수 있다.
+- `"pstackRouter": "on"` (기본값): 원조 `cursor/plugins` 최신판(`v0.15.51`)과 `thermos`·7개 git/PR 실전 스킬을 통합한 슬림 내장 코어(`hstack/pstack/`, 총 91개)를 상시 `<skills>` 목록 비대화 없이 품고 매 요청을 6축으로 분해해 자동 연결한다. `node scripts/mcp/server.mjs --cli pstack pull-upstream --cwd .`로 원조 최신 변경분을 자동 흡수하고, `node scripts/setup.mjs setup --absorb-pstack`으로 Antigravity 중복 외부 `pstack` 플러그인을 안전 보관 이동할 수 있다. `"off"` 또는 `HSTACK_PSTACK_ROUTER=off`로 끌 수 있다.
 - `"builtinSubagentGuard": "on"` (기본값): Antigravity에서 4배 과금 커스텀 에이전트(`define_subagent`, 플러그인 에이전트 직접 지정)를 차단하고 1배 표준 과금 기본 내장 작업자(`self`/`research`)와 검증된 지침 파일 경로로 자동 변환한다. `"off"` 또는 `HSTACK_BUILTIN_SUBAGENT_GUARD=off`로 끌 수 있다.
+- `"agyModelRouting": "gemini4"` (기본값, `"inherit"`/`"off"` 또는 `HSTACK_AGY_MODEL_ROUTING=inherit`로 비활성 가능): Antigravity CLI `v1.6+`에서 메인 Orchestrator 아래 보조 작업원을 작업 성격·난이도에 따라 `Gemini Neon (XHigh)`(심층 버그·사전 반론·독립 감사), `Gemini Carbon (High)`(아키텍처·영향 반경·품질 감사), `Gemini Neon (High)`(풀스택 구현·리팩터링·성능), `Gemini Helium (High)`(고속 탐색·주석 정리), 3인 교차 패널(`Carbon High`/`Neon High`/`Neon XHigh`)로 자동 배차한다. 호출자의 명시 Gemini 4 모델 지정과 `browser`/`image-generator` 전용 모델은 그대로 보존한다.
 - `"proseMode": "advisory"` (기본값): 일상 대화 속도를 해치지 않고 `PostInvocation`/Claude `Stop`을 통해 기계 문체·조판 특수기호·직역 어휘·미요청 기술 용어 이탈 시 다음 답변부터 즉시 교정하도록 안내한다.
 - `"proseMode": "strict"` (또는 `HSTACK_PROSE_MODE=strict`, 대화 중 "AI 티 없이 사람이 쓴 것처럼 다듬어 줘" 요청): 코드 완료 검증이 모두 끝난 뒤 결정적 기계 지문이 감지되면 턴당 최대 1회만 국소 재작성을 유도한다.
 - `"proseMode": "off"`: 문체 점검을 비활성화한다.

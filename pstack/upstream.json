@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "repo": "cursor/plugins",
+  "ref": "main",
+  "upstreamVersion": "0.15.51",
+  "version": "0.15.51-hstack.1",
+  "totalCount": 91,
+  "baselineCount": 91,
+  "addedIds": [],
+  "removedIds": [],
+  "excludedSkills": [
+    "make-bot-ui"
+  ],
+  "preservedOverlaySkills": [
+    "babysit",
+    "deslop",
+    "fix-ci",
+    "fix-merge-conflicts",
+    "get-pr-comments",
+    "make-pr-easy-to-review",
+    "what-did-i-get-done"
+  ],
+  "syncedAt": "2026-12-19T00:43:05.697Z"
+}

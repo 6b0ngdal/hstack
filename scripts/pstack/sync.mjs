@@ -4,9 +4,12 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { defaultDataDir, hasUnsafePathSymlink } from "../core/io.mjs";
+import { loadProjectConfig } from "../governance/fact-ledger.mjs";
 import { HOSTS } from "../host/host.mjs";
+import { resolveEffectiveAgyModelRouting } from "./agy-models.mjs";
 import { inspectPstackHealth, loadLivePstackCatalog } from "./catalog.mjs";
 import { routePstackPrompt } from "./router.mjs";
+import { pullUpstreamPstack } from "./upstream-sync.mjs";
 
 export function checkHomePlaybooksCompatibility(pstackRoot, env = process.env) {
   if (!pstackRoot || hasUnsafePathSymlink(pstackRoot)) return { checked: false, ok: true, output: "" };
@@ -47,16 +50,26 @@ export function runCliPstack(argv = [], opts = {}) {
   let dataDir;
   let pstackRoot;
   let prompt = "";
+  let repo = "cursor/plugins";
+  let ref = "main";
+  let sourceDir = "";
+  let seedDir = "";
+  let targetDir = "";
 
   for (let i = 1; i < argv.length; i++) {
     const k = argv[i];
-    if (k === "--refresh") continue;
+    if (k === "--refresh" || k === "--dry-run") continue;
     const v = argv[i + 1];
     if (v === undefined) return { code: 1, json: { ok: false, error: `옵션 값 누락: ${k}` } };
     if (k === "--cwd") cwd = v;
     else if (k === "--data-dir") dataDir = v;
     else if (k === "--pstack-root") pstackRoot = v;
     else if (k === "--prompt") prompt = v;
+    else if (k === "--repo") repo = v;
+    else if (k === "--ref") ref = v;
+    else if (k === "--source-dir") sourceDir = v;
+    else if (k === "--seed-dir") seedDir = v;
+    else if (k === "--target-dir") targetDir = v;
     else return { code: 1, json: { ok: false, error: `알 수 없는 옵션: ${k}` } };
     i++;
   }
@@ -66,11 +79,31 @@ export function runCliPstack(argv = [], opts = {}) {
     hasUnsafePathSymlink(resolve(cwd))
     || hasUnsafePathSymlink(resolvedDataDir)
     || (pstackRoot && hasUnsafePathSymlink(resolve(pstackRoot)))
+    || (sourceDir && hasUnsafePathSymlink(resolve(sourceDir)))
+    || (seedDir && hasUnsafePathSymlink(resolve(seedDir)))
+    || (targetDir && hasUnsafePathSymlink(resolve(targetDir)))
   ) {
     return { code: 1, json: { ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." } };
   }
 
+  const cfg = loadProjectConfig(resolve(cwd), null, env);
+  const agyModelRouting = resolveEffectiveAgyModelRouting(cfg, env);
+
   const refresh = argv.includes("--refresh");
+  if (sub === "pull-upstream") {
+    const res = pullUpstreamPstack({
+      ...(targetDir ? { targetDir: resolve(targetDir) } : {}),
+      sourceDir: sourceDir ? resolve(sourceDir) : "",
+      seedDir: seedDir ? resolve(seedDir) : "",
+      repo,
+      ref,
+      dryRun: argv.includes("--dry-run"),
+      env,
+      dataDir: resolvedDataDir,
+    });
+    return { code: res.ok ? 0 : 1, json: { action: "pull-upstream", ...res } };
+  }
+
   if (sub === "status" || sub === "sync") {
     const health = inspectPstackHealth({ env, dataDir: resolvedDataDir, pstackRoot, forceRefresh: sub === "sync" || refresh });
     const playbooksCheck = health.installed ? checkHomePlaybooksCompatibility(health.pstackRoot, env) : { checked: false, ok: true, output: "" };
@@ -80,6 +113,7 @@ export function runCliPstack(argv = [], opts = {}) {
       json: {
         action: sub,
         ...health,
+        agyModelRouting,
         ok,
         homePlaybooksCheck: playbooksCheck,
       },
@@ -92,6 +126,7 @@ export function runCliPstack(argv = [], opts = {}) {
       prompt,
       cwd: resolve(cwd),
       host: explicitHost,
+      config: cfg,
       env,
       dataDir: resolvedDataDir,
       pstackRoot,
@@ -117,5 +152,5 @@ export function runCliPstack(argv = [], opts = {}) {
     };
   }
 
-  return { code: 1, json: { ok: false, error: `지원하지 않는 pstack 하위 명령: ${sub} (status|sync|route|catalog)` } };
+  return { code: 1, json: { ok: false, error: `지원하지 않는 pstack 하위 명령: ${sub} (status|sync|route|catalog|pull-upstream)` } };
 }

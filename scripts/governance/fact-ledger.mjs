@@ -308,11 +308,16 @@ export function loadProjectConfig(cwd = process.cwd(), knownRoot = null, env = p
   const c = { ...g, ...pc }, nt = Number(c.nativeVerifyTimeoutMs);
   // 비용 잠금: 전역이든 프로젝트든 한쪽이라도 off면 off. 프로젝트 설정은 끄는 방향으로만 작동한다.
   const squadOff = g.squadMode === "off" || pc.squadMode === "off";
+  const agyRoutingRaw = String(c.agyModelRouting ?? "").trim().toLowerCase();
+  const agyModelRouting = ["inherit", "gemini4", "on", "off"].includes(agyRoutingRaw)
+    ? (agyRoutingRaw === "on" ? "gemini4" : (agyRoutingRaw === "off" ? "inherit" : agyRoutingRaw))
+    : DEFAULT_CONFIG.agyModelRouting;
   return {
     ...DEFAULT_CONFIG, ...c,
     auditMode: ["auto", "always", "off"].includes(c.auditMode) ? c.auditMode : DEFAULT_CONFIG.auditMode,
     hamMode: ["on", "off"].includes(c.hamMode) ? c.hamMode : DEFAULT_CONFIG.hamMode,
     squadMode: squadOff ? "off" : DEFAULT_CONFIG.squadMode,
+    agyModelRouting,
     language: typeof c.language === "string" && c.language.trim() ? c.language.trim() : DEFAULT_CONFIG.language,
     proseMode: ["advisory", "strict", "off"].includes(c.proseMode) ? c.proseMode : DEFAULT_CONFIG.proseMode,
     sensitivePaths: Array.isArray(c.sensitivePaths) ? c.sensitivePaths.filter((x) => typeof x === "string" && x.trim()) : [],

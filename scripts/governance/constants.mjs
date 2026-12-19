@@ -3,7 +3,7 @@ import { posix } from "node:path";
 export const DATA_DIR_ENV = "HSTACK_DATA_DIR";
 export const CONFIG_DIR_NAME = ".hstack";
 export const CONFIG_FILE_NAME = "config.json";
-export const DEFAULT_CONFIG = Object.freeze({ auditMode: "auto", hamMode: "on", squadMode: "on", pstackRouter: "on", builtinSubagentGuard: "on", language: "ko", proseMode: "advisory", sensitivePaths: [] });
+export const DEFAULT_CONFIG = Object.freeze({ auditMode: "auto", hamMode: "on", squadMode: "on", pstackRouter: "on", builtinSubagentGuard: "on", agyModelRouting: "gemini4", language: "ko", proseMode: "advisory", sensitivePaths: [] });
 export const MARKERS = Object.freeze({
   PREFLIGHT_VERDICT_PASS: "[사전검토 판정: 진행 가능]",
   PREFLIGHT_VERDICT_CONDITIONAL: "[사전검토 판정: 조건부 진행]",
@@ -24,7 +24,7 @@ export const UI_LABEL_TOOL_NAMES = new Set(["update_steps", "ask_question", "tod
 export const ALL_HSTACK_MCP_TOOLS = new Set([...VERIFICATION_TOOL_NAMES, ...HANDOFF_TOOL_NAMES, ...ULW_TOOL_NAMES]);
 export const DEFAULT_SENSITIVE_PATTERNS = [
   /(^|\/)(auth|oauth|jwt|session|token|crypto|cipher|secret|credential|password|rbac|acl|permission|policy|middleware|guard|gate|sandbox|security|firewall|billing|payment|checkout|wallet|migration|schema)(\/|\.|_|-|$)/i,
-  /(^|\/)(pi\/index|scripts\/(?:pre-tool-gate|stop|core\/io|governance\/(?:builtin-subagent|decide-gate|handoff-store|tree-receipt|fact-ledger|native-harness)|pstack\/(?:catalog|router|sync)|host\/(?:host|pi-transcript)|hooks\/(?:claude|entry|pi(?:-agent)?)|mcp\/server|loop2|ulw)|skills\/(?:loop2|ham-mode|squad|ulw-dag|pstack-router)|(?:\.claude-plugin\/)?agents\/(?:ham|hstack)-(?:auditor|challenger|agent|worker)|\.hstack\/(?:rules|config\.json))(\.|\/|$)/i,
+  /(^|\/)(pi\/index|scripts\/(?:pre-tool-gate|stop|core\/io|governance\/(?:builtin-subagent|decide-gate|handoff-store|tree-receipt|fact-ledger|native-harness)|pstack\/(?:agy-models|catalog|router|sync|upstream-sync)|host\/(?:host|pi-transcript)|hooks\/(?:claude|entry|pi(?:-agent)?)|mcp\/server|loop2|ulw)|skills\/(?:loop2|ham-mode|squad|ulw-dag|pstack-router)|(?:\.claude-plugin\/)?agents\/(?:ham|hstack)-(?:auditor|challenger|agent|worker)|\.hstack\/(?:rules|config\.json))(\.|\/|$)/i,
   /(^|\/)(\.env|Dockerfile|docker-compose|package\.json|hooks\.json|mcp_config\.json|plugin\.json|\.claude-plugin\/(?:hooks|mcp|plugin)\.json)$/i,
 ];
 export const EXEMPT_DOC_ASSET_RE = /^(?:(?:.+\/)?(?:README(?:\.[a-z-]+)?\.md|CHANGELOG\.md|LICENSE)|docs\/.+\.(?:md|txt|svg|png|jpg|jpeg|webp)|\.audit\/.+|test\/fixtures\/.+)$/i;

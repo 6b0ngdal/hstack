@@ -7,6 +7,7 @@ import {
 } from "./governance/constants.mjs";
 import { buildDiscourseBlueprintHint, isExplicitForeignRequest } from "./core/guard.mjs";
 import { findLastUserInputStepIndex, loadProjectConfig, readTurnLedger } from "./governance/fact-ledger.mjs";
+import { updateSessionState } from "./governance/handoff-store.mjs";
 import { readTurnBaseline, replaceTurnBaseline } from "./governance/tree-receipt.mjs";
 import { inspectTreeSealStatus, isAuditOrBugHuntPrompt } from "./loop2/scope.mjs";
 import { runDeclarativeRules } from "./loop2/evaluator.mjs";
@@ -141,6 +142,20 @@ export function handlePreInvocation(rawInput, opts = {}) {
       dataDir,
     });
     if (pstackRoute?.matched && pstackRoute.hint) parts.push(pstackRoute.hint);
+    if (input.host === HOSTS.ANTIGRAVITY && input.conversationId && pstackRoute?.agyModels) {
+      try {
+        updateSessionState(input.conversationId, (prev) => ({
+          ...prev,
+          agyRouteContext: {
+            goal: pstackRoute.axes?.goal ?? "general",
+            primary: pstackRoute.agyModels.primary,
+            panel: pstackRoute.agyModels.panel,
+            updatedStep: input.invocationNum ?? 0,
+          },
+          agyPanelCursor: 0,
+        }), dataDir);
+      } catch {}
+    }
   } catch {}
   return toHost(parts.join("\n"));
 }

@@ -2,6 +2,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { loadLivePstackCatalog } from "./catalog.mjs";
+import { recommendAgySubagentModels, resolveEffectiveAgyModelRouting } from "./agy-models.mjs";
 import { HOSTS } from "../host/host.mjs";
 
 const NON_PSTACK_SLASH_RE = /^\s*\/(?:plan|compact|clear|help|model|models|exit|quit|status|settings|cost|artifact|teamwork|goal|schedule|browser|grill-me|learn|boost|hstack:[a-z0-9-]+|preflight|loop2|handoff|squad|ham-mode)\b/i;
@@ -359,7 +360,7 @@ export function routePstackPrompt({
   dataDir = undefined,
   pstackRoot = undefined,
 } = {}) {
-  const empty = { matched: false, installed: false, hint: "", axes: null, playbook: null, skills: [], principles: [], primaryAdvantage: "", primaryGate: "", versionNotice: "" };
+  const empty = { matched: false, installed: false, bundled: false, hint: "", axes: null, playbook: null, skills: [], principles: [], primaryAdvantage: "", primaryGate: "", versionNotice: "", agyModels: null };
   if (resolveEffectivePstackRouterMode(config, env) === "off") return empty;
   if (isWorker || isSealedCleanAudit) return empty;
   if (typeof invocationNum === "number" && invocationNum >= 1) return empty;
@@ -422,7 +423,7 @@ export function routePstackPrompt({
     : "";
 
   const lines = [
-    `[pstack 후보 제안] 6축(${axes.goal}/${axes.scale}) -> ${parts.join(" | ")} (루트: ${catalog.pstackRoot})${versionNotice}`,
+    `[pstack 후보 제안] 6축(${axes.goal}/${axes.scale}) -> ${parts.join(" | ")} (루트: ${catalog.pstackRoot}${catalog.bundled ? ", hstack 내장" : ""})${versionNotice}`,
   ];
   if (missingPlaybook) {
     const newPlaybooks = catalog.addedIds.filter((id) => id.startsWith("playbooks/"));
@@ -431,11 +432,19 @@ export function routePstackPrompt({
   if (primary?.advantage || keyGate) {
     lines.push(`[참고 이점·핵심 관문] 이점: ${primary?.advantage ?? ""} | 관문: ${keyGate}`);
   }
+  const agyRoutingActive = host === HOSTS.ANTIGRAVITY && resolveEffectiveAgyModelRouting(config, env) === "gemini4";
+  const agyModels = agyRoutingActive
+    ? recommendAgySubagentModels({ axes, playbookId: playbooks[0]?.id ?? "", skillIds: skills.map((s) => s.id) })
+    : null;
+  if (agyModels) {
+    lines.push(`[Gemini 4 보조 모델 배차] ${agyModels.summary} (invoke_subagent 호출 시 역할에 맞춰 Model에 직접 지정; 패널은 시트별로 서로 다른 모델을 배정해 교차 다양성 확보).`);
+  }
   lines.push(`[적용 기준] 1차 후보 제안이며 전체 문맥(부정·제약·뉘앙스)과 맞을 때만 ${hostInfo.readTool}로 원문을 열어 적용하고, 어긋나면 즉시 기각 후 모델이 직접 판단. ${guards.join("; ")}.`);
 
   return {
     matched: true,
     installed: true,
+    bundled: Boolean(catalog.bundled),
     hint: lines.join("\n"),
     axes,
     playbook: playbooks[0] ?? null,
@@ -444,6 +453,7 @@ export function routePstackPrompt({
     primaryAdvantage: primary?.advantage ?? "",
     primaryGate: keyGate,
     versionNotice,
+    agyModels,
     pstackRoot: catalog.pstackRoot,
     pstackVersion: catalog.pstackVersion,
   };

@@ -1,6 +1,6 @@
 // 계층 4 Setup: 3대 호스트(Antigravity, Claude Code, Pi) 조건부 setup / doctor(D0~D14 + --live L1~L7) / uninstall
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,7 @@ import { PI_RESERVED_NAMES } from "./hooks/pi.mjs";
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SYNC_ITEMS = [
   "package.json", "plugin.json", "hooks.json", "mcp_config.json", ".claude-plugin",
-  "pi", "scripts", "rules", "agents", "skills", "assets", "LICENSE", "README.md", "README.ko.md",
+  "pi", "scripts", "rules", "agents", "skills", "pstack", "assets", "LICENSE", "README.md", "README.ko.md",
 ];
 const ALLOWED_TOOLS = new Set([
   "read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "send_message", "update_steps", "ask_question", "schedule",
@@ -265,6 +265,21 @@ function hostSelected(hostsOpt, hostName, detected) {
   return detected;
 }
 
+export function absorbExternalAntigravityPstack(env = process.env) {
+  const cfgDir = agyConfigDir(env);
+  const extDir = join(cfgDir, "plugins", "pstack");
+  const bundledMarker = join(cfgDir, "plugins", "hstack", "pstack", "skills", "poteto-mode", "SKILL.md");
+  if (!existsSync(extDir) || isSymlink(extDir) || hasUnsafePathSymlink(extDir)) return null;
+  if (!existsSync(bundledMarker) || hasUnsafePathSymlink(bundledMarker)) return null;
+  const archiveBase = join(cfgDir, "archived-plugins");
+  if (hasUnsafePathSymlink(archiveBase)) return null;
+  ensureDir(archiveBase, 0o755);
+  let dst = join(archiveBase, "pstack-superseded-by-hstack");
+  if (existsSync(dst)) dst = join(archiveBase, `pstack-superseded-by-hstack-${Date.now()}`);
+  renameSync(extDir, dst);
+  return dst;
+}
+
 export function runSetup(opts = {}) {
   const env = opts.env ?? process.env, srcRoot = resolve(opts.srcRoot ?? PLUGIN_ROOT), agyDst = agyPluginDir(env), dataDir = defaultDataDir(env);
   ensureDir(dataDir, 0o700);
@@ -274,6 +289,9 @@ export function runSetup(opts = {}) {
   const shouldSyncAgy = Boolean(opts.forceAntigravity)
     || (explicitHosts ? explicitHosts.includes("antigravity") : (hosts.antigravity.present || (!hosts.claude.present && !hosts.pi.present)));
   if (shouldSyncAgy && !isSameRealPath(srcRoot, agyDst)) syncDir(srcRoot, agyDst);
+  const absorbedExternalPstack = opts.absorbPstack && shouldSyncAgy
+    ? absorbExternalAntigravityPstack(env)
+    : null;
 
   const claudeSynced = hostSelected(explicitHosts, "claude", hosts.claude.present)
     ? hosts.claude.installs.map((p) => { syncDir(srcRoot, p); return p; })
@@ -323,6 +341,7 @@ export function runSetup(opts = {}) {
     source: srcRoot,
     antigravityDir: agyDst,
     antigravitySynced: shouldSyncAgy,
+    absorbedExternalPstack,
     claudeSynced,
     pi: { present: hosts.pi.present, installed: piInstalled, skipped: piSkipped, source: hosts.pi.source || (piInstalled ? srcRoot : null), error: piError },
     dataDir,
@@ -753,7 +772,7 @@ if (isMainModule(import.meta.url)) {
   }
   let res;
   try {
-    if (sub === "setup") res = runSetup();
+    if (sub === "setup") res = runSetup({ absorbPstack: args.includes("--absorb-pstack") });
     else if (sub === "uninstall") res = runUninstall();
     else if (sub === "doctor") res = runDoctor({ live: args.includes("--live"), ...(requireHosts.length ? { requireHosts } : {}), ...(ci >= 0 && args[ci + 1] ? { cwd: resolve(args[ci + 1]) } : {}) });
     else res = { ok: false, action: sub, error: `지원하지 않는 서브커맨드: ${sub}` };

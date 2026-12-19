@@ -23,7 +23,7 @@ const V011_TESTS = [
 const GUARD_TESTS = [
   "squad-lock-execution.test.mjs", "tool-guard-coverage.test.mjs", "hook-entry-fail-closed.test.mjs",
   "doctor-pi-manifest.test.mjs", "pi-settle-version.test.mjs", "gate-session.test.mjs",
-  "regress-fullstack-audit.test.mjs",
+  "regress-fullstack-audit.test.mjs", "pstack-integrated-and-gemini4.test.mjs",
 ];
 export const TIERS = Object.freeze({
   fast: ["core-and-property.test.mjs", "gate-and-receipt.test.mjs", "native-and-loop2.test.mjs", "ulw-dag.test.mjs", ...REGRESS, ...V011_TESTS, ...GUARD_TESTS],
@@ -37,7 +37,7 @@ export const HOST_ISOLATION_ENV_KEYS = Object.freeze([
   "AGY_PLUGIN_DATA", "HSTACK_DATA_DIR", "HSTACK_HOST", "HSTACK_CONVERSATION_ID",
   "HSTACK_CWD", "HSTACK_TRANSCRIPT_PATH", "HSTACK_LOOP2_DEPTH", "HSTACK_NATIVE_GATE",
   "HSTACK_NATIVE_BIN", "HSTACK_NATIVE_VERIFY_TIMEOUT_MS", "HSTACK_VERIFY_TIMEOUT_MS",
-  "HSTACK_QUOTA_MIN_PCT", "HSTACK_IN_NATIVE_VERIFY", "HSTACK_PROSE_MODE", "HSTACK_HAM_MODE", "HSTACK_SQUAD_MODE", "HSTACK_PSTACK_ROUTER", "HSTACK_BUILTIN_SUBAGENT_GUARD", "PSTACK_PLUGIN_DIR", "HSTACK_GLOBAL_CONFIG",
+  "HSTACK_QUOTA_MIN_PCT", "HSTACK_IN_NATIVE_VERIFY", "HSTACK_PROSE_MODE", "HSTACK_HAM_MODE", "HSTACK_SQUAD_MODE", "HSTACK_PSTACK_ROUTER", "HSTACK_BUILTIN_SUBAGENT_GUARD", "HSTACK_AGY_MODEL_ROUTING", "HSTACK_BUNDLED_PSTACK", "PSTACK_PLUGIN_DIR", "HSTACK_GLOBAL_CONFIG",
   "HSTACK_ULW_WORKER", "HSTACK_ULW_LIBRARY", "HSTACK_ULW_RUN_ID", "HSTACK_ULW_NODE_ID",
   "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
 ]);
@@ -45,6 +45,7 @@ export function scrubHostEnv(targetEnv = process.env) {
   for (const key of HOST_ISOLATION_ENV_KEYS) delete targetEnv[key];
   targetEnv.HSTACK_NATIVE_BIN = NO_NATIVE_BIN;
   targetEnv.HSTACK_NO_DEFAULT_NATIVE_BIN = "1";
+  targetEnv.HSTACK_AGY_MODEL_ROUTING = "inherit";
   return targetEnv;
 }
 // 실제 프로세스는 운영체제 사용자 홈의 전역 설정(~/.hstack/config.json)을 따르고 환경변수로 덮어쓸 수 없다.

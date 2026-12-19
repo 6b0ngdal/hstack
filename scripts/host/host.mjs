@@ -177,6 +177,7 @@ export function translateHostToolNames(text, host = HOSTS.ANTIGRAVITY) {
     return out
       .replaceAll("1배 과금 내장 research(agents/ham-auditor.md 또는 agents/ham-challenger.md 포인터) 또는 self(Workspace: share, agents/ham-agent.md 포인터)", "`Agent`(`ham-auditor` 또는 `ham-challenger`)와 `ham-agent`")
       .replaceAll(", 1배 내장 작업자 보호 활성", "")
+      .replaceAll(", Gemini 4 역할별 자동 배차 활성", "")
       .replace(/\binvoke_subagent\b/g, AGY_TO_CLAUDE_TOOL.invoke_subagent);
   }
   if (host === HOSTS.PI) {

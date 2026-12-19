@@ -21,6 +21,13 @@ function snapFile(dir, id) {
   if (isReservedName(id) || id === "latest" || id === "latest.json" || !/^[a-zA-Z0-9._-]{1,80}$/.test(id)) throw new Error(`잘못된 스냅샷 ID: ${id}`);
   return join(dir, id.endsWith(".json") ? id : `${id}.json`);
 }
+export function readSessionState(cid, dataDir = defaultDataDir()) {
+  if (!cid) return null;
+  const dir = join(resolve(dataDir || defaultDataDir()), "sessions");
+  const file = join(dir, `${sha256(String(cid || "default")).slice(0, 24)}.json`);
+  if (!existsSync(file) || isSymlink(file)) return null;
+  return readJsonSafe(file, null);
+}
 export function updateSessionState(cid, updater, dataDir = defaultDataDir()) {
   if (!cid) return null;
   const { file, lock } = sessionLoc(cid, dataDir);
