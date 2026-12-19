@@ -277,7 +277,21 @@ export function createPiAdapter(opts = {}) {
     const info = sessionInfo(ctx);
     if (isPiSubSession(env)) return undefined;
     if (state.settleBlocks >= 3) return undefined;
-    const stopEv = normalizePiEvent("Stop", event, { ...info, lastAssistantText: event?.lastAssistantText ?? "" });
+    const extractLastAssistant = () => {
+      if (typeof event?.lastAssistantText === "string" && event.lastAssistantText.trim()) return event.lastAssistantText;
+      const msgs = Array.isArray(event?.context?.contextMessages) ? event.context.contextMessages : [];
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m?.role !== "assistant") continue;
+        if (typeof m.content === "string" && m.content.trim()) return m.content;
+        if (Array.isArray(m.content)) {
+          const txt = m.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").trim();
+          if (txt) return txt;
+        }
+      }
+      return "";
+    };
+    const stopEv = normalizePiEvent("Stop", event, { ...info, lastAssistantText: extractLastAssistant() });
     const res = handlers.handleStop(stopEv, { host: HOSTS.PI, dataDir, env });
     if (res?.decision === "block" && res.reason) {
       state.settleBlocks++;

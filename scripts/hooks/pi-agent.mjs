@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runSubprocessAsync, safeParseJson } from "../core/io.mjs";
+import { HOSTS, translateHostToolNames } from "../host/host.mjs";
 import { buildSanitizedRunnerEnv, findBinaryInPath } from "../ulw/runners.mjs";
 
 const DEFAULT_PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -33,7 +34,7 @@ export function loadHamAgentPromptBody(role, pluginRoot = DEFAULT_PLUGIN_ROOT) {
   }
   const filePath = join(resolve(pluginRoot), "agents", `${role}.md`);
   if (!existsSync(filePath)) return "";
-  return stripMarkdownFrontmatter(readFileSync(filePath, "utf8"));
+  return translateHostToolNames(stripMarkdownFrontmatter(readFileSync(filePath, "utf8")), HOSTS.PI);
 }
 
 export function buildHamAgentCommandSpec({

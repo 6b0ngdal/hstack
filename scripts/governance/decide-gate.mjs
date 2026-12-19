@@ -45,15 +45,18 @@ function cmdKeys(cmd) {
   const full = normCmd(cmd);
   if (!full) return [];
   const keys = new Set([full, normCmd(stripLeadingEnv(full))]);
-  for (const s of full.split(/\s*&&\s*/)) {
-    const n = normCmd(s);
-    if (n && !/^cd\s+/i.test(n)) {
-      keys.add(n);
-      keys.add(normCmd(stripLeadingEnv(n)));
+  const parts = full.split(/\s*&&\s*/).map(normCmd).filter(Boolean);
+  const hasCd = parts.some((p) => /^cd\s+/i.test(p));
+  if (!hasCd) {
+    for (const n of parts) {
+      if (classifyCommand(n) === "verification") {
+        keys.add(n);
+        keys.add(normCmd(stripLeadingEnv(n)));
+      }
       if (/(?:^|\s)(?:[A-Za-z0-9_./~-]*\/)?agyfast-rs\s+cli\s+check\b/i.test(n)) {
         for (const m of n.matchAll(/["']([^"']{3,200})["']/g)) {
           const inner = normCmd(m[1]);
-          if (inner) keys.add(inner);
+          if (inner && classifyCommand(inner) === "verification") keys.add(inner);
         }
       }
     }
@@ -69,7 +72,7 @@ export function resolveClaimedPath(file, { root, cwd = null, known = new Set() }
   const cwdRel = normalizeRelPath(resolve(cwd, s), root);
   return known.has(cwdRel) || !known.has(rootRel) ? cwdRel : rootRel;
 }
-export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, carriedUnverifiedWrite = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [], extraRepoWriteStepIndex = -1 } = {}) {
+export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = null, baselineChangedFiles = [], fingerprintUnavailable = false, carriedUnverifiedWrite = false, config = DEFAULT_CONFIG, testInfra = null, cwd = null, foreignFiles = [], extraRepoWriteStepIndex = -1, hasSideWrite = false } = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config ?? {}) }, root = gitLedger?.gitRoot || ledger?.cwd || process.cwd();
   // 검증·감사가 낡았는지는 이 저장소와 기준선에 기록된 다른 저장소에 쓴 것만으로 판단한다(임시 폴더 쓰기는 빼고). 저장소 밖 세션은 모든 쓰기를 센다.
   const lastWrite = gitLedger?.available ? Math.max(ledger?.lastInRepoWriteStepIndex ?? ledger?.lastWriteStepIndex ?? -1, extraRepoWriteStepIndex) : (ledger?.lastWriteStepIndex ?? -1);
@@ -116,8 +119,11 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
       // 주장한 명령마다 가장 마지막 실행을 본다: 통과 기록이 없으면 R5, 마지막 실행이 실패이거나 마지막 수정 이전이면 R6.
       const execs = [...actualVerify.map((p) => ({ ...p, ok: true })), ...actualFail.map((p) => ({ ...p, ok: false }))].sort((a, b) => a.stepIndex - b.stepIndex);
       const claimedPass = [...new Set(runs.filter((r) => r?.outcome === "pass" && String(r.command ?? "").trim()).map((r) => normCmd(r.command)))];
+      const nonVerify = claimedPass.filter((c) => classifyCommand(c) !== "verification");
+      if (nonVerify.length) add("R5", `검증 명령으로 인정되지 않는 명령이 verification_runs에 포함되었습니다: ${nonVerify.slice(0, 4).join(", ")}`);
       const unmatched = [], failedLast = [], stale = [];
       for (const c of claimedPass) {
+        if (nonVerify.includes(c)) continue;
         const mine = execs.filter((p) => matchesVerify(c, p.command)), last = mine[mine.length - 1];
         if (!mine.some((p) => p.ok)) unmatched.push(c);
         else if (!last.ok) failedLast.push(c);
@@ -140,8 +146,9 @@ export function decideVerificationGate({ claim = {}, ledger = null, gitLedger = 
   const risk = classifyRisk({ modifiedFiles: nonExMod, diffStatLines: gitLedger?.diffStatLines ?? 0, customSensitivePatterns: cfg.sensitivePaths, destructiveSignals: ledger?.destructiveSignals ?? [] });
   const needAudit = cfg.auditMode === "always" || (cfg.auditMode !== "off" && (risk.tier === "TIER_0" || risk.tier === "TIER_1"));
   if (needAudit && nonExMod.length && ledger?.available) {
+    const sideStale = hasSideWrite && Number(ledger.lastWritableSubagentReturnStepIndex ?? -1) > Number(ledger.lastAuditStepIndex ?? -1);
     if (ledger.auditVerdict !== "pass") add("R9", `고위험(${risk.tier}: ${risk.reasonLabels.join(", ")}) 변경은 독립 감사관의 '${MARKERS.AUDIT_VERDICT_PASS}' 판정이 필요합니다.`);
-    else if (lastWrite >= 0 && ledger.lastAuditStepIndex >= 0 && ledger.lastAuditStepIndex < lastWrite) add("R9", "마지막 파일 수정 이후 독립 감사관 재감사를 받지 않았습니다.");
+    else if ((lastWrite >= 0 && ledger.lastAuditStepIndex >= 0 && ledger.lastAuditStepIndex < lastWrite) || (ledger.lastAuditStepIndex >= 0 && sideStale)) add("R9", "마지막 파일 수정 이후 독립 감사관 재감사를 받지 않았습니다.");
   }
   const passed = violations.length === 0;
   const verificationMode = hasPass ? "pass" : (hasRed ? "expected_fail" : (hasNa ? "not_applicable" : "none"));

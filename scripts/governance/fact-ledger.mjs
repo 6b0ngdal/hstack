@@ -271,7 +271,8 @@ export function isPendingVerifyCommand(cmd) {
 export function isShellWriteCommand(cmd, kind = classifyCommand(cmd)) {
   const stripped = String(cmd ?? "").replace(SAFE_REDIR_RE, " ").trim(), parts = stripped ? splitShellSegments(stripped) : [];
   if (!stripped || isLoopbackReadOnlyCurl(stripped)) return false;
-  if (parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p))) return false;
+  const hasGitOnlyHazard = parts.some((p) => /[><]|\$\(|`/.test(p) || DANGEROUS_LEADING_ENV_RE.test(p) || GIT_CONFIG_EXEC_RE.test(p));
+  if (!hasGitOnlyHazard && parts.length > 0 && parts.every((p) => /^git(?:\s+-C\s+\S+)*\s+(?:add|commit)\b/i.test(tokenizeShellSegment(p).join(" ") || p))) return false;
   const verifyWrites = kind === "verification" && parts.some((p) => VERIFY_WRITE_RE.test(stripLeadingEnv(tokenizeShellSegment(p).join(" ") || p)));
   return kind === "mutation" || verifyWrites || parts.some(segHazard);
 }
@@ -484,7 +485,7 @@ function emptyLedger(cwd) {
     lastVerifyKey: null, lastPassVerifyKey: null, lastPassPlannerVerifyKey: null, lastFailedVerifyKey: null, lastFailedPlannerVerifyKey: null, lastVerifyIsPostEdit: false,
     lastGateStepIndex: -1, lastGatePassed: false, consecutiveVerifyFailures: 0, consecutiveGateDenials: 0,
     auditVerdict: null, lastAuditStepIndex: -1, preflightVerdict: null, preflightConsecutiveRejects: 0, preflightExhausted: false,
-    turnWorkerCompleted: false, hasPendingAsyncWork: false, lastPendingVerifyLaunchStepIndex: -1, lastSubagentReturnStepIndex: -1, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
+    turnWorkerCompleted: false, hasPendingAsyncWork: false, lastPendingVerifyLaunchStepIndex: -1, lastSubagentReturnStepIndex: -1, lastWritableSubagentReturnStepIndex: -1, hasShellExecution: false, hasToolActivity: false, latestContextTokens: 0, isThrashing: false,
   };
 }
 function tryIncremental(target, cp, cfgHash) {
@@ -669,6 +670,7 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
           if (loaded.host === "antigravity" && tn === "run_command" && ev.status === "RUNNING") {
             const tm = /^Tool is running as a background task with task id:\s*([0-9a-f-]{36}\/task-\d+)\b/m.exec(out);
             if (tm) bgTasks.set(tm[1], { cmd, kind, turnIndex: base.turnIndex, vk: String(ev.stepIndex), pk, stepIndex: ev.stepIndex });
+            if (!isPendingVerifyCommand(cmd)) applyShell(cmd, kind, "running", ev.stepIndex, sk, pk);
           } else if (ev.status !== "RUNNING") {
             const ec = loaded.host === "antigravity" && tn === "run_command" ? (/^Command exited with code (-?\d+)\.$/m.exec(out.split(/\r?\nCommand output:\r?\n/, 1)[0])?.[1] ?? null) : null;
             let ok = loaded.host === "antigravity" && tn === "run_command" ? (!failed && ec === "0") : !failed;
@@ -679,7 +681,9 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
               ok = !hasFailSection && !zeroTests && (Boolean(passedSummary && Number(passedSummary[1]) > 0 && passedSummary[1] === passedSummary[2]) || /\b\[PASS\b/.test(out));
             }
             if (loaded.host !== "antigravity" || tn !== "run_command" || failed || ec !== null) applyShell(cmd, kind, ok ? "pass" : "fail", ev.stepIndex, sk, pk);
-          } else if (ev.monitor) applyShell(cmd, kind, "running", ev.stepIndex, sk, pk);
+          } else if (ev.monitor || !isPendingVerifyCommand(cmd)) {
+            applyShell(cmd, kind, "running", ev.stepIndex, sk, pk);
+          }
         }
       } else if (VERIFICATION_TOOL_NAMES.has(tn)) {
         base.lastGateStepIndex = ev.stepIndex;
@@ -688,7 +692,11 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
       } else if (SUBAGENT_TOOL_NAMES.has(tn) && ev.status !== "RUNNING") {
         const cm = !failed && out.includes("Created the following subagent") ? /"conversationId"\s*:\s*"([^"]+)"/.exec(out) : null;
         if (cm) { subLaunches.set(cm[1], { role: meta?.subagentRole, turnIndex: base.turnIndex, stepIndex: ev.stepIndex }); pendingSubs.add(cm[1]); }
-        else { applySub(meta?.subagentRole, out, failed, ev.stepIndex); base.lastSubagentReturnStepIndex = ev.stepIndex; }
+        else {
+          applySub(meta?.subagentRole, out, failed, ev.stepIndex);
+          base.lastSubagentReturnStepIndex = ev.stepIndex;
+          if (meta?.subagentRole !== "auditor" && meta?.subagentRole !== "challenger") base.lastWritableSubagentReturnStepIndex = ev.stepIndex;
+        }
       }
     } else if (ev.type === "BG_TASK_RESULT") {
       const t = bgTasks.get(ev.taskId);
@@ -700,7 +708,11 @@ export function readTurnLedger(transcriptPath, cwd = process.cwd(), opts = {}) {
     } else if (ev.type === "SUBAGENT_MESSAGE") {
       pendingSubs.delete(ev.senderId);
       const l = subLaunches.get(ev.senderId);
-      if (l && l.turnIndex === base.turnIndex) { applySub(l.role, ev.content, false, ev.stepIndex); base.lastSubagentReturnStepIndex = ev.stepIndex; }
+      if (l && l.turnIndex === base.turnIndex) {
+        applySub(l.role, ev.content, false, ev.stepIndex);
+        base.lastSubagentReturnStepIndex = ev.stepIndex;
+        if (l.role !== "auditor" && l.role !== "challenger") base.lastWritableSubagentReturnStepIndex = ev.stepIndex;
+      }
     }
   }
   const mod = new Set(), ins = new Set(), sigs = new Set();

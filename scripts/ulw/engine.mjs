@@ -1259,15 +1259,34 @@ export async function runUlwGraph({
     }
   }
 
+  const prevCompletedIds = Object.values(normalizedExisting?.nodes ?? {})
+    .filter((n) => n?.status === "merged" || n?.status === "accepted")
+    .map((n) => n.id);
+  const allPrevPreserved = Boolean(normalizedExisting?.acceptedTip) && prevCompletedIds.every((id) => preserveSet.has(id));
+  const mergeStartSha = allPrevPreserved ? normalizedExisting.acceptedTip : baseSha;
   const mergeQueue = new SingleMergeQueue({
     repoRoot: absRepo,
     runId,
-    baseSha: normalizedExisting?.acceptedTip || baseSha,
+    baseSha: mergeStartSha,
     dataDir,
     integrationVerifyCmd,
     env,
   });
   await mergeQueue.initializeRef();
+  if (!allPrevPreserved) {
+    // 삭제·변경된 이전 노드의 커밋을 배제한 원래 baseSha 위에서 보존된 완료 노드의 sealedCommit만 재적용
+    for (const n of graphNodes) {
+      const st = nodeStates[n.id];
+      if (!st?.reusedFromCache) continue;
+      if (st.sealedCommit) {
+        const pRes = await runGitIsolated(absRepo, ["rev-parse", `${st.sealedCommit}^`], { env });
+        const nodeBaseSha = pRes.ok ? pRes.stdout.trim() : baseSha;
+        const re = await mergeQueue.integrateNode({ nodeId: n.id, nodeBaseSha, nodeCommit: st.sealedCommit, changedFiles: st.changedFiles ?? [] });
+        if (re?.ok) continue;
+      }
+      nodeStates[n.id] = createInitialNodeState(n);
+    }
+  }
 
   const engineMeta = { pid: process.pid, startTicks: readProcessStartTicks(process.pid) };
   const state = {
@@ -1912,7 +1931,7 @@ export async function runUlwGraph({
             const nextAssign = escalateAssignment(st.assignment, {
               availableRunners: plan.availableRunners,
               quotaStatus,
-              confidentialMode,
+              confidentialMode: node.confidentialMode ?? confidentialMode,
               estimatedContextTokens: node.estimatedContextTokens ?? estimatedContextTokens,
               prompt: node.prompt || goal,
             });
@@ -2094,7 +2113,8 @@ export async function runUlwGraph({
         const critRound = state.criteriaResults.length;
         const critWt = await provisionReviewWorktree(absRepo, runId, mergeQueue.acceptedTip, `c${critRound + 1}`, { env });
         try {
-          const cmdResults = await runCriteriaChecks({ criteria: normCriteria, worktree: critWt.path, env });
+          const effectiveConfidential = confidentialMode || graphNodes.some((n) => n?.confidentialMode === true);
+          const cmdResults = await runCriteriaChecks({ criteria: normCriteria, worktree: critWt.path, env, signal: effectiveSignal });
           const needsModelCheck = normCriteria.some((c) => !c.check);
           let parsedResults = normCriteria.map((c) => ({ id: c.id, text: c.text, status: "unchecked", evidence: null, missingWork: "" }));
           if (needsModelCheck) {
@@ -2117,7 +2137,7 @@ export async function runUlwGraph({
                 : (Array.isArray(raw?.results) ? raw.results : parseCriteriaOutput(JSON.stringify(raw ?? {}), normCriteria));
             } else if (customExecutor === null) {
               const producers = Object.values(nodeStates).filter((n) => (n.changedFiles?.length ?? 0) > 0).map((n) => n.assignment);
-              const revPick = selectCrossFamilyReviewers(producers, { availableRunners: plan.availableRunners, quotaStatus, confidentialMode });
+              const revPick = selectCrossFamilyReviewers(producers, { availableRunners: plan.availableRunners, quotaStatus, confidentialMode: effectiveConfidential });
               const r = await runExternalWorker({
                 runner: revPick.deep.runner,
                 model: revPick.deep.model,
@@ -2131,6 +2151,7 @@ export async function runUlwGraph({
                 env,
               });
               if (r.ok) parsedResults = parseCriteriaOutput(r.output || "", normCriteria);
+              else parsedResults = normCriteria.map((c) => ({ id: c.id, text: c.text, status: c.check ? "unchecked" : "unmet", evidence: null, missingWork: r.error || "기준 점검 워커 실행 실패" }));
             }
           }
           const verifyCitation = (ev) => {
@@ -2254,6 +2275,7 @@ export async function runUlwGraph({
             truncatedFiles: rInput.files.filter((f) => f.truncated).length,
           });
 
+          const effectiveReviewConf = confidentialMode || graphNodes.some((n) => n?.confidentialMode === true);
           crossReview = await runCrossFamilyReviewGate({
             repoRoot: absRepo,
             runId,
@@ -2262,7 +2284,7 @@ export async function runUlwGraph({
             changedFiles: allChangedFiles,
             availableRunners: plan.availableRunners,
             quotaStatus,
-            confidentialMode,
+            confidentialMode: effectiveReviewConf,
             env,
             reviewExecutor,
             reviewWorktree: reviewWt.path,
@@ -2332,6 +2354,7 @@ export async function runUlwGraph({
           writeScope: st.writeScope,
           changedFiles: st.changedFiles,
           assignment: st.assignment,
+          confidentialMode: byId.get(st.id)?.confidentialMode === true,
         }));
         const repairNodes = planReviewRepairs({
           verifiedFindings,
@@ -2519,7 +2542,7 @@ export async function retryUlwRun({
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  const retryRunDir = runPaths(dataDir, computeWorkspaceKey(absRepo), runId).dir;
+  const retryRunDir = runStorePaths(absRepo, runId, dataDir).dir;
   if (prevRaw.status === "running" && readLiveness(retryRunDir).state === "alive") {
     return { ok: false, code: "ERR_RUN_STILL_ACTIVE", error: "실행 중인 작업은 정착 후 retry할 수 있습니다." };
   }
@@ -2580,7 +2603,7 @@ export async function amendUlwRun({
   const absRepo = resolveGitRootFast(repoRoot) || resolve(repoRoot);
   const prevRaw = loadUlwRunState({ repoRoot: absRepo, runId, dataDir });
   if (!prevRaw) return { ok: false, code: "ERR_RUN_NOT_FOUND", error: `실행 기록을 찾을 수 없습니다: ${runId}` };
-  const amendRunDir = runPaths(dataDir, computeWorkspaceKey(absRepo), runId).dir;
+  const amendRunDir = runStorePaths(absRepo, runId, dataDir).dir;
   if (prevRaw.status === "running" && readLiveness(amendRunDir).state === "alive") {
     return { ok: false, code: "ERR_AMEND_RUNNING_NODE", error: "실행 중인 작업은 정착 후 amend할 수 있습니다." };
   }
@@ -2721,7 +2744,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
   };
   let cwd = process.cwd(), dataDir = defaultDataDir(), runId = "", specArg = "", name = "", scope = "project", suffix;
   let detach = false, noLand = false, noReview = false, noQuota = false, untilDone = false, restart = false;
-  let timeoutMs = null, sinceSeq = 0, limit = 100, text = "", nodeId = null, reason = "";
+  let timeoutMs = null, sinceSeq = 0, limit = 100, text = "", nodeId = null, reason = "", cliNodes = null;
   const vars = {};
   const sub2 = sub === "library" ? (argv[1] || "list") : null;
   const startIdx = sub === "library" ? 2 : 1;
@@ -2747,6 +2770,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
     else if (k === "--limit") limit = Number(v) || 100;
     else if (k === "--text") text = v;
     else if (k === "--node-id") nodeId = v;
+    else if (k === "--nodes") cliNodes = v.split(",").map((s) => s.trim()).filter(Boolean);
     else if (k === "--reason") reason = v;
     else if (k === "--var") {
       const eq = v.indexOf("=");
@@ -2838,7 +2862,7 @@ export async function runCliUlw(argv = [], { silent = false, env = process.env }
       const res = await retryUlwRun({
         repoRoot: root,
         runId,
-        nodeIds: spec?.nodeIds ?? null,
+        nodeIds: cliNodes ?? spec?.nodeIds ?? null,
         promptPatch: spec?.promptPatch ?? null,
         dataDir: dDir,
         autoLand: !noLand,

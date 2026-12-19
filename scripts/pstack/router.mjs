@@ -22,7 +22,8 @@ const KO_NEG_FUSED_RE = /(?:지|지는|지도|진)(?:말고|마|마라|마요|�
 const KO_NEG_AUX_RE = /^(?:말고|말구|마|마라|마요|마세요|말아|말아줘|말아요|말라|말자|않고)[.,!?~]*$/;
 const KO_NEG_VERB_RE = /(?:지|지는|지도|진)$/;
 const KO_NEG_MARKER_RE = /(?:말고|없이|금지)[.,!?~]*$/;
-const KO_CLAUSE_STOP_RE = /(?:고|서|면|며|니|데|게|요|다|자|라|줘|해|봐|어|아|여|쳐|워|져|려|켜|꿔|겠|함|됨|니까|는데|은데|지만|도록)$/;
+const KO_CLAUSE_STOP_RE = /(?:고|서|면|며|니|데|게|요|다|자|라|줘|해|봐|어|아|여|쳐|워|져|려|켜|꿔|겠|함|됨|니까|는데|은데|지만|도록|는지|은지|던지|건지|한지|할지)$/;
+const KO_NEG_SCAN_STOP_WORD_RE = /^(?:왜|어떻게|언제|어디서|무엇을|뭐가|뒤|후|전|때)(?:에|에는|는|가)?$/;
 const KO_NOUN_NOT_STOP_RE = /(?:화면|전면|측면|표면|장면|평면|단면|창고|광고|재고|문서|순서|보고서)$/;
 const NEG_FUNCTION_WORD_RE = /^(?:말고|말구|마|마라|마요|마세요|말아|말아줘|말아요|말라|말자|않고|없이|금지|하지|하진|하지는|하지도|do|don't|dont|not|never|without|no|need|to|avoid)$/i;
 const EDIT_STEM_RE = /(?:고치|고쳐|수정|건드리|건들|손대|바꾸|바꿔|변경|구현|만들|추가|편집|작성|리팩|지우|삭제|\bedit|\bmodify|\bchange|\btouch|\bfix|\bimplement|\bwrite|\brewrite|\brefactor|\balter)/i;
@@ -87,7 +88,7 @@ export function maskNegatedClauses(text) {
       else if (KO_NEG_AUX_RE.test(words[i]) && i > 0 && KO_NEG_VERB_RE.test(words[i - 1])) start = i - 1;
       else if (KO_NEG_MARKER_RE.test(words[i])) start = i;
       if (start < 0) continue;
-      for (let j = start - 1, n = 0; j >= 0 && n < 3 && !drop[j] && (KO_NOUN_NOT_STOP_RE.test(words[j]) || !KO_CLAUSE_STOP_RE.test(words[j])); j--, n++) start = j;
+      for (let j = start - 1, n = 0; j >= 0 && n < 3 && !drop[j] && !(n > 0 && words[j].startsWith("/")) && !KO_NEG_SCAN_STOP_WORD_RE.test(words[j]) && (KO_NOUN_NOT_STOP_RE.test(words[j]) || !KO_CLAUSE_STOP_RE.test(words[j])); j--, n++) start = j;
       for (let k = start; k <= i; k++) drop[k] = true;
       negated.push(words.slice(start, i + 1).join(" "));
     }
@@ -198,15 +199,15 @@ export function decomposePromptAxes(prompt, cwd = "") {
   } else if (!readOnlyRequested && /(?:만들|구현|추가(?:해|하|할|하고|해줘)|넣어|연동|개발|설계(?:해|하|부터)|구조부터|잡아\s*줘|도입|implement|add\s+a?\s*feature|build|architect)/i.test(text)) {
     goal = "feature";
     behaviorChange = "add";
-    if (/(?:설계|구조|아키텍처|모듈|경계|여러\s*파일|잡아\s*줘)/i.test(text)) uncertainties.push("design");
+    if (/(?:설계|구조|아키텍처|모듈|경계|여러\s*파일|잡아\s*줘|백엔드|backend|풀스택|fullstack|api\s*설계|데이터베이스|스키마|마이그레이션|동시성|인증\s*흐름)/i.test(text)) uncertainties.push("design");
   }
 
   if (REPEATED_FAIL_RE.test(text)) uncertainties.push("repeated_fail");
-  if (/(?:화면|ui|버튼|레이아웃|스크린샷|픽셀|모바일|브라우저)/i.test(text) && !surfaces.includes("ui")) surfaces.push("ui");
+  if (/(?:화면|ui|버튼|레이아웃|스크린샷|픽셀|모바일|브라우저|프런트엔드|프론트엔드|frontend|컴포넌트|반응형|디자인\s*시스템|모달|대시보드|애니메이션|접근성|css|tailwind)/i.test(text) && !surfaces.includes("ui")) surfaces.push("ui");
   if (TS_HINT_RE.test(text) || ((goal === "feature" || goal === "bug_fix" || goal === "refactoring" || goal === "visual_parity") && hasWorkspaceTsFiles(cwd))) surfaces.push("ts");
   if (!readOnlyRequested && /(?:(?:readme|문서|가이드|rfc|커밋\s*메시지|pr\s*본문)[^\n]{0,12}(?:작성|써\s*줘|다듬|고쳐|업데이트))/i.test(text)) surfaces.push("doc");
   if (/(?:tla\+|lean\s*4|불변식\s*증명|모델\s*체킹)/i.test(text)) surfaces.push("formal");
-  if (/(?:대규모|전면|여러\s*파일|전체|아키텍처|마이그레이션)/i.test(text)) scale = "large";
+  if (/(?:대규모|전면|여러\s*파일|전체|아키텍처|마이그레이션|풀스택|fullstack)/i.test(text)) scale = "large";
 
   // 설명·검토형 목표라도 부정절 밖에 편집 동사가 남으면("영향 범위 확인하고 바꿔줘") 수정 요청
   if (editRequested && (delivery === "answer" || delivery === "plan")) delivery = "modify";

@@ -1,7 +1,7 @@
 // loop2 스코프 선정 및 Tree-Hash Epoch Seal(.hstack/seal.json)
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
-import { hasUnsafePathSymlink, isSymlink, openNoFollowRead, readJsonSafe, resolveGitRootFast, sha256, writeJsonAtomic } from "../core/io.mjs";
+import { hasUnsafePathSymlink, isSymlink, openNoFollowReadBytes, readJsonSafe, resolveGitRootFast, sha256, writeJsonAtomic } from "../core/io.mjs";
 import { isExemptDocOrAssetPath } from "../governance/constants.mjs";
 
 const CODE_EXTS = new Set([".mjs", ".js", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".rs", ".sh"]);
@@ -15,7 +15,7 @@ export const isTestFilePath = (rel) => TEST_FILE_RE.test(String(rel ?? "").repla
 export const sealFilePath = (repoRoot) => join(resolve(repoRoot), SEAL_REL);
 
 export function hashFileSha256(absPath) {
-  const buf = openNoFollowRead(absPath, 2 * 1024 * 1024);
+  const buf = openNoFollowReadBytes(absPath, 16 * 1024 * 1024);
   return buf !== null ? sha256(buf) : null;
 }
 
@@ -156,7 +156,7 @@ export function writeTreeSeal(repoRoot, { allowSelfEdit = true, verifyCmd = "", 
       if (!cleanRel || cleanRel === SEAL_REL) continue;
       const h = hashFileSha256(join(sourceRoot ? resolve(sourceRoot) : root, cleanRel));
       if (h) files[cleanRel] = h;
-      else if (!existsSync(join(root, cleanRel))) delete files[cleanRel];
+      else delete files[cleanRel];
     }
   } else {
     const existing = loadTreeSeal(root);

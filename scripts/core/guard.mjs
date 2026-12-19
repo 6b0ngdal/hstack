@@ -8,19 +8,31 @@ const FOREIGN_POS_RE = /(?:영어(?:로)?\s*(?:답변|대답|작성|번역|써|�
 const FOREIGN_NEG_RE = /(?:영어(?:로)?\s*(?:답변|대답|작성|쓰|말하|출력)?\s*(?:하지\s*마|말고|금지|안\s*돼)|(?:don't|do not|never)\s+(?:reply|respond|write|answer)\s+in\s+english|영어(?:로)?\s*(?:된|출력(?:되는|된)|표시(?:되는|된)|작성(?:되는|된))\s*(?:에러|로그|문서|오류|버그|메시지)|['"][^'"]*(?:reply|respond|answer|write)\s+in\s+english[^'"]*['"]|(?:영어\s*대신\s*)?한국어로만\s*(?:답변|대답|작성|설명|응답|말해|써))/i;
 const TITLE_CASE_UI_RE = /^(?:auth|token|validation|check|status|test|tests|code|file|files|config|setup|server|client|update|review|audit|branch|commit|build|deploy|error|bug|fix|plan|step|task|mode|gate|hook|system|module|run|verify|inspect|read|write|edit|create|delete|remove|sync|validate|directory|analysis|search|execution|package|unit|git|web|command|query|tool|summary|researcher|debugger|agent|worker|refactor|lint|format|diff|log|logs|state|info|data|report|scan|probe|list|fetch|sync|cleanup|install|upgrade)$/i;
 
+function stepFenceState(fence, trimmedLine) {
+  if (!fence) {
+    const m = /^(`{3,}|~{3,})/.exec(trimmedLine);
+    return m ? { toggled: true, opened: true, next: { ch: m[1][0], len: m[1].length } } : { toggled: false, opened: false, next: null };
+  }
+  const closeRe = fence.ch === "`" ? /^(`{3,})\s*$/ : /^(~{3,})\s*$/;
+  const cm = closeRe.exec(trimmedLine);
+  if (cm && cm[1].length >= fence.len) return { toggled: true, opened: false, next: null };
+  return { toggled: false, opened: false, next: fence };
+}
 export function stripNonProse(raw, { field = "content" } = {}) {
   if (typeof raw !== "string" || !raw) return "";
   let text = field === "thinking" ? raw.replace(/^(?:I(?:'m| am) thinking through how to approach this\.?\s*)/i, "") : raw;
   text = text.replace(/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/gi, " ");
   const kept = [];
-  let inFence = false;
+  let fence = null;
   for (const line of text.split(/\r?\n/)) {
     const t = line.trim();
-    if (/^(?:`{3,}|~{3,})/.test(t)) { inFence = !inFence; continue; }
-    if (!inFence && t && !t.startsWith(">")) kept.push(line);
+    const st = stepFenceState(fence, t);
+    fence = st.next;
+    if (st.toggled) continue;
+    if (!fence && t && !t.startsWith(">")) kept.push(line);
   }
   let out = kept.join("\n")
-    .replace(/`[^`\n]{1,300}`|\[[^\[\]\n]{1,300}\]\([^()\s]{1,500}\)|\bhttps?:\/\/\S+|(?:^|\s)(?:\/[\w.-]+){2,}|\b[A-Za-z_]\w*\.[A-Za-z0-9_./-]+\b|\b[a-z]+(?:_[a-z0-9]+)+\b|(?:^|\s)--?[a-z0-9-]+/gi, " ")
+    .replace(/(`+)[^`\n]{1,300}\1|\[[^\[\]\n]{1,300}\]\([^()\s]{1,500}\)|\bhttps?:\/\/\S+|(?:^|\s)(?:\/[\w.-]+){2,}|\b[A-Za-z_]\w*\.[A-Za-z0-9_./-]+\b|\b[a-z]+(?:_[a-z0-9]+)+\b|(?:^|\s)--?[a-z0-9-]+/gi, " ")
     .replace(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g, " ")
     .replace(/\bv?\d+(?:\.\d+)+(?:-[A-Za-z0-9.-]+)?\b|\b0[xob][0-9a-f]+\b|\b\d+(?:\.\d+)?(?:ms|ns|us|s|m|h|d|kb|mb|gb|tb|k|b|px|rem|em|vh|vw|fps|hz)\b/gi, " ")
     .replace(/\b[A-Z][A-Z0-9_]{1,24}\b/g, " ")
@@ -112,7 +124,7 @@ const CALLCENTER_CLOSE_RE = /(?:도움이\s*되셨기를\s*바랍니다|추가�
 const NEG_CONTRAST_RE = /(?:단순히\s+[^\n.!?]{1,40}(?:이|가)\s*아니라|그저\s+[^\n.!?]{1,35}에\s*그치지\s*않고|단순한\s+[^\n.!?]{1,30}(?:을|를)\s*넘어)/;
 const HARD_JARGON_RE = /(?:\bSHA-?256\b|\bTOCTOU\b|\bJSON-RPC\b|\bstdio\b|\bRed-Green\b|\bAST\b|\bexit\s+code\b|경쟁\s*조건|데드락|리팩터링|폴백|서브프로세스|오라클|뮤텍스|심링크|직렬화|역직렬화|회귀\s*테스트|퍼저|퍼징|불변식|멱등성|서킷브레이커|워크트리|종료\s*코드|페이로드|스키마)/i;
 const HARD_JARGON_GLOBAL_RE = new RegExp(HARD_JARGON_RE.source, "gi");
-const INLINE_CMD_RE = /`(?:git\s+(?:add|commit|push|status|diff|checkout|reset)|node\s+(?:--test|test\/|scripts\/)|(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build)|(?:pytest|cargo|go\s+test|docker(?:\s+compose)?)\s+|bash\s+|curl\s+)[^`\n]{0,120}`/i;
+const INLINE_CMD_RE = /(`+)(?:git\s+(?:add|commit|push|status|diff|checkout|reset)|node\s+(?:--test|test\/|scripts\/)|(?:npm|pnpm|yarn|bun)\s+(?:run|test|install|build)|(?:pytest|cargo|go\s+test|docker(?:\s+compose)?)\s+|bash\s+|curl\s+)[^`\n]{0,120}\1/i;
 const BOLD_COLON_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+\*\*[^*\n]{1,40}:\*\*/;
 const STOCK_FORMULA_RE = /(?:시사하는\s*바가\s*큽니다|매우\s*중요한\s*의미를\s*지닙니다|주목할\s*필요가\s*있습니다|결론적으로\s*말씀드리면|요약하자면\s*다음과\s*같습니다)/;
 const SEVERE_TRANSLATIONESE_RE = /(?:되어지다|되어집니다|되어진\b|에\s*있어서(?:의)?|에\s*의해(?:서)?\s*(?:생성|처리|결정|수행|작성|발생)|라는\s*사실은\s+[^\n.!?]{1,30}(?:을|를)\s*시사)/;
@@ -148,14 +160,16 @@ export function resolveEffectiveProseMode(cfg = {}, prompt = "", env = process.e
 }
 function extractProseRegions(text) {
   const proseLines = [];
-  let inFence = false, codeBlockCount = 0;
+  let fence = null, codeBlockCount = 0;
   for (const line of text.split(/\r?\n/)) {
     const t = line.trim();
-    if (/^(?:`{3,}|~{3,})/.test(t)) {
-      if (!inFence) { inFence = true; codeBlockCount++; } else inFence = false;
+    const st = stepFenceState(fence, t);
+    fence = st.next;
+    if (st.toggled) {
+      if (st.opened) codeBlockCount++;
       continue;
     }
-    if (inFence || !t || t.startsWith(">") || /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(t)) continue;
+    if (fence || !t || t.startsWith(">") || /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/.test(t)) continue;
     proseLines.push(line);
   }
   return { proseText: proseLines.join("\n"), proseLines, codeBlockCount };
@@ -173,7 +187,7 @@ export function analyzeHumanProse(rawText, { prompt = "", allowTechnical = false
   const copyAllowed = Boolean(allowCopyBlock || isExplicitCopyablePromptRequest(prompt));
   const { proseText, proseLines, codeBlockCount } = extractProseRegions(cleanedRaw);
   const proseNoLinks = proseText.replace(/\[([^\[\]\n]{1,300})\]\([^()\s]{1,500}\)/g, "$1").replace(/\bhttps?:\/\/\S+/gi, "");
-  const proseNoCode = proseNoLinks.replace(/`[^`\n]{1,200}`/g, " ");
+  const proseNoCode = proseNoLinks.replace(/(`+)[^`\n]{1,300}\1/g, " ");
   const findings = [];
   const add = (id, severity, weight, label, sample = "") => findings.push({ id, severity, weight, label, sample: String(sample).trim().slice(0, 40) });
 
@@ -318,14 +332,16 @@ export function analyzeDiscourseStructure(rawText, { prompt = "" } = {}) {
   const disc = classifyDiscourseIntent(prompt);
   const tacit = analyzeTacitKoreanPrompt(prompt);
   const techAllowed = isExplicitTechnicalRequest(prompt);
-  let inFence = false, hasTable = false, hasList = false;
+  let fence = null, hasTable = false, hasList = false;
   const blocks = [];
   let cur = [];
   const flush = () => { if (cur.length) { blocks.push(cur); cur = []; } };
   for (const line of clipped.split(/\r?\n/)) {
     const t = line.trim();
-    if (/^(?:`{3,}|~{3,})/.test(t)) { inFence = !inFence; flush(); continue; }
-    if (inFence) continue;
+    const st = stepFenceState(fence, t);
+    fence = st.next;
+    if (st.toggled) { flush(); continue; }
+    if (fence) continue;
     if (!t) { flush(); continue; }
     if (TABLE_LINE_RE.test(t)) { hasTable = true; flush(); continue; }
     if (t.startsWith(">")) { flush(); continue; }

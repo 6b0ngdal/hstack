@@ -80,14 +80,18 @@ export function hasUnsafePathSymlink(targetPath) {
   }
   return false;
 }
-export function openNoFollowRead(filePath, maxBytes = MAX_JSON_BYTES) {
+export function openNoFollowReadBytes(filePath, maxBytes = 16 * 1024 * 1024) {
   let fd = -1;
   try {
     fd = openSync(filePath, fsConst.O_RDONLY | (fsConst.O_NOFOLLOW ?? 0) | (fsConst.O_NONBLOCK ?? 0));
     const st = fstatSync(fd);
-    return (!st.isFile() || st.size > maxBytes) ? null : readFileSync(fd, "utf8");
+    return (!st.isFile() || st.size > maxBytes) ? null : readFileSync(fd);
   } catch { return null; }
   finally { if (fd >= 0) try { closeSync(fd); } catch {} }
+}
+export function openNoFollowRead(filePath, maxBytes = MAX_JSON_BYTES) {
+  const buf = openNoFollowReadBytes(filePath, maxBytes);
+  return buf === null ? null : buf.toString("utf8");
 }
 export const readJsonSafe = (filePath, fallback = null, maxBytes = MAX_JSON_BYTES) => {
   const raw = openNoFollowRead(filePath, maxBytes);
@@ -145,7 +149,17 @@ export function withFileLock(lockPath, fn, { timeoutMs = 1500, staleMs = 15_000 
       if (st.isFile() && expired) { try { unlinkSync(abs); } catch {} continue; }
       if (st.isDirectory()) {
         const owner = readJsonSafe(join(abs, "owner.json"), null, 4096);
-        if ((owner && isStaleOwner(owner)) || ((!owner || !owner.startTicks) && expired)) {
+        const maxHoldMs = Math.max(staleMs * 20, 300_000);
+        const ownerAliveNoTicks = (() => {
+          if (!owner || typeof owner !== "object" || owner.startTicks) return false;
+          if (owner.host && owner.host !== hostname()) return false;
+          const pid = Number(owner.pid);
+          if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+          const heldMs = Date.now() - (Number(owner.acquiredAtMs) || st.mtimeMs);
+          if (heldMs >= maxHoldMs) return false;
+          try { process.kill(pid, 0); return true; } catch { return false; }
+        })();
+        if ((owner && isStaleOwner(owner)) || ((!owner || (!owner.startTicks && !ownerAliveNoTicks)) && expired)) {
           const grave = join(rootDir, `.stale.${randomUUID()}`);
           try { renameSync(abs, grave); rmSync(grave, { recursive: true, force: true }); continue; } catch {}
         }

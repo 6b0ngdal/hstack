@@ -35,8 +35,12 @@ export const AGY_TO_PI_TOOL = Object.freeze({
   mcp_hstack_gate_manage_handoff: "manage_handoff",
   mcp_hstack_gate_manage_squad: "manage_squad",
   invoke_subagent: "ham_agent",
+  read_file: "read",
+  run_command: "bash",
+  edit_file: "edit",
+  write_file: "write",
 });
-const RAW_KEYS = new Set(["Content", "content", "CodeContent", "Target", "target", "Replacement", "replacement", "TargetContent", "ReplacementContent", "old_string", "new_string", "new_source", "CommandLine", "command", "Prompt", "prompt"]);
+const RAW_KEYS = new Set(["Content", "content", "CodeContent", "Target", "target", "Replacement", "replacement", "TargetContent", "ReplacementContent", "old_string", "new_string", "oldText", "newText", "new_source", "CommandLine", "command", "Prompt", "prompt"]);
 const BOOL_KEYS = new Set(["dryRun", "Append", "append", "Overwrite", "overwrite", "run_in_background", "bestEffort", "diff"]);
 
 export function unwrapArgs(args) {
@@ -90,8 +94,9 @@ export function normalizePiToolArgs(piToolName, input) {
   const out = { ...input };
   if (tool === "edit" || tool === "edit_file") {
     if (typeof input.path === "string" && out.Path === undefined) out.Path = input.path;
-    if (Array.isArray(input.edits)) {
-      out.edits = input.edits.map((e) => (e && typeof e === "object"
+    const rawEdits = typeof input.edits === "string" ? safeParseJson(input.edits, null) : input.edits;
+    if (Array.isArray(rawEdits)) {
+      out.edits = rawEdits.map((e) => (e && typeof e === "object"
         ? { ...e, old_string: e?.oldText ?? e?.old_string ?? "", new_string: e?.newText ?? e?.new_string ?? "" }
         : e));
     } else if (input.oldText !== undefined || input.newText !== undefined) {
@@ -142,7 +147,7 @@ export function normalizeHookInput(raw, explicitHost = null) {
     stepIdx: optNum(o.stepIdx) ?? optNum(o.step_idx), invocationNum: optNum(o.invocationNum) ?? optNum(o.invocation_num),
     cwd: String(o.cwd ?? o.workspace ?? wsPath ?? process.cwd()),
     transcriptPath: String(o.transcriptPath ?? o.transcript_path ?? "").trim(),
-    prompt: String(o.prompt ?? o.lastUserInput ?? o.userPrompt ?? o.user_prompt ?? o.message ?? ""),
+    prompt: String(o.prompt ?? o.lastUserInput ?? o.userPrompt ?? o.user_prompt ?? (typeof o.message === "string" ? o.message : "")),
     rawToolName: rawTool, toolName: lazy.toolName, isLazyMcpWrapper: lazy.isLazyMcpWrapper,
     toolUseId: String(tc?.id ?? o.tool_use_id ?? o.toolUseId ?? o.toolCallId ?? "").trim(), toolArgs,
     agentId: String(o.agent_id ?? o.agentId ?? "").trim(),

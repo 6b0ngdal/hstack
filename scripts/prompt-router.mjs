@@ -114,7 +114,7 @@ export function handlePreInvocation(rawInput, opts = {}) {
       ? "상시 총괄 지휘(`/ham-mode`) 요청이다. 합동 분업(squad)은 사용자 설정으로 비활성(off) 상태이므로 절대 호출하지 말고, 사전 반론(`ham-challenger`), 최상위 단일 모델 직행, 기본 내장 격리 작업원 위임, 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다."
       : "상시 총괄 지휘(`/ham-mode`) 요청이다. `skills/ham-mode/SKILL.md` 헌법에 따라 사전 반론(`ham-challenger`), 5대 모델 분업(`skills/squad/SKILL.md`, `manage_squad` / `server.mjs --cli squad`) 또는 단일 직행, 격리 위임(`ham-agent`), 봉인 점검 및 독립 감사(`ham-auditor`)를 자율 지휘한다.");
   }
-  if (isAuditOrBugHuntPrompt(prompt)) {
+  if (isAuditOrBugHuntPrompt(intentText)) {
     try {
       const st = inspectTreeSealStatus(input.cwd);
       if (st.sealed) {

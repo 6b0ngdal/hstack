@@ -224,12 +224,12 @@ export function buildRunnerCommandSpec({
     if (readOnly) args.push("--tools", "read,grep,find,ls");
     if (sysAppend) args.push("--append-system-prompt", sysAppend);
     const rawPrompt = String(prompt ?? "");
-    if (Buffer.byteLength(rawPrompt, "utf8") > 48 * 1024 && tmpDir) {
+    if ((Buffer.byteLength(rawPrompt, "utf8") > 48 * 1024 || rawPrompt.startsWith("@")) && tmpDir) {
       const pFile = join(ensureDir(resolve(tmpDir), 0o700), "prompt.txt");
       writeFileAtomic(pFile, rawPrompt, 0o600);
       args.push("--", `@${pFile}`);
     } else {
-      args.push("--", rawPrompt);
+      args.push("--", rawPrompt.startsWith("@") ? ` ${rawPrompt}` : rawPrompt);
     }
     return { bin: binPath, args, stdinInput: "" };
   }
@@ -327,35 +327,32 @@ export function extractFinalText(stdout) {
   return trimmed;
 }
 
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+function sanitizeSessionId(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return SAFE_SESSION_ID_RE.test(s) ? s : null;
+}
 function extractSessionId(runner, stdout, effectiveSession) {
   if (!effectiveSession || effectiveSession.mode === "none") return null;
   if (runner === "pi" || runner === "claude") {
-    return effectiveSession.id || null;
+    return sanitizeSessionId(effectiveSession.id);
   }
   const trimmed = String(stdout ?? "").trim();
   if (!trimmed) return null;
   const direct = safeParseJson(trimmed, null);
   if (runner === "codex") {
-    if (direct && typeof direct === "object" && typeof direct.thread_id === "string" && direct.thread_id.trim()) {
-      return direct.thread_id.trim();
-    }
+    if (direct && typeof direct === "object") { const s = sanitizeSessionId(direct.thread_id); if (s) return s; }
     for (const line of trimmed.split(/\r?\n/)) {
       const row = safeParseJson(line.trim(), null);
-      if (row && typeof row === "object" && typeof row.thread_id === "string" && row.thread_id.trim()) {
-        return row.thread_id.trim();
-      }
+      if (row && typeof row === "object") { const s = sanitizeSessionId(row.thread_id); if (s) return s; }
     }
     return null;
   }
   if (runner === "agy") {
-    if (direct && typeof direct === "object" && typeof direct.conversation_id === "string" && direct.conversation_id.trim()) {
-      return direct.conversation_id.trim();
-    }
+    if (direct && typeof direct === "object") { const s = sanitizeSessionId(direct.conversation_id); if (s) return s; }
     for (const line of trimmed.split(/\r?\n/)) {
       const row = safeParseJson(line.trim(), null);
-      if (row && typeof row === "object" && typeof row.conversation_id === "string" && row.conversation_id.trim()) {
-        return row.conversation_id.trim();
-      }
+      if (row && typeof row === "object") { const s = sanitizeSessionId(row.conversation_id); if (s) return s; }
     }
     return null;
   }

@@ -29,7 +29,7 @@ export function isPiSessionHeader(firstLine) {
   return Boolean(row && typeof row === "object" && row.type === "session" && typeof row.version === "number" && Number.isFinite(row.version));
 }
 
-export function selectActiveBranch(entries) {
+export function selectActiveBranch(entries, leafId = null) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
   const byId = new Map();
   let lastNonSessionNode = null;
@@ -47,7 +47,7 @@ export function selectActiveBranch(entries) {
     }
   }
 
-  const leaf = lastNonSessionNode ?? lastAnyIdNode;
+  const leaf = (typeof leafId === "string" && leafId && byId.has(leafId)) ? byId.get(leafId) : (lastNonSessionNode ?? lastAnyIdNode);
   if (!hasTreeMetadata || !leaf) return entries.slice();
 
   const chain = [];
@@ -169,12 +169,15 @@ export function parsePiSessionTranscript(filePath, opts = {}) {
         });
       }
     } else if (type === "compaction") {
-      events.push({
-        type: "COMPACT_BOUNDARY",
-        stepIndex: stepIndex++,
-        summary: typeof row.summary === "string" ? row.summary : "",
-        postTokens: Math.max(0, Number(row.tokensAfter ?? row.postTokens ?? 0) || 0),
-      });
+      const postTokens = Math.max(0, Number(row.tokensAfter ?? row.postTokens ?? 0) || 0);
+      if (postTokens > 0) {
+        events.push({
+          type: "COMPACT_BOUNDARY",
+          stepIndex: stepIndex++,
+          summary: typeof row.summary === "string" ? row.summary : "",
+          postTokens,
+        });
+      }
     } else if (type === "custom_message" && row.customType === "hstack-squad-done") {
       events.push({
         type: "BG_TASK_RESULT",

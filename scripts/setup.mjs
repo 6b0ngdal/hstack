@@ -108,11 +108,18 @@ function copyTreeSafe(src, dst) {
   cpSync(src, dst, { force: true, verbatimSymlinks: true });
 }
 
+function isSameRealPath(a, b) {
+  const ra = resolve(a), rb = resolve(b);
+  if (ra === rb) return true;
+  try { if (existsSync(ra) && existsSync(rb) && realpathSync(ra) === realpathSync(rb)) return true; } catch {}
+  return false;
+}
+
 function syncDir(srcRoot, dstRoot) {
-  if (resolve(srcRoot) === resolve(dstRoot)) return;
-  if (isSymlink(dstRoot)) throw new Error(`Refusing to sync into symlink target: ${dstRoot}`);
+  if (isSameRealPath(srcRoot, dstRoot)) return;
+  if (isSymlink(dstRoot) || hasUnsafePathSymlink(dstRoot)) throw new Error(`Refusing to sync into symlink target: ${dstRoot}`);
   ensureDir(dstRoot, 0o755);
-  if (isSymlink(dstRoot)) throw new Error(`Refusing to sync into symlink target: ${dstRoot}`);
+  if (isSymlink(dstRoot) || hasUnsafePathSymlink(dstRoot)) throw new Error(`Refusing to sync into symlink target: ${dstRoot}`);
   const keep = new Set();
   for (const item of SYNC_ITEMS) {
     const s = join(srcRoot, item);
@@ -144,8 +151,9 @@ function inspectClaudeInstalls(env = process.env) {
 function resolvePiPackageRoot(agentDir, rawSource) {
   const src = String(rawSource ?? "").trim();
   if (!src) return null;
-  if (src.startsWith("git:")) {
-    const cleaned = src.slice(4).replace(/^https?:\/\//i, "").replace(/\.git$/i, "").replace(/[@#].*$/, "");
+  if (src.startsWith("git:") || /^https?:\/\//i.test(src) || /^ssh:\/\//i.test(src) || /^git@/i.test(src)) {
+    const stripped = src.replace(/^git:/i, "").replace(/^(?:https?|ssh):\/\//i, "").replace(/^[^/@]+@/, "").replace(/^([^/:]+):([^/])/, "$1/$2");
+    const cleaned = stripped.replace(/[@#][^/]*$/, "").replace(/\.git$/i, "");
     const gitPath = join(agentDir, "git", cleaned);
     if (existsSync(gitPath)) return gitPath;
     return null;
@@ -155,6 +163,10 @@ function resolvePiPackageRoot(agentDir, rawSource) {
     const npmPath = join(agentDir, "npm", "node_modules", name);
     if (existsSync(npmPath)) return npmPath;
     return null;
+  }
+  if (src === "~" || src.startsWith("~/")) {
+    const homeAbs = resolve(join(homedir(), src.slice(2)));
+    return existsSync(homeAbs) ? homeAbs : null;
   }
   const abs = isAbsolute(src) ? resolve(src) : resolve(agentDir, src);
   return existsSync(abs) ? abs : null;
@@ -189,7 +201,7 @@ export function detectHosts(env = process.env, opts = {}) {
       let realCand = candRoot;
       if (candRoot) { try { realCand = realpathSync(candRoot); } catch {} }
       const isSameLocal = Boolean(realCand && (realCand === realRoot || candRoot === root));
-      const isGitHstack = /^git:.*\/hstack(?:\.git)?(?:[@#].*)?$/i.test(pkgSrc);
+      const isGitHstack = /^(?:git:|https?:\/\/|ssh:\/\/|git@).*[:/]hstack(?:\.git)?(?:[@#].*)?$/i.test(pkgSrc);
       const candPkg = candRoot ? readJsonSafe(join(candRoot, "package.json"), null) : null;
       const isHstackName = candPkg?.name === "hstack";
       if (isSameLocal || isGitHstack || isHstackName) declarations.push({ source: pkgSrc, resolvedRoot: candRoot });
@@ -261,7 +273,7 @@ export function runSetup(opts = {}) {
 
   const shouldSyncAgy = Boolean(opts.forceAntigravity)
     || (explicitHosts ? explicitHosts.includes("antigravity") : (hosts.antigravity.present || (!hosts.claude.present && !hosts.pi.present)));
-  if (shouldSyncAgy && resolve(srcRoot) !== resolve(agyDst)) syncDir(srcRoot, agyDst);
+  if (shouldSyncAgy && !isSameRealPath(srcRoot, agyDst)) syncDir(srcRoot, agyDst);
 
   const claudeSynced = hostSelected(explicitHosts, "claude", hosts.claude.present)
     ? hosts.claude.installs.map((p) => { syncDir(srcRoot, p); return p; })
@@ -323,8 +335,9 @@ export function runUninstall(opts = {}) {
   const explicitHosts = Array.isArray(opts.hosts) ? opts.hosts : null;
 
   let removed = false;
-  if (hostSelected(explicitHosts, "antigravity", true) && resolve(agyDst) !== resolve(root)) {
+  if (hostSelected(explicitHosts, "antigravity", true) && !isSameRealPath(agyDst, root)) {
     if (isSymlink(agyDst)) { unlinkSync(agyDst); removed = true; }
+    else if (hasUnsafePathSymlink(agyDst)) { removed = false; }
     else if (existsSync(agyDst)) { rmSync(agyDst, { recursive: true, force: true }); removed = true; }
   }
 
@@ -538,9 +551,12 @@ export function runDoctor(opts = {}) {
   const aTools = validateAgentFrontmatterTools(root);
   const cAgentsOk = Array.isArray(cPkg?.agents) && cPkg.agents.length > 0 && cPkg.agents.every((rel) => typeof rel === "string" && existsSync(join(root, rel)));
   const mpEntry = Array.isArray(mp?.plugins) ? mp.plugins.find((p) => p?.name === pkg?.name) : null;
-  const mpVerOk = !mpEntry?.version || mpEntry.version === pkg?.version;
+  const mpVerOk = (!mpEntry?.version || mpEntry.version === pkg?.version) && (!mp?.metadata?.version || mp.metadata.version === pkg?.version);
+  const agyAgentNames = existsSync(join(root, "agents")) ? readdirSync(join(root, "agents")).filter((f) => f.endsWith(".md")).sort() : [];
+  const claudeAgentNames = existsSync(join(root, ".claude-plugin", "agents")) ? readdirSync(join(root, ".claude-plugin", "agents")).filter((f) => f.endsWith(".md")).sort() : [];
+  const agentParityOk = agyAgentNames.length > 0 && agyAgentNames.join(",") === claudeAgentNames.join(",");
   const rootPkgVerOk = Boolean(rootPkg?.name && rootPkg?.version && rootPkg.version === pkg?.version);
-  const mOk = Boolean(pkg?.name && cPkg?.name && pkg.version && pkg.version === cPkg.version && pkg.version === sVer && rootPkgVerOk && mp?.name?.trim() && mpEntry && mpVerOk && aTools.ok && cAgentsOk);
+  const mOk = Boolean(pkg?.name && cPkg?.name && pkg.version && pkg.version === cPkg.version && pkg.version === sVer && rootPkgVerOk && mp?.name?.trim() && mpEntry && mpVerOk && aTools.ok && cAgentsOk && agentParityOk);
   add("D2_plugin_manifest", mOk, mOk ? `${pkg.name}@${pkg.version}` : (!aTools.ok ? `agent tools invalid: ${aTools.issues.join("; ")}` : (!rootPkgVerOk ? `package.json version mismatch (${rootPkg?.version} vs ${pkg?.version})` : (!cAgentsOk ? "claude manifest agents missing" : "manifest mismatch"))), "common");
 
   // D3: Antigravity + Claude hooks + Pi package manifest(의존성 0개)

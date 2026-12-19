@@ -484,6 +484,7 @@ function parseSkillFrontmatter(text) {
     if (val === ">" || val === "|-" || val === "|" || val === ">-") {
       const buf = [];
       for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].trim() === "") continue;
         if (/^\s+/.test(lines[j])) buf.push(lines[j].trim());
         else break;
       }
@@ -698,7 +699,7 @@ export function inspectPstackHealth(opts = {}) {
     join(catalog.pstackRoot, "skills", "thermo-nuclear-code-quality-review", "SKILL.md"),
   ];
   for (const doc of expectedDocs) {
-    if (!existsSync(doc) || lstatSync(doc).isSymbolicLink()) missingAgentDocs.push(doc);
+    if (!existsSync(doc) || hasUnsafePathSymlink(doc)) missingAgentDocs.push(doc);
   }
   return {
     installed: true,

@@ -736,7 +736,7 @@ function isBlockedSquadCliCommand(cmd) {
   return blocked;
 }
 export function handlePreToolGate(rawInput, opts = {}) {
-  const dataDir = opts.dataDir ?? defaultDataDir();
+  const dataDir = opts.dataDir ?? defaultDataDir(opts.env ?? process.env);
   const input = asSendInputShell(normalizeHookInput(rawInput, opts.host), dataDir);
   const res = decidePreToolGate(input, opts, dataDir);
   rememberSendInput(input.sendInput, res);
@@ -926,7 +926,7 @@ function decidePreToolGate(input, opts, dataDir) {
       if (shouldSave) {
         const tag = tokens >= RELAY_TOKENS ? `컨텍스트 포화(${tokens} 토큰)` : (tokens >= AUTO_HANDOFF_TOKENS ? `컨텍스트 임계 초과(${tokens} 토큰)` : "반복 실패 스래싱 감지");
         let sid = "";
-        try { const s = saveHandoffSnapshot({ cwd: input.cwd, ledger, objective: ledger.lastUserPrompt || `선제 자동 인수인계 (${tag})`, verifiedFacts: [`감지 사유: ${tag}`], remainingTasks: [tokens >= RELAY_TOKENS ? "자동 세대 교체(--cli relay) 또는 격리 작업원(ham-agent)으로 남은 작업을 완수하라." : "격리 작업원(ham-agent 또는 self + Workspace: share)으로 남은 작업을 완수하라."], host: input.host, dataDir, auto: true }); if (s?.ok) sid = s.snapshotId; } catch {}
+        try { const s = saveHandoffSnapshot({ cwd: input.cwd, ledger, objective: ledger.lastUserPrompt || `선제 자동 인수인계 (${tag})`, verifiedFacts: [`감지 사유: ${tag}`], remainingTasks: [tokens >= RELAY_TOKENS ? "자동 세대 교체(--cli relay) 또는 격리 작업원(ham-agent)으로 남은 작업을 완수하라." : "격리 작업원(ham-agent 또는 self + Workspace: share)으로 남은 작업을 완수하라."], host: input.host, dataDir: opts.dataDir ?? null, env, auto: true }); if (s?.ok) sid = s.snapshotId; } catch {}
         const note = `[무인 선제 핸드오프${sid ? `:${sid}` : ""}] ${tag}로 자동 스냅샷을 저장했습니다. 격리 작업자나 --cli relay로 작업을 이어가세요.`;
         // agy PreToolUse는 안내문 필드를 받지 않으므로 다음 PreInvocation에서 전달한다.
         if (input.host === HOSTS.ANTIGRAVITY) { try { queueAgyContext(input.conversationId, note, dataDir); } catch {} }

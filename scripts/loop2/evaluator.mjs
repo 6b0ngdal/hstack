@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { hasUnsafePathSymlink, isSymlink, readJsonSafe, runSubprocessAsync } from "../core/io.mjs";
+import { isSafeCustomRegex } from "../governance/constants.mjs";
 import { runNativeVerifyAsync } from "../governance/native-harness.mjs";
 
 const RULES_REL_DIR = ".hstack/rules";
@@ -28,7 +29,7 @@ export function validateDeclarativeRule(rule) {
   if (!rule || typeof rule !== "object" || Array.isArray(rule)) return { valid: false, reason: "rule must be object" };
   if (typeof rule.id !== "string" || !/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(rule.id)) return { valid: false, reason: "invalid rule.id" };
   if (rule.kind !== "forbid_regex" && rule.kind !== "require_regex") return { valid: false, reason: "invalid rule.kind" };
-  if (typeof rule.pattern !== "string" || !rule.pattern || rule.pattern.length > RE_MAX_LEN || NESTED_QUANT_RE.test(rule.pattern)) {
+  if (typeof rule.pattern !== "string" || !rule.pattern || rule.pattern.length > RE_MAX_LEN || NESTED_QUANT_RE.test(rule.pattern) || !isSafeCustomRegex(rule.pattern)) {
     return { valid: false, reason: "invalid or unsafe regex pattern" };
   }
   const flags = typeof rule.flags === "string" ? rule.flags : "";

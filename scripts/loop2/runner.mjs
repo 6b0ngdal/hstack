@@ -141,7 +141,7 @@ export async function runCliLoop2(argv = [], { silent = false } = {}) {
     if (k === "--no-quota-guard") { quotaGuard = false; continue; }
     if (!CLI_VALUE_OPTS.has(k)) { badOpt = k; break; }
     const v = argv[i + 1];
-    if (v === undefined) break;
+    if (v === undefined) { badOpt = `${k} (값 누락)`; break; }
     if (k === "--cwd") cwd = v;
     else if (k === "--data-dir") dataDir = v;
     else if (k === "--verify-cmd") verifyCmd = v;

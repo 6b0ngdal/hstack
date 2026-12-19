@@ -83,12 +83,12 @@ export function saveGraphTemplate({ name, definition, scope = "project", cwd = p
     throw Object.assign(new Error(`이미 존재하는 작업 흐름입니다: ${safeName}`), { code: "ERR_TEMPLATE_EXISTS" });
   }
   const record = {
+    ...definition,
     schemaVersion: 1,
     name: safeName,
     key: String(definition.key || safeName),
     goal: String(definition.goal || definition.name || safeName),
     savedAt: new Date().toISOString(),
-    ...definition,
   };
   writeJsonAtomic(filePath, record, 0o600);
   return { ok: true, name: safeName, path: filePath, scope };

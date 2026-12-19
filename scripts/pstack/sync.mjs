@@ -4,6 +4,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { defaultDataDir, hasUnsafePathSymlink } from "../core/io.mjs";
+import { HOSTS } from "../host/host.mjs";
 import { inspectPstackHealth, loadLivePstackCatalog } from "./catalog.mjs";
 import { routePstackPrompt } from "./router.mjs";
 
@@ -69,8 +70,9 @@ export function runCliPstack(argv = [], opts = {}) {
     return { code: 1, json: { ok: false, error: "심볼릭 링크 경로는 허용되지 않습니다." } };
   }
 
+  const refresh = argv.includes("--refresh");
   if (sub === "status" || sub === "sync") {
-    const health = inspectPstackHealth({ env, dataDir: resolvedDataDir, pstackRoot, forceRefresh: sub === "sync" });
+    const health = inspectPstackHealth({ env, dataDir: resolvedDataDir, pstackRoot, forceRefresh: sub === "sync" || refresh });
     const playbooksCheck = health.installed ? checkHomePlaybooksCompatibility(health.pstackRoot, env) : { checked: false, ok: true, output: "" };
     const ok = health.ok && playbooksCheck.ok;
     return {
@@ -85,9 +87,11 @@ export function runCliPstack(argv = [], opts = {}) {
   }
 
   if (sub === "route") {
+    const explicitHost = Object.values(HOSTS).includes(env?.HSTACK_HOST) ? env.HSTACK_HOST : HOSTS.ANTIGRAVITY;
     const res = routePstackPrompt({
       prompt,
       cwd: resolve(cwd),
+      host: explicitHost,
       env,
       dataDir: resolvedDataDir,
       pstackRoot,

@@ -250,35 +250,41 @@ export async function buildReviewInput({
 
 function extractLastJsonCandidate(text) {
   const src = String(text ?? "");
-  const fenceMatches = [...src.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi)];
-  for (let i = fenceMatches.length - 1; i >= 0; i--) {
-    const body = fenceMatches[i][1].trim();
+  let best = null;
+  let bestEnd = -1;
+  const fenceMatches = [...src.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (const m of fenceMatches) {
+    const body = m[1].trim();
     if (body.startsWith("{") && body.endsWith("}")) {
-      return body;
+      const end = (m.index ?? 0) + m[0].length;
+      if (end > bestEnd && safeParseJson(body, null)) { best = body; bestEnd = end; }
     }
   }
-  // 코드 펜스가 없으면 끝부분 JSON 객체({ ... })를 역방향 중괄호 균형 탐색으로 추출
   const trimmed = src.trim();
   const lastClose = trimmed.lastIndexOf("}");
-  if (lastClose === -1) return null;
-  let depth = 0;
-  let inString = false;
-  for (let i = lastClose; i >= 0; i--) {
-    const ch = trimmed[i];
-    if (ch === '"') {
-      let bs = 0;
-      while (i - 1 - bs >= 0 && trimmed[i - 1 - bs] === "\\") bs++;
-      if (bs % 2 === 0) inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-    if (ch === "}") depth++;
-    else if (ch === "{") {
-      depth--;
-      if (depth === 0) return trimmed.slice(i, lastClose + 1);
+  if (lastClose !== -1 && lastClose + 1 > bestEnd) {
+    let depth = 0, inString = false;
+    for (let i = lastClose; i >= 0; i--) {
+      const ch = trimmed[i];
+      if (ch === '"') {
+        let bs = 0;
+        while (i - 1 - bs >= 0 && trimmed[i - 1 - bs] === "\\") bs++;
+        if (bs % 2 === 0) inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === "}") depth++;
+      else if (ch === "{") {
+        depth--;
+        if (depth === 0) {
+          const cand = trimmed.slice(i, lastClose + 1);
+          if (safeParseJson(cand, null)) { best = cand; bestEnd = lastClose + 1; }
+          break;
+        }
+      }
     }
   }
-  return null;
+  return best;
 }
 
 export function parseReviewerOutput(text) {
@@ -530,8 +536,9 @@ export function planReviewRepairs({
       round: safeRound,
       escalationStep,
       ...(origNode.assignment ? { baseAssignment: origNode.assignment } : {}),
+      ...(origNode.confidentialMode ? { confidentialMode: true } : {}),
       writeScope,
-      dependsOn: [],
+      dependsOn: [origId],
       findingIds: groupFindings.map((f) => f.id).filter(Boolean),
       findings: groupFindings,
       prompt: buildRepairPrompt(groupFindings, safeRound, origNode),
@@ -541,6 +548,7 @@ export function planReviewRepairs({
   if (orphanFindings.length) {
     const orphanScope = [...new Set(orphanFindings.map((f) => f.path))].filter((p) => !isProtectedPath(p, protectedTests));
     if (orphanScope.length) {
+      const priorDeps = nodeList.filter((n) => n?.id && scopesOverlap(n.writeScope ?? [], orphanScope)).map((n) => n.id);
       repairNodes.push({
         id: `repair-r${safeRound}-orphan`,
         role: "repair",
@@ -549,7 +557,7 @@ export function planReviewRepairs({
         round: safeRound,
         escalationStep,
         writeScope: orphanScope,
-        dependsOn: [],
+        dependsOn: priorDeps,
         findingIds: orphanFindings.map((f) => f.id).filter(Boolean),
         findings: orphanFindings,
         prompt: buildRepairPrompt(orphanFindings, safeRound, null),

@@ -165,8 +165,15 @@ export function handleStop(rawInput, opts = {}) {
     const sessionChange = !isWorker && turnLedger?.available ? changeIn(turnLedger) : SESSION_CHANGE.UNVERIFIED;
     // 마지막 쓰기 뒤 게이트를 통과했으면 다른 세션의 후속 편집으로 다시 막지 않는다.
     if (sessionChange === SESSION_CHANGE.VERIFIED) return null;
-    // 읽기·조회 도구만 쓴 턴은 다른 세션의 변경에 물들지 않고 통과한다.
-    if (sessionChange === SESSION_CHANGE.UNTOUCHED && turnLedger.hasToolActivity) return null;
+    // 읽기·조회 도구만 쓴 턴은 다른 세션의 변경에 물들지 않고 통과한다(단, 기준선 저장소의 HEAD가 비면제 변경으로 이동한 경우는 제외).
+    const hasUnverifiedHeadMove = baseline.exists && Object.entries(baseline.trees ?? {}).some(([rt, bt]) => {
+      if (!rt || !bt || !existsSync(rt)) return false;
+      const bh = baseline.heads?.[rt] ?? (rt === baseline.top ? baseline.head : null);
+      if (!bh) return false;
+      const curHead = repoState(rt).meta?.head;
+      return Boolean(curHead && curHead !== bh && diffHeadChangedFiles(rt, bh, curHead).some((f) => !isExemptDocOrAssetPath(f)));
+    });
+    if (sessionChange === SESSION_CHANGE.UNTOUCHED && turnLedger.hasToolActivity && !hasUnverifiedHeadMove) return null;
     if (!baseline.exists) return null;
     const repoEntries = Object.entries(baseline.trees ?? {}).filter(([t, b]) => Boolean(t && b));
     const failedTops = new Set((baseline.failedTrees ?? []).filter((t) => typeof t === "string" && t));

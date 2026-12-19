@@ -687,7 +687,9 @@ export function detectAndOptimizeBipartiteFanout(nodes = []) {
     if (consumers.length < 2) continue;
     // N * M >= 6 (또는 N >= 2 && M >= 2 완전 이분 연결) -> N + M 중간 취합 노드 자동 삽입
     if (deps.length * consumers.length < 4) continue;
+    while (optById.has(`ulw-reducer-${idx}`)) idx++;
     const reducerId = `ulw-reducer-${idx++}`;
+    const isConf = deps.some((d) => optById.get(d)?.confidentialMode === true) || consumers.some((cid) => optById.get(cid)?.confidentialMode === true);
     const reducerNode = {
       id: reducerId,
       role: "synthesize",
@@ -697,7 +699,9 @@ export function detectAndOptimizeBipartiteFanout(nodes = []) {
       dependsOn: [...deps],
       writeScope: [],
       autoInserted: true,
+      ...(isConf ? { confidentialMode: true } : {}),
     };
+    optById.set(reducerId, reducerNode);
     optimizedNodes.push(reducerNode);
     for (const cid of consumers) {
       const c = optById.get(cid);
@@ -748,9 +752,9 @@ function categoryDifficulty(category) {
 }
 
 export function collapseToSingleNode(nodes = [], goal = "") {
-  const list = Array.isArray(nodes) ? nodes.filter(Boolean) : [];
+  const rawList = Array.isArray(nodes) ? nodes.filter(Boolean) : [];
   const trimmedGoal = String(goal ?? "").trim();
-  if (list.length === 0) {
+  if (rawList.length === 0) {
     return {
       id: "direct",
       role: "build",
@@ -761,6 +765,29 @@ export function collapseToSingleNode(nodes = [], goal = "") {
       dependsOn: [],
     };
   }
+  // 선행 노드가 후행 노드보다 먼저 오도록 위상 정렬
+  const byId = new Map(rawList.map((n) => [n.id, n]));
+  const inDeg = new Map(rawList.map((n) => [n.id, 0]));
+  const adj = new Map(rawList.map((n) => [n.id, []]));
+  for (const n of rawList) {
+    for (const d of n.dependsOn ?? []) {
+      if (!byId.has(d)) continue;
+      adj.get(d).push(n.id);
+      inDeg.set(n.id, (inDeg.get(n.id) ?? 0) + 1);
+    }
+  }
+  const q = rawList.filter((n) => (inDeg.get(n.id) ?? 0) === 0).map((n) => n.id);
+  const ordered = [];
+  for (let i = 0; i < q.length; i++) {
+    const id = q[i];
+    ordered.push(byId.get(id));
+    for (const nxt of adj.get(id) ?? []) {
+      const d = (inDeg.get(nxt) ?? 1) - 1;
+      inDeg.set(nxt, d);
+      if (d === 0) q.push(nxt);
+    }
+  }
+  const list = ordered.length === rawList.length ? ordered : rawList;
 
   const prompts = list
     .map((n) => String(n?.prompt ?? "").trim())
@@ -834,6 +861,14 @@ export function decideExecutionTopology({
   const fileCount = Array.isArray(candidateFiles) && candidateFiles.length
     ? candidateFiles.length
     : new Set(list.flatMap((n) => n.writeScope ?? [])).size;
+  const nodeIdSet = new Set(list.map((n) => n.id));
+  for (const n of list) {
+    for (const dep of n.dependsOn ?? []) {
+      if (!nodeIdSet.has(dep)) {
+        return { ok: false, mode: "rejected", code: "ERR_DANGLING_DEP", error: `존재하지 않는 선행 노드: ${dep}` };
+      }
+    }
+  }
   const preMetrics = computeGraphMetrics(list);
   if (preMetrics.hasCycle) {
     return { ok: false, mode: "rejected", code: "ERR_GRAPH_CYCLE", error: "작업 그래프에 순환 의존성이 존재합니다." };

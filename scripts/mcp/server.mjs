@@ -96,12 +96,12 @@ function resolveCallContext(toolName, args, defaults = {}, callContext = null) {
       baselineKey: String(callContext.baselineKey ?? cid),
       cwd: resolve(callContext.cwd || defaults.cwd || process.cwd()),
       transcriptPath: callContext.transcriptPath ? resolve(callContext.transcriptPath) : "",
-      dataDir: callContext.dataDir ?? defaults.dataDir ?? defaultDataDir(),
+      dataDir: callContext.dataDir ?? defaults.dataDir ?? defaultDataDir(defaults.env ?? process.env),
       handoffDataDir: Object.hasOwn(callContext, "handoffDataDir") ? callContext.handoffDataDir : (callContext.dataDir ?? defaults.dataDir ?? null),
     };
   }
   const env = defaults.env ?? process.env;
-  const dataDir = defaults.dataDir ?? defaultDataDir(), handoffDataDir = defaults.dataDir ?? null;
+  const dataDir = defaults.dataDir ?? defaultDataDir(env), handoffDataDir = defaults.dataDir ?? null;
   const explicitHost = defaults.host || env.HSTACK_HOST || "";
   const isClaude = !defaults.cliMode && (explicitHost === HOSTS.CLAUDE || (!explicitHost && Boolean(env.CLAUDE_PLUGIN_ROOT)));
   if (typeof args?._hstack_context_token === "string" && args._hstack_context_token) {
@@ -115,8 +115,8 @@ function resolveCallContext(toolName, args, defaults = {}, callContext = null) {
   const cid = String(s.conversationId ?? defaults.conversationId ?? env.HSTACK_CONVERSATION_ID ?? "");
   return {
     conversationId: cid, baselineKey: String(s.baselineKey ?? s.rootConversationId ?? defaults.baselineKey ?? defaults.rootConversationId ?? cid),
-    cwd: String((typeof s.cwd === "string" && isAbsolute(s.cwd) && !isSymlink(s.cwd) ? s.cwd : undefined) ?? defaults.cwd ?? env.HSTACK_CWD ?? process.cwd()),
-    transcriptPath: String((typeof s.transcriptPath === "string" && isAbsolute(s.transcriptPath) && !isSymlink(s.transcriptPath) ? s.transcriptPath : undefined) ?? defaults.transcriptPath ?? env.HSTACK_TRANSCRIPT_PATH ?? ""),
+    cwd: String((typeof s.cwd === "string" && isAbsolute(s.cwd) && !isSymlink(s.cwd) && !hasUnsafePathSymlink(s.cwd) ? s.cwd : undefined) ?? defaults.cwd ?? env.HSTACK_CWD ?? process.cwd()),
+    transcriptPath: String((typeof s.transcriptPath === "string" && isAbsolute(s.transcriptPath) && !isSymlink(s.transcriptPath) && !hasUnsafePathSymlink(s.transcriptPath) ? s.transcriptPath : undefined) ?? defaults.transcriptPath ?? env.HSTACK_TRANSCRIPT_PATH ?? ""),
     host: explicitHost || HOSTS.ANTIGRAVITY, dataDir, handoffDataDir,
   };
 }
@@ -277,7 +277,7 @@ export function createMcpServerHandler(defaults = {}) {
       const curNonEx = [...new Set([...effDiffCh, ...effHeadCh])].filter((f) => !isExemptDocOrAssetPath(f));
       const claimedRuns = Array.isArray(args?.verification_runs) ? args.verification_runs : [];
       const hasClaim = claimedRuns.some((r) => (r?.outcome === "pass" || r?.outcome === "expected_fail") && String(r?.command ?? "").trim());
-      const incExtra = !curTop || !curNonEx.length || !hasClaim || fpUnavail;
+      const incExtra = !curTop || activeExtraRepos.length > 0 || !curNonEx.length || !hasClaim || fpUnavail;
       const carriedNonGitFiles = !curTop && baseline?.carried
         ? Object.entries(baseline.writes ?? {}).flatMap(([top, w]) => (w?.files ?? []).map((rel) => join(top, rel)))
         : [];
@@ -288,7 +288,7 @@ export function createMcpServerHandler(defaults = {}) {
         : (scopedLines !== null && gitLedger?.available ? { ...gitLedger, diffStatLines: scopedLines } : gitLedger);
       const ownFiles = new Set([...sessionWritesIn(baseline, curTop).files, ...(ledger?.inRepoModifiedFiles ?? []).map((f) => normalizeRelPath(f, curTop))]);
       const foreignFiles = curTop && baseKey ? [...foreignSessionFiles(baseKey, curTop, ctx.dataDir)].filter((f) => !ownFiles.has(f)).map((f) => join(curTop, f)) : [];
-      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, carriedUnverifiedWrite: carriedNonGitWrite, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles, extraRepoWriteStepIndex });
+      const gateDecision = decideVerificationGate({ claim: args, ledger, gitLedger: effGit, baselineChangedFiles: baseChanged, fingerprintUnavailable: untouchedCurRepo ? false : fpUnavail, carriedUnverifiedWrite: carriedNonGitWrite, config: cfg, testInfra, cwd: ctx.cwd, foreignFiles, extraRepoWriteStepIndex, hasSideWrite: sessionWritesIn(baseline).sideAtMs > 0 });
       // 이 세션이 쓴 저장소가 사라졌으면 그 안의 변경은 확인할 수 없다. unverified_scope에 그 경로를 적어 공개해야 통과한다.
       const scope = (Array.isArray(args?.unverified_scope) ? args.unverified_scope : []).map((x) => String(x ?? ""));
       const missingUndisclosed = missingTops.filter((rt) => (sessionWritesIn(baseline, rt).lastAtMs > 0 || inRepoClaimed(rt).length > 0) && !scope.some((x) => x.includes(rt)));
@@ -336,12 +336,12 @@ export function createMcpServerHandler(defaults = {}) {
           }
           return true;
         };
-        let treeMis = untouchedCurRepo ? false : Boolean(curTree && !checkRepo(ctx.cwd, curTree, curNonEx, false, true, ledger)), fpFail = untouchedCurRepo ? false : fpUnavail;
+        let treeMis = untouchedCurRepo ? false : Boolean(curTree && !checkRepo(curTop || ctx.cwd, curTree, curNonEx, false, true, ledger)), fpFail = untouchedCurRepo ? false : fpUnavail;
         for (const r of activeExtraRepos) {
           if (!r.repoTree) { fpFail = true; continue; }
           if (r.repoTree === r.baseTree || r.repoHasReceipt || (r.repoDiff.length && r.repoDiff.every((f) => isExemptDocOrAssetPath(f)))) continue;
           const nonEx = [...new Set([...r.repoDiff, ...r.repoHeadDiff])].filter((f) => !isExemptDocOrAssetPath(f));
-          if (!checkRepo(r.repoTop, r.repoTree, nonEx, true, !curTop || untouchedCurRepo, ledgerForExtraRepo(r.repoTop))) treeMis = true;
+          if (!checkRepo(r.repoTop, r.repoTree, nonEx, true, true, ledgerForExtraRepo(r.repoTop))) treeMis = true;
         }
         const canMarkIgn = !hasExec || !curTree || pending.length > 0 || !treeMis;
         let nativeRes = null;
@@ -375,7 +375,7 @@ export function createMcpServerHandler(defaults = {}) {
         }
       }
       const dh = computeRuntimeCodeHash(), drifted = Boolean(BOOT_RUNTIME_HASH && dh && BOOT_RUNTIME_HASH !== dh);
-      if (baseKey) { try { recordTurnGateOutcome(baseKey, { passed: finalDecision.passed, rules: [...new Set((finalDecision.violations ?? []).map((v) => v?.rule).filter(Boolean))], summary: (finalDecision.violations ?? []).map((v) => `[${v.rule}] ${v.message}`).join("; "), serverRuntimeHash: BOOT_RUNTIME_HASH, diskRuntimeHash: dh, codeDrifted: drifted }, ctx.dataDir); } catch {} }
+      if (baseKey) { try { recordTurnGateOutcome(baseKey, { passed: finalDecision.passed, clearCarried: !finalDecision.auditDeferredToParent, rules: [...new Set((finalDecision.violations ?? []).map((v) => v?.rule).filter(Boolean))], summary: (finalDecision.violations ?? []).map((v) => `[${v.rule}] ${v.message}`).join("; "), serverRuntimeHash: BOOT_RUNTIME_HASH, diskRuntimeHash: dh, codeDrifted: drifted }, ctx.dataDir); } catch {} }
       const notice = drifted ? `\n[자가 진단] 상주 MCP 서버 코드 불일치(server=${BOOT_RUNTIME_HASH}, disk=${dh}).` : "";
       return textResult(`${finalDecision.receiptText}${notice}\n${JSON.stringify({ passed: finalDecision.passed, tier: finalDecision.tier, violations: finalDecision.violations, ...(finalDecision.auditDeferredToParent ? { auditDeferredToParent: true } : {}), ...(finalDecision.nativeGate ? { nativeGate: finalDecision.nativeGate } : {}) })}`, !finalDecision.passed, ctx.host);
     }
@@ -806,7 +806,9 @@ if (isMainModule(import.meta.url)) {
         const v = argv[i + 1]; if (v === undefined) process.exit(4);
         if (argv[i] === "--data-dir") o.dataDir = resolve(v);
         else if (argv[i] === "--max-age-hours") { const h = Math.max(1, Number(v) || 48); o.baselineTtlMs = h * 3600e3; o.checkpointTtlMs = h * 3600e3; }
-        else if (argv[i] !== "--cwd" && argv[i] !== "--max-checkpoints" && argv[i] !== "--max-runs") process.exit(4);
+        else if (argv[i] === "--max-checkpoints") { o.maxCheckpoints = Math.max(1, Number(v) || 100); }
+        else if (argv[i] === "--max-runs") { o.maxRuns = Math.max(1, Number(v) || 50); }
+        else if (argv[i] !== "--cwd") process.exit(4);
         i++;
       }
       if (hasUnsafePathSymlink(o.dataDir ?? defaultDataDir())) process.exit(4);
@@ -866,10 +868,11 @@ if (isMainModule(import.meta.url)) {
         if (!cls.length) { buf = buf.subarray(sep[0] + sep[1]); continue; }
         const okCl = cls.length === 1 && /^\d+$/.test(cls[0]), len = okCl ? Number(cls[0]) : -1;
         if (!okCl || !Number.isSafeInteger(len) || len < 0 || len > MAX_FRAME) {
-          const rest = buf.subarray(sep[0] + sep[1]), lead = /^([ \t\r\n]*)Content-Length\s*:/i.exec(rest.subarray(0, 128).toString("latin1"));
-          buf = lead ? rest.subarray(lead[1].length) : Buffer.alloc(0);
+          const rest = buf.subarray(sep[0] + sep[1]);
+          const nextMatch = /Content-Length\s*:/i.exec(rest.toString("latin1"));
+          buf = nextMatch ? rest.subarray(nextMatch.index) : Buffer.alloc(0);
           send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid or oversized Content-Length" } }, true);
-          if (!lead) break; continue;
+          if (!nextMatch) break; continue;
         }
         if (buf.length < sep[0] + sep[1] + len) break;
         const body = buf.subarray(sep[0] + sep[1], sep[0] + sep[1] + len).toString("utf8");

@@ -395,7 +395,7 @@ export function archiveWorktreeArtifacts({
     const candidates = [".ulw-handoff.md", ".ulw-summary.json", ".hstack/ulw-handoff.md"];
     for (const rel of candidates) {
       const src = join(worktreePath, rel);
-      if (existsSync(src) && !isSymlink(src)) {
+      if (existsSync(src) && !isSymlink(src) && !hasUnsafePathSymlink(src)) {
         try {
           if (statSync(src).isFile()) {
             const dst = join(destDir, basename(rel));
@@ -534,7 +534,11 @@ export async function inspectAndScrubWorktreeScope({
       if (untrackedSet.has(rel)) {
         rmSync(join(absWt, rel), { recursive: true, force: true });
       } else {
-        await runGitIsolated(absWt, ["checkout", baseSha, "--", rel], { env });
+        const co = await runGitIsolated(absWt, ["checkout", baseSha, "--", rel], { env });
+        if (!co.ok) {
+          await runGitIsolated(absWt, ["rm", "-rf", "--cached", "--ignore-unmatch", "--", rel], { env });
+          rmSync(join(absWt, rel), { recursive: true, force: true });
+        }
       }
       discarded.push(rel);
     }

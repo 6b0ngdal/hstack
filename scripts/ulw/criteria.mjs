@@ -51,7 +51,7 @@ export function criteriaDigest(criteria = []) {
   return `sha256:${sha256(JSON.stringify(canonical))}`;
 }
 
-export async function runCriteriaChecks({ criteria = [], worktree = process.cwd(), exec = null, env = process.env, timeout = 120_000 } = {}) {
+export async function runCriteriaChecks({ criteria = [], worktree = process.cwd(), exec = null, env = process.env, timeout = 120_000, signal = null } = {}) {
   const norm = normalizeCriteria(criteria);
   const absWt = resolve(worktree);
   const results = [];
@@ -59,11 +59,11 @@ export async function runCriteriaChecks({ criteria = [], worktree = process.cwd(
     if (!c.check) continue;
     let res;
     if (typeof exec === "function") {
-      res = await exec(c.check, { cwd: absWt, criterion: c });
+      res = await exec(c.check, { cwd: absWt, criterion: c, signal });
     } else {
       const childEnv = cleanGitEnv(env);
       delete childEnv.NODE_TEST_CONTEXT;
-      res = await runSubprocessAsync("sh", ["-c", c.check], { cwd: absWt, env: childEnv, timeout });
+      res = await runSubprocessAsync("sh", ["-c", c.check], { cwd: absWt, env: childEnv, timeout, signal });
     }
     const exitCode = Number.isInteger(res?.exitCode) ? res.exitCode : (Number.isInteger(res?.status) ? res.status : 1);
     const passed = !res?.error && !res?.signal && exitCode === 0;
@@ -275,9 +275,15 @@ function extractRequestedScope(item) {
 
 function isPatternAllowed(pattern, allowedScope) {
   if (!allowedScope.length) return false;
-  // 리터럴 경로(글롭 문자 없음)는 허용 범위 중 하나에 매치되어야 함
+  // 리터럴 경로도 worktree.mjs에서 디렉터리 접두사(pattern/**)로 확장될 수 있으므로 하위 트리 허용까지 함께 확인
   if (!/[*?]/.test(pattern)) {
-    return matchAnyGlob(allowedScope, pattern);
+    const looksLikeFile = /\/[^/]+\.[^/]+$/.test(pattern) || /^[^/]+\.[^/]+$/.test(pattern);
+    if (looksLikeFile) return matchAnyGlob(allowedScope, pattern);
+    return allowedScope.some((allowed) => {
+      if (allowed === "**" || allowed === pattern) return true;
+      const prefix = allowed.endsWith("/**") ? allowed.slice(0, -3) : null;
+      return Boolean(prefix && (pattern === prefix || pattern.startsWith(`${prefix}/`)));
+    });
   }
   // 글롭 패턴은 허용 범위와 동일하거나 허용 범위 하위 접두사에 속해야 함
   return allowedScope.some((allowed) => {
@@ -372,6 +378,7 @@ export function planExtension({ unmet = [], nodes = [], round = 1, extendScope =
     base.writeScope = combinedScope;
   }
 
+  const priorNodeIds = nodeList.map((n) => n?.id).filter(Boolean);
   const finalNodes = mergedGroups.map((g) => ({
     id: g.id,
     role: g.role,
@@ -379,7 +386,7 @@ export function planExtension({ unmet = [], nodes = [], round = 1, extendScope =
     round: g.round,
     criteriaIds: g.criteriaIds,
     writeScope: g.writeScope,
-    dependsOn: [],
+    dependsOn: [...priorNodeIds],
     prompt: buildExtensionPrompt(g.items, safeRound, goal),
   }));
 
